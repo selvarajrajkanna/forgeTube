@@ -40,7 +40,7 @@ add_library(omega_quickjs STATIC ${OMEGA_QUICKJS}/dtoa.c ${OMEGA_QUICKJS}/libreg
             ${OMEGA_QUICKJS}/quickjs.c)
 set_target_properties(omega_quickjs PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
 target_compile_definitions(omega_quickjs PRIVATE _GNU_SOURCE)
-target_compile_options(omega_quickjs PRIVATE -O2 -w)
+target_compile_options(omega_quickjs PRIVATE -O2 -fno-math-errno -w)
 target_include_directories(omega_quickjs PUBLIC ${OMEGA_QUICKJS})
 target_link_libraries(omega_quickjs PUBLIC m)
 
@@ -53,16 +53,19 @@ add_library(omega_zlib STATIC
     ${OMEGA_ZLIB}/inflate.c
     ${OMEGA_ZLIB}/inftrees.c
     ${OMEGA_ZLIB}/zutil.c
+    src/net/zlib_accel.c
 )
+set_source_files_properties(${OMEGA_ZLIB}/crc32.c PROPERTIES COMPILE_DEFINITIONS "crc32=omega_zlib_sw_crc32")
+set_source_files_properties(${OMEGA_ZLIB}/adler32.c PROPERTIES COMPILE_DEFINITIONS "adler32=omega_zlib_sw_adler32")
 set_target_properties(omega_zlib PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
-target_compile_options(omega_zlib PRIVATE -O3 -w)
+target_compile_options(omega_zlib PRIVATE -O3 -falign-loops=16 -falign-functions=16 -w)
 target_include_directories(omega_zlib PUBLIC ${OMEGA_ZLIB})
 
 # yyjson (static, PIC): fast arena-allocated JSON parser for InnerTube responses.
 set(OMEGA_YYJSON ${OMEGA_DEPS}/yyjson-0.11.1/src)
 add_library(omega_yyjson STATIC ${OMEGA_YYJSON}/yyjson.c)
 set_target_properties(omega_yyjson PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
-target_compile_options(omega_yyjson PRIVATE -O3 -w)
+target_compile_options(omega_yyjson PRIVATE -O3 -falign-loops=16 -falign-functions=16 -w)
 target_include_directories(omega_yyjson PUBLIC ${OMEGA_YYJSON})
 
 # Opus 1.6.1 (floating-point) & FAAD2 2.11.4 (floating-point, DRC off): clean software decode for PCM DSP.

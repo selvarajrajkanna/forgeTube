@@ -170,6 +170,8 @@ public:
     // Signed-in feeds through the TV client: FEwhat_to_watch (home), FEsubscriptions, FEhistory.
     bool browse(const std::string& browse_id, const std::string& continuation, const std::string& access_token,
                 Feed& out, std::string& error);
+    // Pre-warms the anonymous WEB visitorData + clientVersion in memory.
+    bool warm_visitor(std::string& error);
 
     // Why the last player() call was refused: playabilityStatus.status ("LOGIN_REQUIRED", "UNPLAYABLE",
     // "LIVE_STREAM_OFFLINE", ...) with YouTube's reason (in the request language), "HTTP_<code>" for a

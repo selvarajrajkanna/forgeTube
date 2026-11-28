@@ -589,6 +589,7 @@ namespace ForgeTube.Ui
         public override void OnShow()
         {
             closing = false;
+            ResetScope();
             System.Threading.Volatile.Write(ref closingFlag, 0);
             ended = false;
             fatalError = false;
@@ -941,7 +942,7 @@ namespace ForgeTube.Ui
 
         private async Task LoadDetails()
         {
-            VideoDetails d = await YouTube.Details(item.Id);
+            VideoDetails d = await YouTube.Details(item.Id, Scope);
             if (closing || d.Error != null)
             {
                 return;
@@ -1013,7 +1014,7 @@ namespace ForgeTube.Ui
             bool subscribe = !c.Active;
             c.Active = subscribe;   // optimistic
             UpdateSocial();
-            string error = await YouTube.Subscribe(details.ChannelId, subscribe);
+            string error = await YouTube.Subscribe(details.ChannelId, subscribe, Scope);
             socialBusy = false;
             if (closing)
             {
@@ -1079,7 +1080,7 @@ namespace ForgeTube.Ui
             if (InList)
             {
                 string title = item.Kind == "mix" || item.PlaylistId.StartsWith("RD") ? T("Up next in the mix") : T("Up next in the playlist");
-                playlistRow = new FeedRow(title, c => YouTube.Playlist(item.Id, item.PlaylistId), 1920 - 40)
+                playlistRow = new FeedRow(title, c => YouTube.Playlist(item.Id, item.PlaylistId, Scope), 1920 - 40)
                 {
                     Position = new Position(40, nextY),
                 };
@@ -1087,7 +1088,7 @@ namespace ForgeTube.Ui
                 chrome.Add(playlistRow);
                 nextY += Theme.RowHeight;
             }
-            suggestions = new FeedRow(T("Suggested videos"), c => YouTube.Related(item.Id, c), 1920 - 40)
+            suggestions = new FeedRow(T("Suggested videos"), c => YouTube.Related(item.Id, c, Scope), 1920 - 40)
             {
                 Position = new Position(40, nextY),
             };
@@ -1105,7 +1106,11 @@ namespace ForgeTube.Ui
 
         private async Task LoadSegments()
         {
-            List<SkipSegment> list = await YouTube.SponsorSegments(item.Id);
+            List<SkipSegment> list = await YouTube.SponsorSegments(item.Id, Scope);
+            if (closing || Scope.IsCancelled)
+            {
+                return;
+            }
             list.RemoveAll(s => App.Config.ModeFor(s.Category) == SkipMode.Off);
             segments = list;
         }
@@ -1126,6 +1131,7 @@ namespace ForgeTube.Ui
         public override void OnDestroy()
         {
             Close();
+            base.OnDestroy();
             playlistRow?.Dispose();
             playlistRow = null;
             suggestions?.Dispose();
@@ -1149,6 +1155,7 @@ namespace ForgeTube.Ui
             runtimeStatsTag = null;
             System.Threading.Volatile.Write(ref closingFlag, 1);
             System.Threading.Interlocked.Increment(ref startGen);
+            CancelScope();
             NativeCore.PlayerCancelPending();
             commentsPanel.Close();
             if (tick != null)
@@ -1296,6 +1303,16 @@ namespace ForgeTube.Ui
             bool hasPlayer = h != null && h.TryUse(p => NativeCore.PlayerGetStats(p, out stats));
             if (hasPlayer)
             {
+                if (stats.State < 0)
+                {
+                    PlayError pe = YouTube.LastPlayError();
+                    if (string.IsNullOrEmpty(pe.Detail) && string.IsNullOrEmpty(pe.Reason))
+                    {
+                        pe.Detail = T("Playback failed");
+                    }
+                    ShowError(pe);
+                    return;
+                }
                 if (seekingTargetMs >= 0 && (Math.Abs(stats.PositionMs - seekingTargetMs) < 3000 || now > seekingUntil))
                 {
                     seekingTargetMs = -1;
@@ -1780,7 +1797,7 @@ namespace ForgeTube.Ui
 
         private async Task LoadCues(CaptionChoice choice, int gen)
         {
-            List<CaptionCue> list = await YouTube.Captions(choice.Track.Url, choice.TranslateTo);
+            List<CaptionCue> list = await YouTube.Captions(choice.Track.Url, choice.TranslateTo, Scope);
             if (closing || gen != captionGeneration)
             {
                 return;
@@ -1788,7 +1805,7 @@ namespace ForgeTube.Ui
             if ((list == null || list.Count == 0) && choice.TranslateTo.Length > 0)
             {
                 // YouTube often refuses translations (HTTP 429): show the source track instead.
-                list = await YouTube.Captions(choice.Track.Url, "");
+                list = await YouTube.Captions(choice.Track.Url, "", Scope);
                 if (closing || gen != captionGeneration)
                 {
                     return;

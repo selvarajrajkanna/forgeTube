@@ -131,6 +131,7 @@ namespace ForgeTube.Ui
 
         public override void OnShow()
         {
+            ResetScope();
             if (focused)
             {
                 UpdateFocus();
@@ -159,10 +160,12 @@ namespace ForgeTube.Ui
                 FocusManager.Instance.ClearFocus();
             }
             results?.UnloadAll();
+            CancelScope();
         }
 
         public override void OnDestroy()
         {
+            base.OnDestroy();
             suggestGeneration++;
             if (results != null)
             {
@@ -398,13 +401,13 @@ namespace ForgeTube.Ui
         private async Task RefreshSuggestions()
         {
             int generation = ++suggestGeneration;
-            await Task.Delay(250);
-            if (IsDisposed || generation != suggestGeneration)
+            await Task.Delay(250, Scope.Token).ContinueWith(_ => { }, TaskScheduler.Default);
+            if (IsDisposed || Scope.IsCancelled || generation != suggestGeneration)
             {
                 return;
             }
             List<string> list = query.Trim().Length == 0 ? new List<string>() : await YouTubeSuggest(query);
-            if (IsDisposed || generation != suggestGeneration)
+            if (IsDisposed || Scope.IsCancelled || generation != suggestGeneration)
             {
                 return;
             }
@@ -417,7 +420,7 @@ namespace ForgeTube.Ui
             UpdateFocus();
         }
 
-        private static Task<List<string>> YouTubeSuggest(string q) => Data.YouTube.Suggest(q);
+        private Task<List<string>> YouTubeSuggest(string q) => Data.YouTube.Suggest(q, Scope);
 
         private void RunSearch()
         {
@@ -431,7 +434,7 @@ namespace ForgeTube.Ui
                 resultsHost.Remove(results);
                 results.Dispose();
             }
-            results = new FeedRow(T("Results for “{0}”", q), q, 1920 - KbX);
+            results = new FeedRow(T("Results for “{0}”", q), q, 1920 - KbX, () => Scope);
             resultsHost.Add(results);
             bool exists = App.Config.HomeRows.Exists(r => string.Equals(r.Query, q, System.StringComparison.OrdinalIgnoreCase));
             addButton.Text = exists ? "  ✓ " + T("Added to menu") + "  " : "  + " + T("Add to menu") + "  ";

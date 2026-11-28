@@ -47,7 +47,7 @@ namespace ForgeTube.Ui
 
         private async Task<FeedPage> LoadPage(string continuation)
         {
-            FeedPage page = await YouTube.PlaylistPage(list.PlaylistId, continuation);
+            FeedPage page = await YouTube.PlaylistPage(list.PlaylistId, continuation, Scope);
             if (IsDisposed || page.Error != null)
             {
                 return page;
@@ -87,6 +87,7 @@ namespace ForgeTube.Ui
 
         public override void OnDestroy()
         {
+            base.OnDestroy();
             grid.Dispose();
         }
 

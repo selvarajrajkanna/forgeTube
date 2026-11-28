@@ -24,6 +24,82 @@ namespace {
 
 using json = nlohmann::json;
 
+// Single-flight short-lived in-memory cache for /youtubei/v1/next watch-page responses so concurrent
+// Client::related() and Client::details() on the same video share one ~1.5 MB network round-trip.
+struct WatchNextEntry {
+    std::string key;
+    std::chrono::steady_clock::time_point expires_at{};
+    net::Response response;
+    bool in_flight = false;
+    bool ready = false;
+};
+
+struct WatchNextCache {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<WatchNextEntry> entries;
+};
+
+WatchNextCache& watch_next_cache() {
+    static omega::NoDestroy<WatchNextCache> c;
+    return *c;
+}
+
+template <typename FetchFn>
+net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher) {
+    WatchNextCache& c = watch_next_cache();
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::unique_lock<std::mutex> lock(c.mu);
+        for (;;) {
+            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+                net::Response aborted;
+                aborted.error = "cancelled";
+                return aborted;
+            }
+            // Evict expired entries.
+            c.entries.erase(std::remove_if(c.entries.begin(), c.entries.end(),
+                                           [&](const WatchNextEntry& e) {
+                                               return !e.in_flight && (!e.ready || now >= e.expires_at);
+                                           }),
+                            c.entries.end());
+            auto it = std::find_if(c.entries.begin(), c.entries.end(), [&](const WatchNextEntry& e) { return e.key == key; });
+            if (it != c.entries.end()) {
+                if (it->ready) return it->response;
+                if (it->in_flight) {
+                    c.cv.wait_for(lock, std::chrono::milliseconds(100));
+                    continue;
+                }
+            }
+            if (c.entries.size() >= 4) {
+                auto victim = std::find_if(c.entries.begin(), c.entries.end(), [](const WatchNextEntry& e) { return !e.in_flight; });
+                if (victim != c.entries.end()) c.entries.erase(victim);
+            }
+            c.entries.push_back(WatchNextEntry{key, {}, {}, true, false});
+            break;
+        }
+    }
+
+    net::Response res = fetcher();
+
+    {
+        std::lock_guard<std::mutex> lock(c.mu);
+        auto it = std::find_if(c.entries.begin(), c.entries.end(), [&](const WatchNextEntry& e) { return e.key == key; });
+        if (it != c.entries.end()) {
+            if (res.ok()) {
+                it->response = res;
+                it->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                it->in_flight = false;
+                it->ready = true;
+            } else {
+                c.entries.erase(it);
+            }
+        }
+    }
+    c.cv.notify_all();
+    return res;
+}
+
 // One InnerTube client as described by remote-config.json ("player", "browse" or "search").
 struct ClientDef {
     json client;  // context.client
@@ -58,17 +134,19 @@ net::Headers client_headers(const ClientDef& d, const std::string& visitor) {
     return h;
 }
 
-// RAII wrapper for a single-arena yyjson document (4-8x smaller and 5-10x faster than nlohmann::json DOM).
+// RAII wrapper for a single-arena in-situ yyjson document (zero string copy/alloc).
 struct YDoc {
     yyjson_doc* doc = nullptr;
+    std::string buf;
     YDoc() = default;
-    explicit YDoc(yyjson_doc* d) : doc(d) {}
+    YDoc(yyjson_doc* d, std::string&& b) : doc(d), buf(std::move(b)) {}
     ~YDoc() { reset(); }
-    YDoc(YDoc&& o) noexcept : doc(o.doc) { o.doc = nullptr; }
+    YDoc(YDoc&& o) noexcept : doc(o.doc), buf(std::move(o.buf)) { o.doc = nullptr; }
     YDoc& operator=(YDoc&& o) noexcept {
         if (this != &o) {
             reset();
             doc = o.doc;
+            buf = std::move(o.buf);
             o.doc = nullptr;
         }
         return *this;
@@ -82,13 +160,18 @@ struct YDoc {
             yyjson_doc_free(doc);
             doc = nullptr;
         }
+        std::string().swap(buf);
     }
 };
 
 YDoc yparse(std::string& body) {
-    yyjson_doc* doc = body.empty() ? nullptr : yyjson_read(body.data(), body.size(), 0);
-    std::string().swap(body);  // free raw HTTP body immediately after single-arena parse
-    return YDoc(doc);
+    if (body.empty()) return {};
+    std::string buf = std::move(body);
+    const size_t len = buf.size();
+    buf.append(YYJSON_PADDING_SIZE, '\0');
+    yyjson_doc* doc = yyjson_read_opts(buf.data(), len, YYJSON_READ_INSITU, nullptr, nullptr);
+    if (!doc) return {};
+    return YDoc(doc, std::move(buf));
 }
 
 yyjson_val* yobj(yyjson_val* j, const char* key) {
@@ -1218,7 +1301,9 @@ bool Client::playlist(const std::string& video_id, const std::string& playlist_i
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
     req.body = body.dump();
-    net::Response res = net::fetch(req);
+    net::Response res = continuation.empty()
+                            ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
+                            : net::fetch(req);
     if (!res.ok()) {
         error = "playlist: "+ (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
         return false;
@@ -1303,7 +1388,10 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     // YouTube's organic autoplay pick to index 0 for Up Next.
     if (!access_token.empty()) {
         json tv_params = continuation.empty() ? json{{"videoId", video_id}} : json{{"continuation", continuation}};
-        net::Response tv = post_as_account("next", tv_params, access_token);
+        net::Response tv = continuation.empty()
+                               ? fetch_watch_next_cached("tv:" + video_id + ":" + access_token,
+                                                         [&] { return post_as_account("next", tv_params, access_token); })
+                               : post_as_account("next", tv_params, access_token);
         YDoc tdoc = tv.ok() ? yparse(tv.body) : YDoc();
         yyjson_val* t = tdoc.root();
         if (yyjson_is_obj(t)) {
@@ -1352,7 +1440,9 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
     req.body = body.dump();
-    net::Response res = net::fetch(req);
+    net::Response res = continuation.empty()
+                            ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
+                            : net::fetch(req);
     if (!res.ok()) {
         error = "next: "+ (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
         return false;
@@ -1423,10 +1513,15 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
     // Fetch the account's subscription state (TV "next") concurrently with the WEB "next" page.
     net::Response tv;
     std::thread tv_thread;
+    net::CancelToken* parent_ct = net::CancelScope::current();
     if (!access_token.empty()) {
-        tv_thread = std::thread([&] { tv = post_as_account("next", {{"videoId", video_id}}, access_token); });
+        tv_thread = std::thread([&] {
+            net::CancelScope scope(parent_ct);
+            tv = fetch_watch_next_cached("tv:" + video_id + ":" + access_token,
+                                         [&] { return post_as_account("next", {{"videoId", video_id}}, access_token); });
+        });
     }
-    net::Response res = net::fetch(req);
+    net::Response res = fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); });
     if (tv_thread.joinable()) tv_thread.join();
 
     if (!res.ok()) {
@@ -1845,8 +1940,12 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
     // Fetch the account's votes (TV "next") concurrently with the WEB comments page when signed in.
     net::Response votes_res;
     std::thread votes_thread;
+    net::CancelToken* parent_ct = net::CancelScope::current();
     if (!access_token.empty()) {
-        votes_thread = std::thread([&] { votes_res = post_as_account("next", {{"continuation", token}}, access_token); });
+        votes_thread = std::thread([&] {
+            net::CancelScope scope(parent_ct);
+            votes_res = post_as_account("next", {{"continuation", token}}, access_token);
+        });
     }
     YDoc doc;
     bool ok = next({{"continuation", token}}, doc);
@@ -1861,7 +1960,10 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
             return true;
         }
         if (!access_token.empty()) {
-            votes_thread = std::thread([&] { votes_res = post_as_account("next", {{"continuation", token}}, access_token); });
+            votes_thread = std::thread([&] {
+                net::CancelScope scope(parent_ct);
+                votes_res = post_as_account("next", {{"continuation", token}}, access_token);
+            });
         }
         ok = next({{"continuation", token}}, doc);
         if (votes_thread.joinable()) votes_thread.join();
@@ -1875,6 +1977,11 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
          continuation.empty() ? "" : " (continuation)", out.items.size(), out.count.c_str(),
          out.continuation.empty() ? "no" : "yes", out.create_params.empty() ? "no" : "yes");
     return true;
+}
+
+bool Client::warm_visitor(std::string& error) {
+    std::string visitor, web_ver;
+    return ensure_visitor(visitor, web_ver, error);
 }
 
 bool Client::browse(const std::string& browse_id, const std::string& continuation, const std::string& access_token,

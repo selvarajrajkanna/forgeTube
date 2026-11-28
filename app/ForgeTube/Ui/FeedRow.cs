@@ -49,7 +49,8 @@ namespace ForgeTube.Ui
 
         private int Step => cardWidth + cardGap;
 
-        public FeedRow(string title, string query, int width) : this(title, c => YouTube.Search(query, c), width)
+        public FeedRow(string title, string query, int width, Func<YouTube.AsyncScope> scopeProvider = null)
+            : this(title, c => YouTube.Search(query, c, scopeProvider?.Invoke()), width)
         {
             Query = query;
         }
@@ -208,7 +209,7 @@ namespace ForgeTube.Ui
             {
                 loading = false;
             }
-            if (Disposed)
+            if (Disposed || page.Error == "cancelled")
             {
                 return;
             }

@@ -225,17 +225,36 @@ void Auth::save_locked() {
 
 bool Auth::ensure_identity(std::string& id_out, std::string& secret_out) {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (identity_loading_) {
+            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) return false;
+            cv_.wait_for(lock, std::chrono::milliseconds(100));
+        }
         if (!client_id_.empty()) {
             id_out = client_id_;
             secret_out = client_secret_;
             return true;
         }
+        identity_loading_ = true;
     }
+    struct Guard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& flag;
+        ~Guard() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                flag = false;
+            }
+            cv.notify_all();
+        }
+    } guard{mutex_, cv_, identity_loading_};
+
     std::string scraped_id, scraped_secret, scrape_error;
     if (scrape_identity(scraped_id, scraped_secret, scrape_error)) {
         OLOG("auth: TV client id from bundle");
     } else {
+        if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) return false;
         OLOG("auth: %s, using fallback client id", scrape_error.c_str());
         scraped_id = fallback_id();
         scraped_secret = fallback_secret();
@@ -308,17 +327,37 @@ PollResult Auth::poll(const DeviceCode& code, std::string& error) {
 std::string Auth::access_token(std::string& error) {
     std::string req_id, refresh_tok, cid, csec;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (token_loading_) {
+            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+                error = "cancelled";
+                return "";
+            }
+            cv_.wait_for(lock, std::chrono::milliseconds(100));
+        }
         Account* a = active_locked();
         if (!a || a->refresh_token.empty()) return "";
         if (!access_token_.empty() && std::chrono::steady_clock::now() < access_expires_at_) {
             return access_token_;
         }
+        token_loading_ = true;
         req_id = a->id;
         refresh_tok = a->refresh_token;
         cid = a->client_id.empty() ? fallback_id() : a->client_id;
         csec = a->client_secret.empty() ? fallback_secret() : a->client_secret;
     }
+    struct Guard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& flag;
+        ~Guard() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                flag = false;
+            }
+            cv.notify_all();
+        }
+    } guard{mutex_, cv_, token_loading_};
 
     int status = 0;
     json j = post_form(kTokenUrl,

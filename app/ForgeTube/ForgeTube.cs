@@ -54,6 +54,7 @@ namespace ForgeTube
                 {
                     // Managed first: the UI language for the report screen if the core does not load.
                     Config = AppConfig.Load(dataDir);
+                    Ui.Widgets.ClearQrCache();
                     NativeCore.EnsureLoaded();
                     EnableDevLog(resDir);
                     NativeCore.Init(dataDir);
@@ -110,12 +111,17 @@ namespace ForgeTube
         }
 
         // Remote config (InnerTube clients...) off the UI thread, after the initial Home feed finishes loading.
-        private static System.Threading.Tasks.Task RefreshRemote() =>
-            System.Threading.Tasks.Task.Run(() =>
+        // Decipher prewarm is deferred 3s and yields to any active video open so it never competes with startup.
+        private static async System.Threading.Tasks.Task RefreshRemote()
+        {
+            await System.Threading.Tasks.Task.Run(() =>
             {
                 YouTube.Call(NativeCore.ConfigRefresh());
-                NativeCore.YtPrewarmDecipher();
+                NativeCore.YtPrewarmVisitor();
             });
+            await System.Threading.Tasks.Task.Delay(3000);
+            await System.Threading.Tasks.Task.Run(() => NativeCore.YtPrewarmDecipher());
+        }
 
         public void Push(Screen screen)
         {
@@ -448,6 +454,7 @@ namespace ForgeTube
                 }
             }
             Data.LocalStore.Flush(sync: true);
+            Ui.Widgets.ClearQrCache();
             PlayerScreen.WaitPendingTeardown(1500);
             base.OnTerminate();
         }

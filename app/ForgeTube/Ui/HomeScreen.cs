@@ -123,6 +123,7 @@ namespace ForgeTube.Ui
 
         public override void OnShow()
         {
+            ResetScope();
             if (dirty)
             {
                 ApplyPending(reloadFeed: true);
@@ -167,6 +168,7 @@ namespace ForgeTube.Ui
                 }
             }
             shown?.OnHide();
+            CancelScope();
         }
 
         public override void OnResume()
@@ -207,7 +209,7 @@ namespace ForgeTube.Ui
                 new Section
                 {
                     Key = "home", Title = T("Home"), Icon = "home", Shelves = true, RefreshOnOpen = true,
-                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEwhat_to_watch", c)) : null,
+                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEwhat_to_watch", c, Scope)) : null,
                     EmptyText = T("Sign in to your account (Account menu) to see your recommendations, or use Search and the menu sections."),
                 },
                 new Section { Key = "search", Title = T("Search"), Icon = "search", Embed = () => new SearchScreen(App) },
@@ -215,13 +217,13 @@ namespace ForgeTube.Ui
                 {
                     Key = "subscriptions", Title = T("Subscriptions"), Icon = "subscriptions",
                     RefreshOnOpen = true,
-                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEsubscriptions", c)) : null,
+                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEsubscriptions", c, Scope)) : null,
                     EmptyText = T("Sign in to your account (Account menu) to see the videos of your subscriptions."),
                 },
                 new Section
                 {
                     Key = "history", Title = T("History"), Icon = "history",
-                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEhistory", c)) : null,
+                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEhistory", c, Scope)) : null,
                     EmptyText = T("Sign in to your account (Account menu) to see your history."),
                 },
             };
@@ -235,7 +237,7 @@ namespace ForgeTube.Ui
                 list.Add(new Section
                 {
                     Key = "search:" + query, Title = row.Title, Icon = row.Icon,
-                    Loader = c => YouTube.Search(query, c),
+                    Loader = c => YouTube.Search(query, c, Scope),
                 });
             }
             list.Add(new Section { Key = "account", Title = T("Account"), Icon = "set_account", Embed = () => new AccountScreen(App) });
@@ -449,7 +451,11 @@ namespace ForgeTube.Ui
             bool rows = s.Loader != null && s.Shelves;
             if (rows)
             {
-                var list = new ShelfList(1920 - ContentX, 1080 - shelfTop) { Position = new Position(ContentX, shelfTop) };
+                var list = new ShelfList(1920 - ContentX, 1080 - shelfTop)
+                {
+                    Position = new Position(ContentX, shelfTop),
+                    ScopeProvider = () => Scope,
+                };
                 list.Show(s.Loader);
                 v = list;
             }

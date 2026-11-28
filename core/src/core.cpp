@@ -1,5 +1,11 @@
 #include "omega/core.h"
 
+#include <dirent.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -596,14 +602,82 @@ void omega_player_cancel_pending(void) {
     preload_state().cv.notify_all();
 }
 
+namespace {
+struct ScopedCore1Affinity {
+#if defined(__linux__)
+    bool saved = false;
+    cpu_set_t prev{};
+    ScopedCore1Affinity() {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 4 && pthread_getaffinity_np(pthread_self(), sizeof(prev), &prev) == 0) {
+            saved = true;
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(1, &one);
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+        }
+    }
+    ~ScopedCore1Affinity() {
+        if (saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev), &prev);
+    }
+#endif
+};
+}  // namespace
+
 void omega_yt_prewarm_decipher(void) {
     try {
+        // Yield while any video open is actively resolving/preparing so prewarm doesn't compete for CPU/TLS.
+        {
+            PendingCreatesState& pc = pending_creates();
+            std::unique_lock<std::mutex> lock(pc.mutex);
+            pc.cv.wait_for(lock, std::chrono::seconds(15), [&] { return pc.tokens.empty(); });
+            if (!pc.tokens.empty()) return;
+        }
+        ScopedCore1Affinity pin_core1;
         std::string error;
         omega::yt::shared_decipher().ensure(error);
         if (!error.empty()) OLOG("decipher prewarm: %s", error.c_str());
     } catch (const std::exception& e) {
         OLOG("decipher prewarm exception: %s", e.what());
     }
+}
+
+void omega_yt_prewarm_visitor(void) {
+    try {
+        std::string error;
+        omega::yt::Client client;
+        client.warm_visitor(error);
+    } catch (const std::exception& e) {
+        OLOG("visitor prewarm exception: %s", e.what());
+    }
+}
+
+namespace {
+thread_local std::vector<std::unique_ptr<omega::net::CancelScope>> g_cancel_scopes;
+}
+
+void* omega_cancel_create(void) {
+    return new (std::nothrow) std::shared_ptr<omega::net::CancelToken>(std::make_shared<omega::net::CancelToken>());
+}
+
+void omega_cancel_trigger(void* token) {
+    if (!token) return;
+    auto* sp = static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
+    if (*sp) (*sp)->abort();
+}
+
+void omega_cancel_destroy(void* token) {
+    delete static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
+}
+
+void omega_cancel_enter(void* token) {
+    if (!token) return;
+    auto* sp = static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
+    if (*sp) g_cancel_scopes.push_back(std::make_unique<omega::net::CancelScope>(sp->get()));
+}
+
+void omega_cancel_leave(void) {
+    if (!g_cancel_scopes.empty()) g_cancel_scopes.pop_back();
 }
 
 void omega_player_set_audio_delay(omega_player* p, int delay_ms) {
@@ -1047,11 +1121,26 @@ char* omega_sb_segments(const char* video_id) {
 void omega_init(const char* data_dir) {
     std::string dir = data_dir ? data_dir : "";
     if (!dir.empty() && dir.back() != '/') dir += '/';
-    if (!dir.empty()) omega::log::init_file(dir + "omega.log");
+    if (!dir.empty()) {
+        omega::log::init_file(dir + "omega.log");
+        // Purge any legacy disk cache files from prior versions so startup & updates always run clean.
+        std::string scan_dir = dir.substr(0, dir.size() - 1);
+        if (DIR* d = opendir(scan_dir.c_str())) {
+            while (dirent* ent = readdir(d)) {
+                std::string name(ent->d_name);
+                bool is_cache = (name == "remote-config.json" || name == "remote-config.json.tmp" ||
+                                 name.rfind("player-", 0) == 0 ||
+                                 (name.rfind("feed", 0) == 0 && name.size() > 5 &&
+                                  name.compare(name.size() - 5, 5, ".json") == 0) ||
+                                 (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0));
+                if (is_cache) std::remove((dir + name).c_str());
+            }
+            closedir(d);
+        }
+    }
     OLOG("omegacore %s", kVersion);
-    omega::cfg::init(dir + "remote-config.json");
+    omega::cfg::init();
     omega::yt::shared_auth().init(dir + "accounts.json");  // migrates a legacy auth.json
-    if (!dir.empty()) omega::yt::shared_decipher().set_cache_dir(dir.substr(0, dir.size() - 1));
     std::thread([] { omega::net::warmup(); }).detach();
 }
 

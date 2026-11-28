@@ -995,13 +995,15 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
     out.clear();
     z_stream zs{};
     if (inflateInit2(&zs, (gzip ? 16 : 0) + MAX_WBITS) != Z_OK) return false;
-    if (conn.content_length() > 0) {
-        out.reserve(std::min<size_t>(static_cast<size_t>(conn.content_length()) * 4, limit));
-    }
-    char in_buf[16384];
-    char out_buf[16384];
+    const size_t init_cap =
+        conn.content_length() > 0
+            ? std::min<size_t>(std::max<size_t>(static_cast<size_t>(conn.content_length()) * 4, 16384), limit)
+            : std::min<size_t>(32768, limit);
+    // 12 KiB avoids 16 KiB Cortex-A72 2-way L1D way-aliasing with Connection::buf_ and zlib's 32 KiB window.
+    alignas(64) uint8_t in_buf[12288];
     int rc = Z_OK;
     bool got_any = false;
+    size_t written = 0;
     while (rc == Z_OK) {
         size_t n = conn.read_some(in_buf, sizeof(in_buf));
         if (n == 0) {
@@ -1015,19 +1017,30 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
         zs.next_in = reinterpret_cast<Bytef*>(in_buf);
         zs.avail_in = static_cast<uInt>(n);
         while (rc == Z_OK) {
-            zs.next_out = reinterpret_cast<Bytef*>(out_buf);
-            zs.avail_out = sizeof(out_buf);
-            rc = inflate(&zs, Z_NO_FLUSH);
-            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
-            size_t have = sizeof(out_buf) - zs.avail_out;
-            if (have > 0) {
-                if (out.size() + have > limit) {
+            if (written < limit) {
+                if (out.size() - written < 8192 && out.size() < limit) {
+                    const size_t next_cap =
+                        std::min<size_t>(limit, std::max<size_t>(out.size() * 2, std::max<size_t>(init_cap, written + 32768)));
+                    out.resize(next_cap);
+                }
+                const size_t space = out.size() - written;
+                zs.next_out = reinterpret_cast<Bytef*>(out.data() + written);
+                zs.avail_out = static_cast<uInt>(space);
+                rc = inflate(&zs, Z_NO_FLUSH);
+                if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
+                written += space - zs.avail_out;
+            } else {
+                uint8_t overflow_probe[16];
+                zs.next_out = overflow_probe;
+                zs.avail_out = sizeof(overflow_probe);
+                rc = inflate(&zs, Z_NO_FLUSH);
+                if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
+                if (zs.avail_out < sizeof(overflow_probe)) {
                     inflateEnd(&zs);
                     out.clear();
                     too_large = true;
                     return false;
                 }
-                out.append(out_buf, have);
             }
             if (rc == Z_BUF_ERROR) {
                 rc = Z_OK;
@@ -1037,7 +1050,11 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
         }
     }
     inflateEnd(&zs);
-    if (rc != Z_STREAM_END) return false;
+    if (rc != Z_STREAM_END) {
+        out.clear();
+        return false;
+    }
+    out.resize(written);
     while (!conn.body_done()) {
         if (conn.read_some(in_buf, sizeof(in_buf)) == 0) break;
     }

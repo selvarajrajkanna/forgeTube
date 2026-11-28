@@ -5,21 +5,32 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
-#include <deque>
+#include <cstring>
 #include <mutex>
 
 namespace omega::log {
 namespace {
 
 constexpr size_t kRingSize = 200;
+constexpr size_t kSlotCap = 512;
 constexpr long kFileLimit = 1024 * 1024;  // per session; the file stops growing past it
+
+struct RingSlot {
+    uint16_t len = 0;
+    char data[kSlotCap]{};
+};
 
 struct LogState {
     std::mutex mutex;
-    std::deque<std::string> ring;
+    std::array<RingSlot, kRingSize> ring{};
+    size_t head = 0;
+    size_t count = 0;
     int sock = -1;
     FILE* file = nullptr;
     long file_size = 0;
@@ -80,15 +91,33 @@ void write(const char* fmt, ...) {
         s.file_size += n + 1;
         if (s.file_size >= kFileLimit) fputs("[log file full]\n", s.file);
     }
-    s.ring.emplace_back(line);
-    if (s.ring.size() > kRingSize) s.ring.pop_front();
+    if (n > 0) {
+        const size_t copy_len = std::min<size_t>(static_cast<size_t>(n), kSlotCap - 1);
+        const size_t idx = (s.head + s.count) % kRingSize;
+        if (s.count == kRingSize) {
+            s.head = (s.head + 1) % kRingSize;
+        } else {
+            ++s.count;
+        }
+        RingSlot& slot = s.ring[idx];
+        std::memcpy(slot.data, line, copy_len);
+        slot.data[copy_len] = '\0';
+        slot.len = static_cast<uint16_t>(copy_len);
+    }
 }
 
 std::vector<std::string> tail(size_t max_lines) {
     LogState& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    size_t start = s.ring.size() > max_lines ? s.ring.size() - max_lines : 0;
-    return {s.ring.begin() + static_cast<long>(start), s.ring.end()};
+    const size_t n = std::min(s.count, max_lines);
+    const size_t start = s.count - n;
+    std::vector<std::string> out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const RingSlot& slot = s.ring[(s.head + start + i) % kRingSize];
+        out.emplace_back(slot.data, slot.len);
+    }
+    return out;
 }
 
 }  // namespace omega::log

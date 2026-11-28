@@ -21,6 +21,7 @@ namespace ForgeTube.Ui
         public int Count => rows.Count;
         public bool ShowingPlaceholders => placeholderView != null;
         public VideoItem FocusedItem => rows.Count > 0 ? rows[focus].FocusedItem : null;
+        public Func<YouTube.AsyncScope> ScopeProvider { get; set; }
         public event Action InitialLoadFinished;
         private bool initialLoadNotified;
 
@@ -118,6 +119,10 @@ namespace ForgeTube.Ui
 
         public void Wake()
         {
+            if (!fresh && !loading && loader != null)
+            {
+                UiGuard.Fire("ShelfList.Load", Load);
+            }
             UiWork.Request(pump);
         }
 
@@ -192,7 +197,7 @@ namespace ForgeTube.Ui
                 else
                 {
                     // Items beyond the shelf's first ones: the same browse call with the row's continuation.
-                    row = new FeedRow(title, c => YouTube.Browse("", c), width,
+                    row = new FeedRow(title, c => YouTube.Browse("", c, ScopeProvider?.Invoke()), width,
                                       Theme.CardWidth, leftInset, Theme.RowHeight, Theme.CardGap)
                     {
                         Position = new Position(0, RowTop(i)),
@@ -232,6 +237,10 @@ namespace ForgeTube.Ui
                 return;
             }
             loading = false;
+            if (page.Error == "cancelled")
+            {
+                return;
+            }
             if (!initialLoadNotified)
             {
                 initialLoadNotified = true;

@@ -88,7 +88,9 @@ namespace ForgeTube
 
         private static delegate* unmanaged[Cdecl]<IntPtr> _playerLastError, _configRefresh, _authStatus, _authBegin, _authAccount, _authAccounts;
         private static delegate* unmanaged[Cdecl]<int> _reportAvailable, _btAudioDelayMs;
-        private static delegate* unmanaged[Cdecl]<void> _authSignOut, _ytPrewarmDecipher;
+        private static delegate* unmanaged[Cdecl]<void> _authSignOut, _ytPrewarmDecipher, _ytPrewarmVisitor, _cancelLeave;
+        private static delegate* unmanaged[Cdecl]<IntPtr> _cancelCreate;
+        private static delegate* unmanaged[Cdecl]<IntPtr, void> _cancelTrigger, _cancelDestroy, _cancelEnter;
         private static delegate* unmanaged[Cdecl]<byte*, int, int, int> _logTail;
         private static delegate* unmanaged[Cdecl]<byte*, int, int> _tlsInfo;
         private static delegate* unmanaged[Cdecl]<byte*, int, void> _logInitUdp;
@@ -122,6 +124,12 @@ namespace ForgeTube
             _playerCreateYouTube = (delegate* unmanaged[Cdecl]<IntPtr, int, int, byte*, int, byte*, long, byte*, IntPtr>)Export("omega_player_create_youtube");
             _ytPreload = (delegate* unmanaged[Cdecl]<byte*, void>)Export("omega_yt_preload");
             _ytPrewarmDecipher = (delegate* unmanaged[Cdecl]<void>)Export("omega_yt_prewarm_decipher");
+            _ytPrewarmVisitor = (delegate* unmanaged[Cdecl]<void>)Export("omega_yt_prewarm_visitor");
+            _cancelCreate = (delegate* unmanaged[Cdecl]<IntPtr>)Export("omega_cancel_create");
+            _cancelTrigger = (delegate* unmanaged[Cdecl]<IntPtr, void>)Export("omega_cancel_trigger");
+            _cancelDestroy = (delegate* unmanaged[Cdecl]<IntPtr, void>)Export("omega_cancel_destroy");
+            _cancelEnter = (delegate* unmanaged[Cdecl]<IntPtr, void>)Export("omega_cancel_enter");
+            _cancelLeave = (delegate* unmanaged[Cdecl]<void>)Export("omega_cancel_leave");
             _playerLastError = (delegate* unmanaged[Cdecl]<IntPtr>)Export("omega_player_last_error");
             _playerTogglePause = (delegate* unmanaged[Cdecl]<IntPtr, void>)Export("omega_player_toggle_pause");
             _playerSeek = (delegate* unmanaged[Cdecl]<IntPtr, long, int>)Export("omega_player_seek");
@@ -357,6 +365,12 @@ namespace ForgeTube
         public static void YtPreload(string videoId) => CallVoidS(_ytPreload, videoId);
         public static void PlayerCancelPending() => _playerCancelPending();
         public static void YtPrewarmDecipher() => _ytPrewarmDecipher();
+        public static void YtPrewarmVisitor() => _ytPrewarmVisitor();
+        public static IntPtr CancelCreate() => _cancelCreate();
+        public static void CancelTrigger(IntPtr token) { if (token != IntPtr.Zero) _cancelTrigger(token); }
+        public static void CancelDestroy(IntPtr token) { if (token != IntPtr.Zero) _cancelDestroy(token); }
+        public static void CancelEnter(IntPtr token) { if (token != IntPtr.Zero) _cancelEnter(token); }
+        public static void CancelLeave() => _cancelLeave();
         public static IntPtr PlayerLastError() => _playerLastError();
         public static void PlayerTogglePause(IntPtr player) => _playerTogglePause(player);
         public static int PlayerSeek(IntPtr player, long positionMs) => _playerSeek(player, positionMs);

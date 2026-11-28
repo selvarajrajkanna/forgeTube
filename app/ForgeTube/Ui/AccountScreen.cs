@@ -181,6 +181,7 @@ namespace ForgeTube.Ui
         public override void OnShow()
         {
             closed = false;
+            ResetScope();
             if (YouTube.SignedIn())
             {
                 ShowProfile();
@@ -298,8 +299,8 @@ namespace ForgeTube.Ui
 
         private async Task LoadProfile(int gen)
         {
-            AccountInfo info = await YouTube.Account();
-            if (closed || gen != generation || info.Error != null)
+            AccountInfo info = await YouTube.Account(Scope);
+            if (closed || Scope.IsCancelled || gen != generation || info.Error != null)
             {
                 return;
             }
@@ -346,8 +347,8 @@ namespace ForgeTube.Ui
             expiryLabel.Text = "";
             qrHost.Hide();
             ShowSignInStatus(T("Preparing sign-in…"), true, false);
-            object res = await YouTube.BeginSignIn();
-            if (closed || gen != generation)
+            object res = await YouTube.BeginSignIn(Scope);
+            if (closed || Scope.IsCancelled || gen != generation)
             {
                 return;
             }
@@ -371,13 +372,13 @@ namespace ForgeTube.Ui
             {
                 int minutes = (int)Math.Ceiling((expires - DateTime.Now).TotalMinutes);
                 expiryLabel.Text = minutes > 1 ? T("Code valid for {0} more minutes", minutes) : T("The code expires in less than a minute");
-                await Task.Delay(interval * 1000);
-                if (closed || gen != generation)
+                await Task.Delay(interval * 1000, Scope.Token).ContinueWith(_ => { }, TaskScheduler.Default);
+                if (closed || Scope.IsCancelled || gen != generation)
                 {
                     return;
                 }
-                string result = await YouTube.PollSignIn(deviceCode);
-                if (closed || gen != generation)
+                string result = await YouTube.PollSignIn(deviceCode, Scope);
+                if (closed || Scope.IsCancelled || gen != generation)
                 {
                     return;
                 }
@@ -479,12 +480,14 @@ namespace ForgeTube.Ui
             closed = true;
             generation++;
             statusSpin.Stop();
+            CancelScope();
         }
 
         public override void OnDestroy()
         {
             closed = true;
             generation++;
+            base.OnDestroy();
             statusSpin.Stop();
             statusSpin.Dispose();
         }

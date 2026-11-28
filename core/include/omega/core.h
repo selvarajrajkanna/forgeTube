@@ -71,6 +71,16 @@ OMEGA_API void omega_player_cancel_pending(void);
 // Loads (compiling and caching it on the first run) the player JS used to decipher TV client streams.
 // Blocking: call off the UI thread, e.g. once the home feed is on screen.
 OMEGA_API void omega_yt_prewarm_decipher(void);
+OMEGA_API void omega_yt_prewarm_visitor(void);
+
+// Scoped cancellation for native calls (page-exit cancellation).
+// A token created by omega_cancel_create() is attached to the current thread around a native call via
+// omega_cancel_enter(tok) / omega_cancel_leave(), and aborted from any thread via omega_cancel_trigger(tok).
+OMEGA_API void* omega_cancel_create(void);
+OMEGA_API void omega_cancel_trigger(void* token);
+OMEGA_API void omega_cancel_destroy(void* token);
+OMEGA_API void omega_cancel_enter(void* token);
+OMEGA_API void omega_cancel_leave(void);
 // Why the last omega_player_create_youtube returned NULL: {"kind","status","reason","detail","signedIn"}.
 // kind: login | age | upcoming | unplayable | unavailable | rate_limited | http | network | formats | player | other;
 // status: YouTube's playabilityStatus ("LOGIN_REQUIRED"...) or "HTTP_<code>"; reason: YouTube's own message

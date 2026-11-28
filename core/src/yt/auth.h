@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -56,6 +57,9 @@ private:
     std::string next_id_locked() const;
 
     std::mutex mutex_;
+    std::condition_variable cv_;
+    bool identity_loading_ = false;
+    bool token_loading_ = false;
     std::string store_path_, legacy_path_;
     std::string client_id_, client_secret_;    // pair the current session signs in with
     std::vector<Account> accounts_;

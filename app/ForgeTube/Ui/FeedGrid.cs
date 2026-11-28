@@ -136,6 +136,10 @@ namespace ForgeTube.Ui
 
         public void Wake()
         {
+            if (!fresh && !loading && loader != null)
+            {
+                UiGuard.Fire("FeedGrid.Load", Load);
+            }
             UiWork.Request(pump);
         }
 
@@ -381,7 +385,7 @@ namespace ForgeTube.Ui
                     loading = false;
                 }
             }
-            if (gen != generation || Disposed)
+            if (gen != generation || Disposed || page.Error == "cancelled")
             {
                 return;  // the grid switched to another feed meanwhile
             }

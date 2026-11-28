@@ -1,3 +1,4 @@
+using ForgeTube.Data;
 using Tizen.NUI.BaseComponents;
 
 namespace ForgeTube.Ui
@@ -21,6 +22,15 @@ namespace ForgeTube.Ui
         protected bool IsDisposed => root.IsDisposed;
 
         protected App App { get; }
+        protected YouTube.AsyncScope Scope { get; private set; } = new YouTube.AsyncScope();
+
+        protected void ResetScope()
+        {
+            Scope?.Dispose();
+            Scope = new YouTube.AsyncScope();
+        }
+
+        protected void CancelScope() => Scope?.Cancel();
 
         protected Screen(App app)
         {
@@ -38,6 +48,7 @@ namespace ForgeTube.Ui
         // Called right before Root.Dispose() when a screen is permanently removed.
         public virtual void OnDestroy()
         {
+            Scope?.Dispose();
         }
 
         public virtual void SetFocused(bool focused)

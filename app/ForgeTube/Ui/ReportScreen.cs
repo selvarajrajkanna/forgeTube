@@ -129,9 +129,10 @@ namespace ForgeTube.Ui
             uploading = true;
             status.Text = T("Uploading the log…");
             string text = BugReport.FullText(crash);
-            object res = await Task.Run(() => YouTube.Call(NativeCore.ReportUpload(text)));
+            object res = await Task.Run(() => Scope.Run(() => YouTube.Call(NativeCore.ReportUpload(text)),
+                                                        new System.Collections.Generic.Dictionary<string, object> { ["error"] = "cancelled" }));
             uploading = false;
-            if (closed)
+            if (closed || IsDisposed || Scope.IsCancelled)
             {
                 return;
             }
@@ -161,11 +162,13 @@ namespace ForgeTube.Ui
         public override void OnHide()
         {
             closed = true;
+            CancelScope();
         }
 
         public override void OnShow()
         {
             closed = false;
+            ResetScope();
         }
 
         public override bool OnKey(string key)

@@ -308,15 +308,26 @@ namespace ForgeTube.Ui
             host.Show();
         }
 
+        public static void ClearQrCache()
+        {
+            try
+            {
+                string dir = Tizen.Applications.Application.Current.DirectoryInfo.Cache;
+                if (string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir)) return;
+                foreach (string old in System.IO.Directory.GetFiles(dir, "qr-*.bmp"))
+                {
+                    try { System.IO.File.Delete(old); } catch { }
+                }
+            }
+            catch { }
+        }
+
         // 24-bit BMP, `module` pixels per module (no scaling, so no blur), in the app's cache folder. A new
         // name each time: NUI caches images by URL.
         private static string WriteQrBitmap(System.Collections.Generic.List<string> rows, int module)
         {
+            ClearQrCache();
             string dir = Tizen.Applications.Application.Current.DirectoryInfo.Cache;
-            foreach (string old in System.IO.Directory.GetFiles(dir, "qr-*.bmp"))
-            {
-                System.IO.File.Delete(old);
-            }
             int side = module * rows.Count;
             int stride = (side * 3 + 3) & ~3;
             var bmp = new byte[54 + stride * side];

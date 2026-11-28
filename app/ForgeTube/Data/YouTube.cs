@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using ForgeTube.Util;
 
@@ -143,47 +144,104 @@ namespace ForgeTube.Data
     // continuations come back on the UI thread through the Tizen synchronization context).
     public static class YouTube
     {
-        public static Task<FeedPage> Search(string query, string continuation = "")
+        public sealed class AsyncScope : IDisposable
         {
-            return Task.Run(() =>
+            private readonly CancellationTokenSource cts = new CancellationTokenSource();
+            private IntPtr nativeToken = NativeCore.CancelCreate();
+            private int refs = 1;
+            private int disposed;
+
+            public bool IsCancelled => cts.IsCancellationRequested;
+            public CancellationToken Token => cts.Token;
+
+            public void Cancel()
             {
-                IntPtr ptr = NativeCore.YtSearch(query, continuation ?? "", out uint len);
-                return ParsePageBin(ptr, len);
-            });
+                try { cts.Cancel(); } catch { }
+                IntPtr tok = Volatile.Read(ref nativeToken);
+                if (tok != IntPtr.Zero) NativeCore.CancelTrigger(tok);
+            }
+
+            private bool TryAcquire(out IntPtr tok)
+            {
+                while (true)
+                {
+                    int cur = Volatile.Read(ref refs);
+                    if (cur <= 0)
+                    {
+                        tok = IntPtr.Zero;
+                        return false;
+                    }
+                    if (Interlocked.CompareExchange(ref refs, cur + 1, cur) == cur)
+                    {
+                        tok = Volatile.Read(ref nativeToken);
+                        return tok != IntPtr.Zero;
+                    }
+                }
+            }
+
+            private void Release()
+            {
+                if (Interlocked.Decrement(ref refs) == 0)
+                {
+                    IntPtr tok = Interlocked.Exchange(ref nativeToken, IntPtr.Zero);
+                    if (tok != IntPtr.Zero) NativeCore.CancelDestroy(tok);
+                }
+            }
+
+            public T Run<T>(Func<T> fn, T onCancelled = default)
+            {
+                if (IsCancelled || !TryAcquire(out IntPtr tok)) return onCancelled;
+                NativeCore.CancelEnter(tok);
+                try
+                {
+                    return IsCancelled ? onCancelled : fn();
+                }
+                finally
+                {
+                    NativeCore.CancelLeave();
+                    Release();
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref disposed, 1) == 0)
+                {
+                    Cancel();
+                    Release();
+                }
+            }
         }
+
+        private static Task<T> RunScoped<T>(AsyncScope scope, Func<T> fn, Func<T> onCancelled = null)
+        {
+            T Fallback() => onCancelled != null ? onCancelled() : default;
+            if (scope == null) return Task.Run(fn);
+            if (scope.IsCancelled) return Task.FromResult(Fallback());
+            return Task.Run(() => scope.IsCancelled ? Fallback() : scope.Run(fn, Fallback()));
+        }
+
+        public static Task<FeedPage> Search(string query, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtSearch(query, continuation ?? "", out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
         // The videos after videoId in a playlist / mix (page.Title: the list's name).
-        public static Task<FeedPage> Playlist(string videoId, string playlistId)
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtPlaylist(videoId, playlistId, out uint len);
-                return ParsePageBin(ptr, len);
-            });
-        }
+        public static Task<FeedPage> Playlist(string videoId, string playlistId, AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtPlaylist(videoId, playlistId, out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
         // A whole playlist, in order and paged (page.Title on the first page).
-        public static Task<FeedPage> PlaylistPage(string playlistId, string continuation = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtPlaylistPage(playlistId, continuation ?? "", out uint len);
-                return ParsePageBin(ptr, len);
-            });
-        }
+        public static Task<FeedPage> PlaylistPage(string playlistId, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtPlaylistPage(playlistId, continuation ?? "", out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
-        public static Task<FeedPage> Channel(string channelId, string continuation = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtChannel(channelId, continuation ?? "", out uint len);
-                return ParsePageBin(ptr, len);
-            });
-        }
+        public static Task<FeedPage> Channel(string channelId, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtChannel(channelId, continuation ?? "", out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
-        public static Task<VideoDetails> Details(string videoId)
+        public static Task<VideoDetails> Details(string videoId, AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.YtDetails(videoId),
                 root => new VideoDetails
                 {
@@ -192,51 +250,51 @@ namespace ForgeTube.Data
                     Date = Json.Str(root, "date"), LikeCount = Json.Str(root, "likeCount"),
                     Subscribed = (int)Json.Long(root, "subscribed", -1), Error = Json.Str(root, "error", null),
                 },
-                err => new VideoDetails { Error = err }));
+                err => new VideoDetails { Error = err }),
+                () => new VideoDetails { Error = "cancelled" });
         }
 
-        public static Task<string> Subscribe(string channelId, bool subscribe) =>
-            Task.Run(() => ParseNative(NativeCore.YtSubscribe(channelId, subscribe), root => Json.Str(root, "error", null), err => err));
+        public static Task<string> Subscribe(string channelId, bool subscribe, AsyncScope scope = null) =>
+            RunScoped(scope, () => ParseNative(NativeCore.YtSubscribe(channelId, subscribe), root => Json.Str(root, "error", null), err => err),
+                      () => "cancelled");
 
         // continuation: "" = first page, else a page / sort continuation.
-        public static Task<CommentPage> Comments(string videoId, string continuation = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtComments(videoId, continuation ?? "", out uint len);
-                return ParseCommentsBin(ptr, len);
-            });
-        }
+        public static Task<CommentPage> Comments(string videoId, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParseCommentsBin(NativeCore.YtComments(videoId, continuation ?? "", out uint len), len),
+                      () => new CommentPage { Error = "cancelled" });
 
         // Returns (the created comment or null, error or null).
-        public static Task<(Comment, string)> PostComment(string createParams, string text)
+        public static Task<(Comment, string)> PostComment(string createParams, string text, AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.YtPostComment(createParams, text),
                 root =>
                 {
                     string error = Json.Str(root, "error", null);
                     return (error == null && Json.TryObj(root, "comment", out JsonElement c) ? ToComment(c) : null, error);
                 },
-                err => ((Comment)null, err)));
+                err => ((Comment)null, err)),
+                () => ((Comment)null, "cancelled"));
         }
 
         // A reply in the thread of commentId. Returns (the created reply or null, error or null).
-        public static Task<(Comment, string)> PostReply(string videoId, string commentId, string text)
+        public static Task<(Comment, string)> PostReply(string videoId, string commentId, string text, AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.YtPostReply(videoId, commentId, text),
                 root =>
                 {
                     string error = Json.Str(root, "error", null);
                     return (error == null && Json.TryObj(root, "comment", out JsonElement c) ? ToComment(c) : null, error);
                 },
-                err => ((Comment)null, err)));
+                err => ((Comment)null, err)),
+                () => ((Comment)null, "cancelled"));
         }
 
         // action: like, unlike, dislike, undislike. Returns the error or null.
-        public static Task<string> CommentAction(string videoId, string commentId, string action) =>
-            Task.Run(() => ParseNative(NativeCore.YtCommentAction(videoId, commentId, action), root => Json.Str(root, "error", null), err => err));
+        public static Task<string> CommentAction(string videoId, string commentId, string action, AsyncScope scope = null) =>
+            RunScoped(scope, () => ParseNative(NativeCore.YtCommentAction(videoId, commentId, action), root => Json.Str(root, "error", null), err => err),
+                      () => "cancelled");
 
         private static Comment ToComment(JsonElement o)
         {
@@ -250,28 +308,18 @@ namespace ForgeTube.Data
             };
         }
 
-        public static Task<FeedPage> Related(string videoId, string continuation = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtRelated(videoId, continuation ?? "", out uint len);
-                return ParsePageBin(ptr, len);
-            });
-        }
+        public static Task<FeedPage> Related(string videoId, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtRelated(videoId, continuation ?? "", out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
         // Signed-in feeds: FEwhat_to_watch (recommended), FEsubscriptions, FEhistory.
-        public static Task<FeedPage> Browse(string browseId, string continuation = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtBrowse(browseId, continuation ?? "", out uint len);
-                return ParsePageBin(ptr, len);
-            });
-        }
+        public static Task<FeedPage> Browse(string browseId, string continuation = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParsePageBin(NativeCore.YtBrowse(browseId, continuation ?? "", out uint len), len),
+                      () => new FeedPage { Error = "cancelled" });
 
-        public static Task<List<string>> Suggest(string query)
+        public static Task<List<string>> Suggest(string query, AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.YtSuggest(query),
                 root =>
                 {
@@ -290,12 +338,13 @@ namespace ForgeTube.Data
                     }
                     return list;
                 },
-                _ => new List<string>()));
+                _ => new List<string>()),
+                () => new List<string>());
         }
 
-        public static Task<List<SkipSegment>> SponsorSegments(string videoId)
+        public static Task<List<SkipSegment>> SponsorSegments(string videoId, AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.SbSegments(videoId),
                 root =>
                 {
@@ -315,18 +364,21 @@ namespace ForgeTube.Data
                     list.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
                     return list;
                 },
-                _ => new List<SkipSegment>()));
+                _ => new List<SkipSegment>()),
+                () => new List<SkipSegment>());
         }
 
         public static bool SignedIn() =>
             ParseNative(NativeCore.AuthStatus(), root => Json.Bool(root, "signedIn"), _ => false);
 
         // {deviceCode, userCode, verificationUrl, qrUrl, interval, expiresIn} or {error}
-        public static Task<object> BeginSignIn() => Task.Run(() => Call(NativeCore.AuthBegin()));
+        public static Task<object> BeginSignIn(AsyncScope scope = null) =>
+            RunScoped(scope, () => Call(NativeCore.AuthBegin()), () => (object)new Dictionary<string, object> { ["error"] = "cancelled" });
 
         // "pending" | "slow_down" | "done" | "denied" | "expired" | "failed"
-        public static Task<string> PollSignIn(string deviceCode) =>
-            Task.Run(() => ParseNative(NativeCore.AuthPoll(deviceCode), root => Json.Str(root, "status", "failed"), _ => "failed"));
+        public static Task<string> PollSignIn(string deviceCode, AsyncScope scope = null) =>
+            RunScoped(scope, () => ParseNative(NativeCore.AuthPoll(deviceCode), root => Json.Str(root, "status", "failed"), _ => "failed"),
+                      () => "cancelled");
 
         public static void SignOut() => NativeCore.AuthSignOut();
 
@@ -419,25 +471,20 @@ namespace ForgeTube.Data
         }
 
         // Timed subtitle lines of a caption track, machine-translated when translateTo is set. Null on error.
-        public static Task<List<CaptionCue>> Captions(string url, string translateTo = "")
-        {
-            return Task.Run(() =>
-            {
-                IntPtr ptr = NativeCore.YtCaptions(url, translateTo ?? "", out uint len);
-                return ParseCaptionsBin(ptr, len);
-            });
-        }
+        public static Task<List<CaptionCue>> Captions(string url, string translateTo = "", AsyncScope scope = null) =>
+            RunScoped(scope, () => ParseCaptionsBin(NativeCore.YtCaptions(url, translateTo ?? "", out uint len), len));
 
-        public static Task<AccountInfo> Account()
+        public static Task<AccountInfo> Account(AsyncScope scope = null)
         {
-            return Task.Run(() => ParseNative(
+            return RunScoped(scope, () => ParseNative(
                 NativeCore.AuthAccount(),
                 root => new AccountInfo
                 {
                     Name = Json.Str(root, "name"), Handle = Json.Str(root, "handle"), Photo = Json.Str(root, "photo"),
                     Error = Json.Str(root, "error", null),
                 },
-                err => new AccountInfo { Error = err }));
+                err => new AccountInfo { Error = err }),
+                () => new AccountInfo { Error = "cancelled" });
         }
 
         // All signed-in accounts (cached profiles; no network call). The active one has Active == true.

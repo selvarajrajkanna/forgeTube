@@ -104,12 +104,19 @@ void for_each_element(Cursor c, Fn&& fn) {
 
 constexpr uint64_t kMaxElemBytes = 128ULL << 20;
 
+// Fast-path for YouTube's standard 1 ms WebM TimecodeScale (avoids 64-bit soft division per frame on AArch32).
+inline int64_t ticks_to_ms(int64_t ticks, uint64_t scale) {
+    if (ticks <= 0) return 0;
+    if (scale == 1000000ull) return ticks;
+    const uint64_t ns = static_cast<uint64_t>(ticks) * scale;
+    return static_cast<int64_t>((ns + 500000ull) / 1000000ull);
+}
+
 }  // namespace
 
 bool WebmReader::read_vint(uint64_t& value, bool keep_marker, bool& unknown) {
     uint8_t b[8];
-    if (read_(b, 1) != 1) return false;
-    offset_ += 1;
+    if (read_bytes(b, 1) != 1) return false;
     if (b[0] == 0) {
         error_ = "bad EBML vint";
         return false;
@@ -120,8 +127,7 @@ bool WebmReader::read_vint(uint64_t& value, bool keep_marker, bool& unknown) {
         return false;
     }
     if (len > 1) {
-        size_t got = read_(b + 1, static_cast<size_t>(len - 1));
-        offset_ += got;
+        size_t got = read_bytes(b + 1, static_cast<size_t>(len - 1));
         if (got != static_cast<size_t>(len - 1)) return false;
     }
     Cursor c{b, b + len};
@@ -142,22 +148,11 @@ bool WebmReader::read_exact(std::vector<uint8_t>& buf, uint64_t n) {
         return false;
     }
     buf.resize(static_cast<size_t>(n));
-    size_t got = n ? read_(buf.data(), buf.size()) : 0;
-    offset_ += got;
+    size_t got = n ? read_bytes(buf.data(), buf.size()) : 0;
     return got == n;
 }
 
-bool WebmReader::skip(uint64_t n) {
-    uint8_t tmp[16 * 1024];
-    while (n > 0) {
-        size_t want = static_cast<size_t>(std::min<uint64_t>(n, sizeof tmp));
-        size_t got = read_(tmp, want);
-        offset_ += got;
-        if (got != want) return false;
-        n -= got;
-    }
-    return true;
-}
+bool WebmReader::skip(uint64_t n) { return skip_bytes(n); }
 
 bool WebmReader::read_header() {
     track_.container = Container::WebM;
@@ -341,7 +336,7 @@ void WebmReader::parse_cues(std::span<const uint8_t> cues) {
             }
         });
         if (!have_position) return;
-        int64_t ms = static_cast<int64_t>(time * timecode_scale_ / 1000000);
+        int64_t ms = ticks_to_ms(static_cast<int64_t>(time), timecode_scale_);
         segments_.push_back({segment_data_ + position, ms, 0});
     });
 }
@@ -364,8 +359,7 @@ bool WebmReader::parse_block(const uint8_t* p, size_t n, bool has_reference,
     }
     Sample s;
     s.data.assign(c.p, c.end, pool_.get());
-    int64_t ns = std::max<int64_t>(0, (cluster_time_ + rel) * static_cast<int64_t>(timecode_scale_));
-    s.pts_ms = (ns + 500000) / 1000000;
+    s.pts_ms = ticks_to_ms(cluster_time_ + rel, timecode_scale_);
     s.key = !has_reference;
     out.push_back(std::move(s));
     return true;
@@ -458,9 +452,7 @@ bool WebmReader::read_fragment(std::deque<Sample>& out) {
                 return false;
             }
             uint8_t hdr[3];
-            size_t hgot = read_(hdr, 3);
-            offset_ += hgot;
-            if (hgot != 3) {
+            if (read_bytes(hdr, 3) != 3) {
                 rollback_if_unflushed();
                 error_ = "truncated element";
                 return false;
@@ -484,16 +476,13 @@ bool WebmReader::read_fragment(std::deque<Sample>& out) {
             Sample s;
             if (payload_len > 0) {
                 s.data.allocate(static_cast<size_t>(payload_len), pool_.get());
-                size_t pgot = read_(s.data.data(), s.data.size());
-                offset_ += pgot;
-                if (pgot != s.data.size()) {
+                if (read_bytes(s.data.data(), s.data.size()) != s.data.size()) {
                     rollback_if_unflushed();
                     error_ = "truncated element";
                     return false;
                 }
             }
-            int64_t ns = std::max<int64_t>(0, (cluster_time_ + rel) * static_cast<int64_t>(timecode_scale_));
-            s.pts_ms = (ns + 500000) / 1000000;
+            s.pts_ms = ticks_to_ms(cluster_time_ + rel, timecode_scale_);
             s.key = (flags & 0x80) != 0;
             out.push_back(std::move(s));
             if (!flush_ready_batch()) return false;

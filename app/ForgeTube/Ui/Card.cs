@@ -19,6 +19,7 @@ namespace ForgeTube.Ui
 
         private readonly int width, thumbH;
         private static readonly Shadow FocusShadow = new Shadow(24f, new Color(0f, 0f, 0f, 0.7f), new Vector2(0f, 8f));
+        private static readonly Color BadgeBg = new Color(0f, 0f, 0f, 0.82f);
         private readonly ImageView thumb;
         private readonly ImageView info;
         private readonly View infoTopPatch;
@@ -94,7 +95,7 @@ namespace ForgeTube.Ui
             if (!string.IsNullOrEmpty(badge))
             {
                 duration = Widgets.Label(" " + badge + " ", Theme.SmallSize - 2, Theme.Text);
-                duration.BackgroundColor = Item.Live ? Theme.Accent : new Color(0, 0, 0, 0.82f);
+                duration.BackgroundColor = Item.Live ? Theme.Accent : BadgeBg;
                 Widgets.Round(duration, 4);
                 duration.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
                 duration.PivotPoint = Tizen.NUI.PivotPoint.BottomRight;
@@ -187,7 +188,7 @@ namespace ForgeTube.Ui
                     {
                         duration.Text = " " + badge + " ";
                     }
-                    duration.BackgroundColor = item.Live ? Theme.Accent : new Color(0, 0, 0, 0.82f);
+                    duration.BackgroundColor = item.Live ? Theme.Accent : BadgeBg;
                 }
                 else if (duration != null)
                 {
@@ -215,16 +216,12 @@ namespace ForgeTube.Ui
 
         private static string MetaLine(VideoItem item)
         {
-            string line = item.Channel;
-            if (!string.IsNullOrEmpty(item.Views))
-            {
-                line += " • " + item.Views;
-            }
-            if (!string.IsNullOrEmpty(item.Published))
-            {
-                line += " • " + item.Published;
-            }
-            return line;
+            string ch = item.Channel ?? "";
+            bool hasV = !string.IsNullOrEmpty(item.Views);
+            bool hasP = !string.IsNullOrEmpty(item.Published);
+            if (!hasV && !hasP) return ch;
+            if (hasV && hasP) return string.Concat(ch, " • ", item.Views, " • ", item.Published);
+            return string.Concat(ch, " • ", hasV ? item.Views : item.Published);
         }
 
         public void UpdateProgress()

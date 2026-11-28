@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -103,8 +105,19 @@ public:
     static constexpr size_t kDefaultSlabBytes = 512 * 1024;
     static constexpr size_t kDefaultMaxCached = 16;
 
+    struct AlignedDeleter {
+        void operator()(uint8_t* p) const noexcept {
+            if (p) ::operator delete[](p, std::align_val_t{64});
+        }
+    };
+
+    static std::unique_ptr<uint8_t[], AlignedDeleter> alloc_aligned(size_t n) {
+        return std::unique_ptr<uint8_t[], AlignedDeleter>(
+            static_cast<uint8_t*>(::operator new[](n, std::align_val_t{64})));
+    }
+
     struct Slab {
-        std::unique_ptr<uint8_t[]> mem;
+        std::unique_ptr<uint8_t[], AlignedDeleter> mem;
         size_t cap = 0;
         size_t used = 0;
     };
@@ -120,7 +133,7 @@ public:
         const size_t aligned = (n + 63u) & ~size_t{63};
         if (aligned > slab_bytes_) {
             auto slab = std::make_shared<Slab>();
-            slab->mem = std::make_unique_for_overwrite<uint8_t[]>(n);
+            slab->mem = alloc_aligned(n);
             slab->cap = n;
             slab->used = n;
             return {std::move(slab), 0};
@@ -147,7 +160,7 @@ private:
         }
         if (!raw) {
             raw = new Slab();
-            raw->mem = std::make_unique_for_overwrite<uint8_t[]>(slab_bytes_);
+            raw->mem = alloc_aligned(slab_bytes_);
             raw->cap = slab_bytes_;
         }
         raw->used = 0;
@@ -200,7 +213,7 @@ struct SampleBuffer {
             offset = off;
         } else {
             slab = std::make_shared<SamplePool::Slab>();
-            slab->mem = std::make_unique_for_overwrite<uint8_t[]>(n);
+            slab->mem = SamplePool::alloc_aligned(n);
             slab->cap = n;
             slab->used = n;
             offset = 0;
@@ -244,6 +257,64 @@ public:
     const std::string& error() const { return error_; }
 
 protected:
+    explicit Demuxer(ReadFn read = {}, uint64_t offset = 0) : read_(std::move(read)), offset_(offset) {}
+
+    // Buffered small-header reads via a 256B cache-aligned lookahead, with zero-copy bypass for >= 256B payloads.
+    size_t read_bytes(void* dst, size_t n) {
+        if (n == 0) return 0;
+        const size_t avail = la_len_ - la_pos_;
+        if (n <= avail) {
+            std::memcpy(dst, lookahead_ + la_pos_, n);
+            la_pos_ += n;
+            offset_ += n;
+            return n;
+        }
+        auto* out = static_cast<uint8_t*>(dst);
+        if (avail > 0) {
+            std::memcpy(out, lookahead_ + la_pos_, avail);
+            la_pos_ = la_len_ = 0;
+            offset_ += avail;
+        }
+        const size_t rem = n - avail;
+        if (rem >= sizeof(lookahead_)) {
+            const size_t got = read_(out + avail, rem);
+            offset_ += got;
+            return avail + got;
+        }
+        la_len_ = read_(lookahead_, sizeof(lookahead_));
+        const size_t take = std::min(rem, la_len_);
+        if (take > 0) std::memcpy(out + avail, lookahead_, take);
+        la_pos_ = take;
+        offset_ += take;
+        return avail + take;
+    }
+
+    bool skip_bytes(uint64_t n) {
+        const uint64_t avail = la_len_ - la_pos_;
+        if (n <= avail) {
+            la_pos_ += static_cast<size_t>(n);
+            offset_ += n;
+            return true;
+        }
+        n -= avail;
+        offset_ += avail;
+        la_pos_ = la_len_ = 0;
+        uint8_t tmp[16 * 1024];
+        while (n > 0) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(n, sizeof(tmp)));
+            const size_t got = read_(tmp, want);
+            offset_ += got;
+            if (got != want) return false;
+            n -= got;
+        }
+        return true;
+    }
+
+    ReadFn read_;
+    uint64_t offset_ = 0;
+    alignas(64) uint8_t lookahead_[256]{};
+    size_t la_pos_ = 0;
+    size_t la_len_ = 0;
     TrackInfo track_;
     std::string error_;
     std::vector<Segment> segments_;

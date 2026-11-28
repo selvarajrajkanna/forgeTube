@@ -156,7 +156,9 @@ private:
     std::atomic<bool> shutting_down_esp_{false};
     std::atomic<double> playback_rate_{1.0};
     std::atomic<int32_t> dsp_bits_{0}, dsp_hf_{0};
-    std::atomic<bool> prepared_{false}, prepare_failed_{false}, paused_{false}, eos_{false}, dsp_confirmed_{false};
+    std::atomic<bool> prepared_{false}, prepare_failed_{false}, start_failed_{false}, paused_{false}, eos_{false},
+                      dsp_confirmed_{false};
+    std::atomic<int64_t> deferred_seek_ms_{0};
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
     std::atomic<uint32_t> errors_{0}, stalls_{0}, dropped_frames_{0}, video_bitrate_kbps_{0};

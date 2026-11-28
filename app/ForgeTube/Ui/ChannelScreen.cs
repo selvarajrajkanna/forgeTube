@@ -62,7 +62,7 @@ namespace ForgeTube.Ui
         // The first page also carries the channel header.
         private async Task<FeedPage> LoadPage(string continuation)
         {
-            FeedPage page = await YouTube.Channel(channelId, continuation);
+            FeedPage page = await YouTube.Channel(channelId, continuation, Scope);
             if (IsDisposed)
             {
                 return page;
@@ -108,7 +108,7 @@ namespace ForgeTube.Ui
             }
             busy = true;
             bool subscribe = subscribed != 1;
-            string error = await YouTube.Subscribe(channelId, subscribe);
+            string error = await YouTube.Subscribe(channelId, subscribe, Scope);
             busy = false;
             if (IsDisposed)
             {
@@ -139,6 +139,7 @@ namespace ForgeTube.Ui
 
         public override void OnDestroy()
         {
+            base.OnDestroy();
             grid.Dispose();
         }
 

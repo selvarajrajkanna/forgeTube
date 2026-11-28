@@ -150,6 +150,22 @@ int64_t mul_div_i64(int64_t a, uint64_t b, uint64_t c) {
     return neg ? -static_cast<int64_t>(res) : static_cast<int64_t>(res);
 }
 
+// Integer (ticks * 1000 + timescale/2) / timescale: uses 32-bit hardware UDIV on AArch32 when in range,
+// avoiding __aeabi_l2d / __aeabi_d2lz soft-float conversions per sample.
+inline int64_t scale_ticks_to_ms(int64_t ticks, uint32_t timescale) {
+    if (ticks <= 0 || timescale == 0) return 0;
+    if (timescale == 1000u) return ticks;
+    const uint64_t u = static_cast<uint64_t>(ticks);
+    const uint32_t half = timescale >> 1;
+    if (u <= (UINT32_MAX - half) / 1000u) {
+        return static_cast<int64_t>((static_cast<uint32_t>(u) * 1000u + half) / timescale);
+    }
+    if (u <= (UINT64_MAX - half) / 1000u) {
+        return static_cast<int64_t>((u * 1000ull + half) / timescale);
+    }
+    return static_cast<int64_t>(mul_div_u64(u, 1000ull, timescale));
+}
+
 }  // namespace
 
 bool Fmp4Reader::read_exact(std::vector<uint8_t>& buf, uint64_t n) {
@@ -158,34 +174,20 @@ bool Fmp4Reader::read_exact(std::vector<uint8_t>& buf, uint64_t n) {
         return false;
     }
     buf.resize(static_cast<size_t>(n));
-    size_t got = n ? read_(buf.data(), buf.size()) : 0;
-    offset_ += got;
+    size_t got = n ? read_bytes(buf.data(), buf.size()) : 0;
     return got == n;
 }
 
-bool Fmp4Reader::skip(uint64_t n) {
-    uint8_t tmp[16 * 1024];
-    while (n > 0) {
-        size_t want = static_cast<size_t>(std::min<uint64_t>(n, sizeof tmp));
-        size_t got = read_(tmp, want);
-        offset_ += got;
-        if (got != want) return false;
-        n -= got;
-    }
-    return true;
-}
+bool Fmp4Reader::skip(uint64_t n) { return skip_bytes(n); }
 
 bool Fmp4Reader::read_box_header(uint32_t& type, uint64_t& payload) {
     uint8_t h[16];
-    size_t got = read_(h, 8);
-    offset_ += got;
-    if (got != 8) return false;
+    if (read_bytes(h, 8) != 8) return false;
     uint64_t size = (uint32_t(h[0]) << 24) | (uint32_t(h[1]) << 16) | (uint32_t(h[2]) << 8) | h[3];
     type = (uint32_t(h[4]) << 24) | (uint32_t(h[5]) << 16) | (uint32_t(h[6]) << 8) | h[7];
     uint64_t header = 8;
     if (size == 1) {
-        if (read_(h + 8, 8) != 8) return false;
-        offset_ += 8;
+        if (read_bytes(h + 8, 8) != 8) return false;
         size = 0;
         for (int i = 8; i < 16; ++i) size = size << 8 | h[i];
         header = 16;
@@ -462,7 +464,7 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
 }
 
 bool Fmp4Reader::parse_moof(std::span<const uint8_t> moof, uint64_t moof_start) {
-    runs_.clear();
+    active_runs_ = 0;
     Cursor root{moof.data(), moof.data() + moof.size()};
     for_each_box(root, [&](uint32_t type, Cursor traf) {
         if (type != fourcc("traf")) return;
@@ -491,7 +493,8 @@ bool Fmp4Reader::parse_moof(std::span<const uint8_t> moof, uint64_t moof_start) 
                 uint8_t version = uint8_t(vf >> 24);
                 uint32_t flags = vf & 0xffffff;
                 uint32_t count = c.u32();
-                Run run;
+                if (active_runs_ == runs_.size()) runs_.emplace_back();
+                Run& run = runs_[active_runs_++];
                 if (flags & 0x1) {
                     int32_t data_offset = static_cast<int32_t>(c.u32());
                     run.data_start = base + static_cast<uint64_t>(static_cast<int64_t>(data_offset));
@@ -503,29 +506,25 @@ bool Fmp4Reader::parse_moof(std::span<const uint8_t> moof, uint64_t moof_start) 
                                      ((flags & 0x400) ? 4 : 0) + ((flags & 0x800) ? 4 : 0);
                 uint32_t max_count = entry_bytes ? static_cast<uint32_t>(c.left() / entry_bytes) : std::min<uint32_t>(count, 65536);
                 count = std::min(count, max_count);
-                run.durations.reserve(count);
-                run.sizes.reserve(count);
-                run.flags.reserve(count);
-                run.ctos.reserve(count);
+                run.samples.clear();
+                run.samples.reserve(count);
                 uint64_t run_bytes = 0;
                 for (uint32_t i = 0; i < count; ++i) {
-                    run.durations.push_back((flags & 0x100) ? c.u32() : def_duration);
-                    uint32_t sz = (flags & 0x200) ? c.u32() : def_size;
-                    run.sizes.push_back(sz);
+                    const uint32_t dur = (flags & 0x100) ? c.u32() : def_duration;
+                    const uint32_t sz = (flags & 0x200) ? c.u32() : def_size;
                     run_bytes += sz;
-                    uint32_t sf = (flags & 0x400) ? c.u32() : (i == 0 && (flags & 0x4) ? first_flags : def_flags);
-                    run.flags.push_back(sf);
-                    uint32_t cto = (flags & 0x800) ? c.u32() : 0;
-                    run.ctos.push_back(version == 0 ? static_cast<int32_t>(std::min<uint32_t>(cto, INT32_MAX))
-                                                    : static_cast<int32_t>(cto));
+                    const uint32_t sf = (flags & 0x400) ? c.u32() : (i == 0 && (flags & 0x4) ? first_flags : def_flags);
+                    const uint32_t cto_raw = (flags & 0x800) ? c.u32() : 0;
+                    const int32_t cto = version == 0 ? static_cast<int32_t>(std::min<uint32_t>(cto_raw, INT32_MAX))
+                                                     : static_cast<int32_t>(cto_raw);
+                    run.samples.push_back(RunSample{dur, sz, sf, cto});
                 }
                 next_data_pos = run.data_start + run_bytes;
                 has_prev_run = true;
-                runs_.push_back(std::move(run));
             }
         });
     });
-    return !runs_.empty();
+    return active_runs_ > 0;
 }
 
 bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
@@ -557,33 +556,33 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                 error_ = "moof without trun";
                 return false;
             }
-        } else if (type == fourcc("mdat") && !runs_.empty()) {
+        } else if (type == fourcc("mdat") && active_runs_ > 0) {
             if (payload > kMaxBoxBytes) {
                 error_ = "box too large";
                 return false;
             }
             const uint64_t mdat_end = payload_start + payload;
-            const double to_ms = 1000.0 / track_.timescale;
             const size_t initial_out = out.size();
             const uint64_t initial_dts = next_dts_;
+            const std::span<const Run> runs(runs_.data(), active_runs_);
 
             // Fast zero-copy path (100% of YouTube DASH fMP4): verify runs are monotonic inside mdat
             // and stream each sample straight into Sample::data without retaining a multi-MB frag_buf_.
             bool can_stream = !from_pending && mdat_end >= payload_start;
             if (can_stream) {
                 uint64_t cursor = payload_start;
-                for (const Run& run : runs_) {
+                for (const Run& run : runs) {
                     uint64_t at = run.data_start;
                     if (at < cursor || at > mdat_end) {
                         can_stream = false;
                         break;
                     }
-                    for (uint32_t sz : run.sizes) {
-                        if (sz > mdat_end - at) {
+                    for (const RunSample& rs : run.samples) {
+                        if (rs.size > mdat_end - at) {
                             can_stream = false;
                             break;
                         }
-                        at += sz;
+                        at += rs.size;
                     }
                     if (!can_stream) break;
                     cursor = at;
@@ -599,35 +598,32 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                         next_dts_ = initial_dts;
                     }
                 };
-                for (const Run& run : runs_) {
+                for (const Run& run : runs) {
                     if (run.data_start > offset_ && !skip(run.data_start - offset_)) {
                         rollback_if_unflushed();
                         error_ = "truncated box";
                         return false;
                     }
-                    for (size_t i = 0; i < run.sizes.size(); ++i) {
+                    for (const RunSample& rs : run.samples) {
                         Sample s;
-                        const size_t sz = run.sizes[i];
-                        if (sz > 0) {
-                            s.data.allocate(sz, pool_.get());
-                            size_t got = read_(s.data.data(), sz);
-                            offset_ += got;
-                            if (got != sz) {
+                        if (rs.size > 0) {
+                            s.data.allocate(rs.size, pool_.get());
+                            if (read_bytes(s.data.data(), rs.size) != rs.size) {
                                 rollback_if_unflushed();
                                 error_ = "truncated box";
                                 return false;
                             }
                         }
-                        int64_t pts = static_cast<int64_t>(next_dts_) + run.ctos[i] - track_.media_time;
-                        s.pts_ms = static_cast<int64_t>(std::max<int64_t>(pts, 0) * to_ms + 0.5);
-                        s.duration_ms = static_cast<int64_t>(run.durations[i] * to_ms + 0.5);
-                        s.key = !(run.flags[i] & 0x10000);
+                        const int64_t pts = static_cast<int64_t>(next_dts_) + rs.cto - track_.media_time;
+                        s.pts_ms = scale_ticks_to_ms(pts, track_.timescale);
+                        s.duration_ms = scale_ticks_to_ms(rs.duration, track_.timescale);
+                        s.key = !(rs.flags & 0x10000);
                         out.push_back(std::move(s));
-                        next_dts_ += run.durations[i];
+                        next_dts_ += rs.duration;
                         if (batch_cb_ && out.size() >= kStreamBatch) {
                             streamed_any = true;
                             if (!batch_cb_(out)) {
-                                runs_.clear();
+                                active_runs_ = 0;
                                 return false;
                             }
                         }
@@ -638,7 +634,7 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                     error_ = "truncated box";
                     return false;
                 }
-                runs_.clear();
+                active_runs_ = 0;
                 return true;
             }
 
@@ -648,10 +644,10 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                 return false;
             }
             const uint64_t buf_end = payload_start + buf.size();
-            for (const Run& run : runs_) {
+            for (const Run& run : runs) {
                 uint64_t at = run.data_start;
-                for (size_t i = 0; i < run.sizes.size(); ++i) {
-                    if (at < payload_start || at > buf_end || run.sizes[i] > buf_end - at) {
+                for (const RunSample& rs : run.samples) {
+                    if (at < payload_start || at > buf_end || rs.size > buf_end - at) {
                         out.resize(initial_out);
                         next_dts_ = initial_dts;
                         error_ = "sample outside mdat";
@@ -659,17 +655,17 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                     }
                     Sample s;
                     const uint8_t* src = buf.data() + (at - payload_start);
-                    s.data.assign(src, src + run.sizes[i], pool_.get());
-                    int64_t pts = static_cast<int64_t>(next_dts_) + run.ctos[i] - track_.media_time;
-                    s.pts_ms = static_cast<int64_t>(std::max<int64_t>(pts, 0) * to_ms + 0.5);
-                    s.duration_ms = static_cast<int64_t>(run.durations[i] * to_ms + 0.5);
-                    s.key = !(run.flags[i] & 0x10000);
+                    s.data.assign(src, src + rs.size, pool_.get());
+                    const int64_t pts = static_cast<int64_t>(next_dts_) + rs.cto - track_.media_time;
+                    s.pts_ms = scale_ticks_to_ms(pts, track_.timescale);
+                    s.duration_ms = scale_ticks_to_ms(rs.duration, track_.timescale);
+                    s.key = !(rs.flags & 0x10000);
                     out.push_back(std::move(s));
-                    next_dts_ += run.durations[i];
-                    at += run.sizes[i];
+                    next_dts_ += rs.duration;
+                    at += rs.size;
                 }
             }
-            runs_.clear();
+            active_runs_ = 0;
             if (frag_buf_.capacity() > 256 * 1024) std::vector<uint8_t>().swap(frag_buf_);
             return true;
         } else if (!from_pending) {

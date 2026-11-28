@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <initializer_list>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -43,6 +44,21 @@ void pin_thread_core(int core) {
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #else
     (void)core;
+#endif
+}
+
+void pin_thread_cores(std::initializer_list<int> cores) {
+#if defined(__linux__)
+    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 4) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int core : cores) {
+        if (core >= 0 && core < ncpu) CPU_SET(core, &set);
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+    (void)cores;
 #endif
 }
 
@@ -597,6 +613,8 @@ bool Player::start() {
 
         prepared_ = false;
         prepare_failed_ = false;
+        start_failed_ = false;
+        deferred_seek_ms_ = 0;
         dsp_confirmed_ = false;
         paused_ = false;
         eos_ = false;
@@ -611,6 +629,7 @@ bool Player::start() {
             int64_t target = std::min<int64_t>(cfg_.start_ms, duration_ms_ > 0 ? duration_ms_ - 1000 : cfg_.start_ms);
             rc = api_->seek(handle_, static_cast<uint64_t>(target));
             OLOG("esp start position %lld ms -> %d", static_cast<long long>(target), rc);
+            if (rc != 0) deferred_seek_ms_ = target;
             feed_from_ms_ = target;
             position_ms_ = target;
             for (Source& src : sources) {
@@ -670,12 +689,13 @@ bool Player::start() {
                 // Only a starved network says nothing about PCM: packets that were fed but never prepared
                 // count as a rejection, so g_cached_pcm_bits can latch and later videos skip the probing.
                 if (!rejected && !fed) all_pcm_rejected = false;
-                if (!rejected && (cached > 0 || !fed)) {
-                    // Slow network/resume loading, not a TV PCM rejection: keep DSP active and let control_loop() wait.
-                    OLOG("audio dsp: prepare still loading (%s), keeping PCM_S%dLE", fed ? "buffering" : "network",
-                         pcm_bits);
+                if (!rejected && !fed && cached > 0) {
+                    // Slow network/resume loading with a known-good PCM mode: keep DSP active and let
+                    // control_loop() finish waiting (bounded by its prepare timeout).
+                    OLOG("audio dsp: prepare still loading (network), keeping PCM_S%dLE", pcm_bits);
                 } else {
-                    OLOG("audio dsp: esp prepare %s for PCM_S%dLE", rejected ? "failed" : "timed out", pcm_bits);
+                    OLOG("audio dsp: esp prepare %s for PCM_S%dLE (fed=%d cached=%d)",
+                         rejected ? "failed" : "timed out", pcm_bits, fed ? 1 : 0, cached);
                     running_ = false;
                     for (Source& src : sources) stop_track(*src.track);
                     teardown_esp();
@@ -898,6 +918,7 @@ void Player::push_samples(Track& t, std::deque<media::Sample>& samples) {
 
 void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource* source_raw) {
     if (t.type == esp::STREAM_VIDEO) pin_thread_core(3);
+    else pin_thread_cores({1, 3});
     std::unique_ptr<media::Demuxer> reader(reader_raw);
     std::unique_ptr<net::StreamSource> source(source_raw);
     // Published so stop_track()/stop() can shutdown(2) the socket under a blocked read.
@@ -1003,6 +1024,14 @@ bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* dat
         }
         OLOG("%s feed: submit status %d at pts=%lld size=%u", stream_name(type), st,
              static_cast<long long>(pts_ms), pkt.buffer_size);
+        if (!prepared_.load(std::memory_order_relaxed)) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                prepare_failed_ = true;
+            }
+            state_cv_.notify_all();
+            return false;
+        }
         return true;
     }
 }
@@ -1011,6 +1040,8 @@ void Player::feed_loop(Track& t) {
     if (t.type == esp::STREAM_AUDIO) {
         pin_thread_core(2);
         enable_fp_flush_to_zero();
+    } else {
+        pin_thread_cores({1, 3});
     }
     {
         std::unique_lock<std::mutex> lock(t.mutex);
@@ -1102,16 +1133,29 @@ void Player::feed_loop(Track& t) {
 }
 
 void Player::control_loop() {
+    pin_thread_cores({1, 3});
     {
         std::unique_lock<std::mutex> lock(state_mutex_);
-        state_cv_.wait(lock, [&] { return !running_ || prepared_ || prepare_failed_; });
+        state_cv_.wait_for(lock, std::chrono::seconds(20), [&] { return !running_ || prepared_ || prepare_failed_; });
     }
-    if (!running_ || prepare_failed_) return;
+    if (!running_) return;
+    if (prepare_failed_ || !prepared_) {
+        OLOG("control_loop: prepare %s", prepare_failed_ ? "failed" : "timed out");
+        error_ = prepare_failed_ ? "player prepare failed" : "player prepare timed out";
+        start_failed_ = true;
+        running_ = false;
+        return;
+    }
     confirm_active_dsp();
     int rc = -1;
     {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
         if (!handle_ || !running_) return;
+        int64_t pending_seek = deferred_seek_ms_.exchange(0);
+        if (pending_seek > 0) {
+            int seek_rc = api_->seek(handle_, static_cast<uint64_t>(pending_seek));
+            OLOG("esp deferred start seek(%lld) -> %d", static_cast<long long>(pending_seek), seek_rc);
+        }
         rc = api_->start(handle_);
         const double init_rate = playback_rate_.load(std::memory_order_relaxed);
         if (rc == 0 && init_rate > 0.0 && init_rate != 1.0) {
@@ -1122,6 +1166,12 @@ void Player::control_loop() {
     const auto started_at = Clock::now();
     started_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(started_at.time_since_epoch()).count();
     OLOG("esp start -> %d", rc);
+    if (rc != 0) {
+        error_ = "esp start failed: " + std::to_string(rc);
+        start_failed_ = true;
+        running_ = false;
+        return;
+    }
 
     // Stall detector: the playback clock must advance with wall time while PLAYING.
     uint64_t last_pos = 0;
@@ -1203,6 +1253,10 @@ PlayerStats Player::stats() {
     s.dsp_bits = dsp_bits_.load(std::memory_order_relaxed);
     s.dsp_hf = dsp_hf_.load(std::memory_order_relaxed);
     s.video_bitrate_kbps = video_bitrate_kbps_.load(std::memory_order_relaxed);
+    if (start_failed_.load(std::memory_order_relaxed)) {
+        s.state = -1;
+        return s;
+    }
     std::unique_lock<std::mutex> lock(ctrl_mutex_, std::try_to_lock);
     if (lock.owns_lock() && handle_) {
         last_state_ = static_cast<esp::State>(api_->get_state(handle_));
@@ -1225,6 +1279,13 @@ void Player::on_error(int err, void* self) {
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
     ++p->errors_;
     OLOG("esp error 0x%x (%s)", err, p->api_->get_error_string(err));
+    if (!p->prepared_.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lock(p->state_mutex_);
+            p->prepare_failed_ = true;
+        }
+        p->state_cv_.notify_all();
+    }
 }
 
 void Player::on_buffer_status(esp::StreamType type, esp::BufferStatus status, void* self) {
@@ -1316,6 +1377,13 @@ void Player::on_resource_conflicted(void* self) {
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
     ++p->errors_;
     OLOG("esp resource conflicted");
+    if (!p->prepared_.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lock(p->state_mutex_);
+            p->prepare_failed_ = true;
+        }
+        p->state_cv_.notify_all();
+    }
 }
 
 void Player::on_video_frame_dropped(uint64_t count, void* self) {

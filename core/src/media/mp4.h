@@ -10,11 +10,11 @@ namespace omega::media {
 // ftyp, moov, [sidx], then moof+mdat pairs. Works on a forward-only byte source.
 class Fmp4Reader : public Demuxer {
 public:
-    explicit Fmp4Reader(ReadFn read) : read_(std::move(read)) {}
+    explicit Fmp4Reader(ReadFn read) : Demuxer(std::move(read), 0) {}
     // Resumes at a segment boundary (after a seek) of a stream whose header was already parsed.
     // YouTube fragments carry no tfdt, so the segment's decode time comes from the sidx.
     Fmp4Reader(ReadFn read, const TrackInfo& track, const Segment& segment)
-        : read_(std::move(read)), offset_(segment.offset), next_dts_(segment.start_dts) {
+        : Demuxer(std::move(read), segment.offset), next_dts_(segment.start_dts) {
         track_ = track;
     }
 
@@ -23,10 +23,15 @@ public:
     bool read_fragment(std::deque<Sample>& out) override;
 
 private:
+    struct RunSample {
+        uint32_t duration;
+        uint32_t size;
+        uint32_t flags;
+        int32_t cto;
+    };
     struct Run {
         uint64_t data_start = 0;  // absolute offset of first sample
-        std::vector<uint32_t> sizes, durations, flags;
-        std::vector<int32_t> ctos;
+        std::vector<RunSample> samples;
     };
 
     bool read_box_header(uint32_t& type, uint64_t& payload);
@@ -36,11 +41,9 @@ private:
     bool parse_moof(std::span<const uint8_t> moof, uint64_t moof_start);
     void parse_sidx(std::span<const uint8_t> sidx, uint64_t sidx_end);
 
-    ReadFn read_;
-    uint64_t offset_ = 0;
-
     uint64_t next_dts_ = 0;
     std::vector<Run> runs_;
+    size_t active_runs_ = 0;
 
     // A box read ahead by read_header() (the first moof when there is no sidx).
     bool has_pending_ = false;

@@ -91,6 +91,7 @@ namespace ForgeTube.Ui
         private Entry painted;
         private bool posting;
         private bool closed;
+        private readonly YouTube.AsyncScope scope = new YouTube.AsyncScope();
         private bool signedIn;
         private static readonly Color FocusedToolIconColor = new Color(0.16f, 0.16f, 0.16f, 1f);
         private static readonly Color SortIdleBg = new Color(1, 1, 1, 0.10f);
@@ -292,6 +293,7 @@ namespace ForgeTube.Ui
         {
             closed = true;
             generation++;
+            scope.Dispose();
             CloseEntry();
             if (scrollAnim != null)
             {
@@ -331,7 +333,7 @@ namespace ForgeTube.Ui
 
         private async Task LoadAccount()
         {
-            AccountInfo a = await YouTube.Account();
+            AccountInfo a = await YouTube.Account(scope);
             if (closed || a.Error != null)
             {
                 return;
@@ -345,7 +347,7 @@ namespace ForgeTube.Ui
         {
             loading = true;
             int gen = generation;
-            CommentPage page = await YouTube.Comments(videoId, token);
+            CommentPage page = await YouTube.Comments(videoId, token, scope);
             if (gen != generation || closed)
             {
                 return;
@@ -1040,7 +1042,7 @@ namespace ForgeTube.Ui
         private async Task SendVote(Entry e, string action, bool wasLiked, bool wasDisliked, string wasLikes)
         {
             int gen = generation;
-            string error = await YouTube.CommentAction(videoId, e.Comment.Id, action);
+            string error = await YouTube.CommentAction(videoId, e.Comment.Id, action, scope);
             if (gen != generation || closed)
             {
                 return;
@@ -1121,7 +1123,7 @@ namespace ForgeTube.Ui
         private async Task LoadReplies(Entry parent, string token, Entry moreRow)
         {
             int gen = generation;
-            CommentPage page = await YouTube.Comments(videoId, token);
+            CommentPage page = await YouTube.Comments(videoId, token, scope);
             if (gen != generation || closed)
             {
                 return;
@@ -1276,8 +1278,8 @@ namespace ForgeTube.Ui
             posting = true;
             entry?.SetBusy(true);
             (Comment created, string error) = target == null
-                ? await YouTube.PostComment(createParams, text)
-                : await YouTube.PostReply(videoId, thread.Comment.Id, text);
+                ? await YouTube.PostComment(createParams, text, scope)
+                : await YouTube.PostReply(videoId, thread.Comment.Id, text, scope);
             posting = false;
             if (closed)
             {

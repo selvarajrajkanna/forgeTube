@@ -11,10 +11,10 @@ namespace omega::media {
 // One fragment = one Cluster. Clusters of unknown size are supported (they end at the next Cluster).
 class WebmReader : public Demuxer {
 public:
-    explicit WebmReader(ReadFn read) : read_(std::move(read)) {}
+    explicit WebmReader(ReadFn read) : Demuxer(std::move(read), 0) {}
     // Resumes at a Cluster (after a seek) of a stream whose header was already parsed.
     WebmReader(ReadFn read, const TrackInfo& track, const Segment& segment)
-        : read_(std::move(read)), offset_(segment.offset) {
+        : Demuxer(std::move(read), segment.offset) {
         track_ = track;
         if (track.timescale) timecode_scale_ = 1000000000ull / track.timescale;
     }
@@ -34,8 +34,6 @@ private:
     bool parse_block(const uint8_t* p, size_t n, bool has_reference, std::deque<Sample>& out);
     void finish_cluster(std::deque<Sample>& out, size_t first);
 
-    ReadFn read_;
-    uint64_t offset_ = 0;
     uint64_t segment_data_ = 0;   // absolute offset of the Segment payload (Cues positions are relative to it)
     uint64_t timecode_scale_ = 1000000;  // ns per tick
     int64_t cluster_time_ = 0;    // ticks

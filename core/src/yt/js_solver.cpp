@@ -2,12 +2,9 @@
 
 #include <quickjs.h>
 
-#include <dirent.h>
 #include <cctype>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string_view>
 
 #if defined(__GLIBC__)
@@ -87,26 +84,6 @@ JSRuntime* new_runtime() {
     JS_SetMemoryLimit(rt, 128u << 20);
     JS_SetMaxStackSize(rt, 512u << 10);  // stays safely inside 1-2 MiB 32-bit ARM worker thread stacks
     return rt;
-}
-
-std::string read_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return "";
-    const std::streamoff sz = in.tellg();
-    if (sz <= 0) return "";
-    std::string out(static_cast<size_t>(sz), '\0');
-    in.seekg(0, std::ios::beg);
-    if (!in.read(out.data(), sz)) return "";
-    return out;
-}
-
-bool write_file(const std::string& path, const std::string& data) {
-    std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out || !out.write(data.data(), static_cast<std::streamsize>(data.size()))) return false;
-    }
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 int hex(char c) {
@@ -238,7 +215,7 @@ bool JsSolver::preprocess(std::string&& player_js, std::string& preprocessed, st
     return ok;
 }
 
-bool JsSolver::load(std::string&& preprocessed, std::string& error, std::string* bytecode_out) {
+bool JsSolver::load(std::string&& preprocessed, std::string& error) {
     reset();
     rt_ = new_runtime();
     ctx_ = rt_ ? JS_NewContext(rt_) : nullptr;
@@ -247,7 +224,6 @@ bool JsSolver::load(std::string&& preprocessed, std::string& error, std::string*
         error = "quickjs: out of memory";
         return false;
     }
-    // Compile once into a QuickJS script object so we can both execute it and cache its bytecode to disk.
     static constexpr const char kPrefix[] = "var _fns = {n: null, sig: null}; (function(_result){\n";
     static constexpr const char kSuffix[] = "\n})(_fns); (typeof _fns.n) + ',' + (typeof _fns.sig);";
     std::string src;
@@ -263,13 +239,6 @@ bool JsSolver::load(std::string&& preprocessed, std::string& error, std::string*
         error = "ejs-load: " + exception_text(ctx_);
         reset();
         return false;
-    }
-    if (bytecode_out) {
-        size_t bc_len = 0;
-        if (uint8_t* bc = JS_WriteObject(ctx_, &bc_len, compiled, JS_WRITE_OBJ_BYTECODE)) {
-            bytecode_out->assign(reinterpret_cast<const char*>(bc), bc_len);
-            js_free(ctx_, bc);
-        }
     }
     JSValue v = JS_EvalFunction(ctx_, compiled);  // consumes `compiled`
     if (JS_IsException(v)) {
@@ -289,50 +258,6 @@ bool JsSolver::load(std::string&& preprocessed, std::string& error, std::string*
         return false;
     }
     // Collect temporary bootstrap IIFE / Function cyclic garbage immediately (~5-15 MiB).
-    JS_RunGC(rt_);
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
-    return true;
-}
-
-bool JsSolver::load_bytecode(const std::string& bytecode, std::string& error) {
-    reset();
-    if (bytecode.empty()) {
-        error = "ejs-bc: empty bytecode";
-        return false;
-    }
-    rt_ = new_runtime();
-    ctx_ = rt_ ? JS_NewContext(rt_) : nullptr;
-    if (!ctx_) {
-        reset();
-        error = "quickjs: out of memory";
-        return false;
-    }
-    JSValue compiled = JS_ReadObject(ctx_, reinterpret_cast<const uint8_t*>(bytecode.data()), bytecode.size(),
-                                     JS_READ_OBJ_BYTECODE);
-    if (JS_IsException(compiled)) {
-        error = "ejs-bc: " + exception_text(ctx_);
-        reset();
-        return false;
-    }
-    JSValue v = JS_EvalFunction(ctx_, compiled);  // consumes `compiled`
-    if (JS_IsException(v)) {
-        error = "ejs-bc: " + exception_text(ctx_);
-        reset();
-        return false;
-    }
-    std::string kinds;
-    if (const char* s = JS_ToCString(ctx_, v)) {
-        kinds = s;
-        JS_FreeCString(ctx_, s);
-    }
-    JS_FreeValue(ctx_, v);
-    if (kinds.compare(0, 8, "function") != 0) {
-        error = "ejs-bc: no n function (" + kinds + ")";
-        reset();
-        return false;
-    }
     JS_RunGC(rt_);
 #if defined(__GLIBC__)
     malloc_trim(0);
@@ -376,13 +301,7 @@ bool JsSolver::solve(const char* type, const std::string& challenge, std::string
     return ok;
 }
 
-void Decipher::set_cache_dir(const std::string& dir) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    cache_dir_ = dir;
-}
-
 bool Decipher::ensure(std::string& error) {
-    std::string cache_dir;
     std::string known_id;
     bool had_solver = false;
     {
@@ -396,7 +315,6 @@ bool Decipher::ensure(std::string& error) {
         }
         if (solver_ && Clock::now() - checked_ < std::chrono::hours(1)) return true;
         loading_ = true;
-        cache_dir = cache_dir_;
         known_id = player_id_;
         had_solver = (solver_ != nullptr);
     }
@@ -431,61 +349,34 @@ bool Decipher::ensure(std::string& error) {
         n_cache_.clear();
     }
     auto t0 = Clock::now();
-    std::string base = cache_dir.empty() ? "" : cache_dir + "/player-" + id;
-    const std::string bc_ext = "-qjs0180.bc";
-    int sts = base.empty() ? 0 : atoi(read_file(base + ".sts").c_str());
+    if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+        error = "cancelled";
+        return false;
+    }
+    net::Request req;
+    req.url = url;
+    req.headers = {{"User-Agent", kTvUserAgent}};
+    net::Response js = net::fetch(req);
+    if (!js.ok()) {
+        error = "player js: " + (js.error.empty() ? "http " + std::to_string(js.status) : js.error);
+        return false;
+    }
+    if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+        error = "cancelled";
+        return false;
+    }
+    int sts = parse_sts(js.body);
+    OLOG("decipher: player %s (%zu bytes, sts %d), preprocessing...", id.c_str(), js.body.size(), sts);
+    std::string preprocessed;
+    if (!JsSolver::preprocess(std::move(js.body), preprocessed, error)) return false;
+    if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+        error = "cancelled";
+        return false;
+    }
     auto solver = std::make_unique<JsSolver>();
-    bool loaded_bc = false;
-    if (!base.empty() && sts != 0) {
-        std::string bc = read_file(base + bc_ext);
-        if (!bc.empty()) {
-            std::string bc_err;
-            loaded_bc = solver->load_bytecode(bc, bc_err);
-            std::string().swap(bc);
-            if (!loaded_bc) OLOG("decipher: cached bytecode rejected (%s), recompiling", bc_err.c_str());
-        }
-    }
-    if (!loaded_bc) {
-        std::string preprocessed = base.empty() ? "" : read_file(base + ".js");
-        if (preprocessed.empty() || sts == 0) {
-            net::Request req;
-            req.url = url;
-            req.headers = {{"User-Agent", kTvUserAgent}};
-            net::Response js = net::fetch(req);
-            if (!js.ok()) {
-                error = "player js: " + (js.error.empty() ? "http " + std::to_string(js.status) : js.error);
-                return false;
-            }
-            sts = parse_sts(js.body);
-            OLOG("decipher: player %s (%zu bytes, sts %d), preprocessing...", id.c_str(), js.body.size(), sts);
-            if (!JsSolver::preprocess(std::move(js.body), preprocessed, error)) return false;
-            if (!base.empty() && (!write_file(base + ".js", preprocessed) || !write_file(base + ".sts", std::to_string(sts)))) {
-                OLOG("decipher: could not cache %s", base.c_str());
-            } else if (!cache_dir.empty()) {
-                // Prune older player-<id>.* files so cache storage never grows unbounded across YouTube rotations.
-                const std::string keep_js = "player-" + id + ".js";
-                const std::string keep_sts = "player-" + id + ".sts";
-                const std::string keep_bc = "player-" + id + bc_ext;
-                if (DIR* dir = opendir(cache_dir.c_str())) {
-                    while (dirent* ent = readdir(dir)) {
-                        std::string name(ent->d_name);
-                        if (name.rfind("player-", 0) == 0 && name != keep_js && name != keep_sts && name != keep_bc) {
-                            std::remove((cache_dir + "/" + name).c_str());
-                        }
-                    }
-                    closedir(dir);
-                }
-            }
-        }
-        std::string bytecode;
-        if (!solver->load(std::move(preprocessed), error, base.empty() ? nullptr : &bytecode)) return false;
-        if (!base.empty() && !bytecode.empty()) {
-            write_file(base + bc_ext, bytecode);
-        }
-    }
-    OLOG("decipher: player %s ready in %lld ms%s", id.c_str(),
-         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()),
-         loaded_bc ? " (bytecode)" : "");
+    if (!solver->load(std::move(preprocessed), error)) return false;
+    OLOG("decipher: player %s ready in memory in %lld ms", id.c_str(),
+         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()));
     std::lock_guard<std::mutex> lock(mutex_);
     checked_ = now;
     solver_ = std::move(solver);

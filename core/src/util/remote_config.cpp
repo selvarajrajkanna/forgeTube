@@ -1,9 +1,6 @@
 #include "util/remote_config.h"
 
-#include <cstdio>
-#include <fstream>
 #include <mutex>
-#include <sstream>
 
 #include "net/http.h"
 #include "util/log.h"
@@ -19,7 +16,7 @@ using json = nlohmann::json;
 struct CfgState {
     std::mutex mutex;
     json config;
-    std::string cache_path;
+    int built_in_version = 0;
     std::string language = "en", region = "IN";
 };
 
@@ -48,19 +45,12 @@ const json* lookup(const json& root, std::initializer_list<const char*> path) {
 
 }  // namespace
 
-void init(const std::string& cache_path) {
+void init() {
     json config = json::parse(omega_remote_config_default, nullptr, false);
     if (!config.is_object()) config = json::object();
-    std::ifstream in(cache_path);
-    if (in) {
-        std::stringstream ss;
-        ss << in.rdbuf();
-        json cached = json::parse(ss.str(), nullptr, false);
-        if (cached.is_object()) merge(config, cached);
-    }
     CfgState& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.cache_path = cache_path;
+    s.built_in_version = config.value("version", 0);
     s.config = std::move(config);
 }
 
@@ -84,17 +74,13 @@ bool refresh(std::string& error) {
     }
     CfgState& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    merge(s.config, remote);
-    if (!s.cache_path.empty()) {
-        std::string tmp = s.cache_path + ".tmp";
-        bool ok = false;
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            ok = out && out.write(res.body.data(), static_cast<std::streamsize>(res.body.size()));
-        }
-        if (ok) std::rename(tmp.c_str(), s.cache_path.c_str());
+    const int remote_ver = remote.value("version", 0);
+    if (remote_ver > 0 && s.built_in_version > 0 && remote_ver < s.built_in_version) {
+        OLOG("remote config: ignoring older version %d (built-in %d)", remote_ver, s.built_in_version);
+        return true;
     }
-    OLOG("remote config: updated from %s (version %d)", repo.c_str(), remote.value("version", 0));
+    merge(s.config, remote);
+    OLOG("remote config: updated in memory from %s (version %d)", repo.c_str(), remote_ver);
     return true;
 }
 
