@@ -53,6 +53,7 @@ std::atomic<uint64_t> g_auth_gen{0};
 
 struct PendingCreatesState {
     std::mutex mutex;
+    std::condition_variable cv;
     std::vector<std::shared_ptr<omega::net::CancelToken>> tokens;
 };
 
@@ -382,10 +383,15 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
     struct PendingGuard {
         std::shared_ptr<omega::net::CancelToken> tok;
         ~PendingGuard() {
-            PendingCreatesState& pc = pending_creates();
-            std::lock_guard<std::mutex> lock(pc.mutex);
-            auto& v = pc.tokens;
-            v.erase(std::remove(v.begin(), v.end(), tok), v.end());
+            bool empty = false;
+            {
+                PendingCreatesState& pc = pending_creates();
+                std::lock_guard<std::mutex> lock(pc.mutex);
+                auto& v = pc.tokens;
+                v.erase(std::remove(v.begin(), v.end(), tok), v.end());
+                empty = v.empty();
+            }
+            if (empty) pending_creates().cv.notify_all();
         }
     } pending_guard{cancel_tok};
     omega::net::CancelScope cancel_scope(cancel_tok.get());

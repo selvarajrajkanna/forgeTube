@@ -1301,9 +1301,7 @@ bool Client::playlist(const std::string& video_id, const std::string& playlist_i
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
     req.body = body.dump();
-    net::Response res = continuation.empty()
-                            ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
-                            : net::fetch(req);
+    net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "playlist: "+ (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
         return false;

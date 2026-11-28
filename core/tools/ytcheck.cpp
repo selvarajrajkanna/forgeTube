@@ -52,7 +52,7 @@ static bool drain(const char* label, const omega::yt::Format& f, const omega::ne
 }
 
 int main(int argc, char** argv) {
-    omega::cfg::init("");  // built-in remote-config.json defaults
+    omega::cfg::init();  // built-in remote-config.json defaults
     if (argc >= 3 && strcmp(argv[1], "--get") == 0) {
         omega::net::Request req;
         req.url = argv[2];
@@ -537,7 +537,6 @@ int main(int argc, char** argv) {
     omega::yt::VideoInfo info;
     std::string error;
     // CLIENT=<clientName>: only that player client (e.g. CLIENT=TVHTML5), to see which ones YouTube accepts.
-    omega::yt::shared_decipher().set_cache_dir(".");
     omega::yt::shared_auth().init("forgetube-auth.json");  // signed-in retry on LOGIN_REQUIRED, as on the TV
     const char* only = getenv("CLIENT");
     if (!client.player(argv[1], info, error, only ? only : "")) {

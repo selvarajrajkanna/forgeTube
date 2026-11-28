@@ -366,11 +366,11 @@ namespace ForgeTube
         public static void PlayerCancelPending() => _playerCancelPending();
         public static void YtPrewarmDecipher() => _ytPrewarmDecipher();
         public static void YtPrewarmVisitor() => _ytPrewarmVisitor();
-        public static IntPtr CancelCreate() => _cancelCreate();
-        public static void CancelTrigger(IntPtr token) { if (token != IntPtr.Zero) _cancelTrigger(token); }
-        public static void CancelDestroy(IntPtr token) { if (token != IntPtr.Zero) _cancelDestroy(token); }
-        public static void CancelEnter(IntPtr token) { if (token != IntPtr.Zero) _cancelEnter(token); }
-        public static void CancelLeave() => _cancelLeave();
+        public static IntPtr CancelCreate() => _cancelCreate != null ? _cancelCreate() : IntPtr.Zero;
+        public static void CancelTrigger(IntPtr token) { if (token != IntPtr.Zero && _cancelTrigger != null) _cancelTrigger(token); }
+        public static void CancelDestroy(IntPtr token) { if (token != IntPtr.Zero && _cancelDestroy != null) _cancelDestroy(token); }
+        public static void CancelEnter(IntPtr token) { if (token != IntPtr.Zero && _cancelEnter != null) _cancelEnter(token); }
+        public static void CancelLeave() { if (_cancelLeave != null) _cancelLeave(); }
         public static IntPtr PlayerLastError() => _playerLastError();
         public static void PlayerTogglePause(IntPtr player) => _playerTogglePause(player);
         public static int PlayerSeek(IntPtr player, long positionMs) => _playerSeek(player, positionMs);
