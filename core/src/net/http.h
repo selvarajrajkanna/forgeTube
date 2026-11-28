@@ -76,7 +76,6 @@ public:
     void close();
     // Thread-safe: shuts down the connecting / active socket so a blocked connect, handshake or read returns now.
     void abort();
-    void reset_abort();
     void release_headers();
     void set_large_rcvbuf(bool v) { large_rcvbuf_ = v; }
 

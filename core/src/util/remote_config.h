@@ -11,7 +11,6 @@ namespace omega::cfg {
 // Layers: built-in default (repo's remote-config.json embedded at build time) < in-memory copy fetched
 // from GitHub at startup. No disk cache is kept so app updates and restarts always start clean. Thread-safe.
 void init();
-inline void init(const std::string&) { init(); }
 bool refresh(std::string& error);  // network: fetch the repo's remote-config.json into memory
 nlohmann::json snapshot();
 

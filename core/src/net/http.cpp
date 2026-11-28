@@ -642,11 +642,6 @@ void Connection::abort() {
     if (transport_) transport_->abort();
 }
 
-void Connection::reset_abort() {
-    std::lock_guard<std::mutex> lock(abort_mu_);
-    aborted_ = false;
-}
-
 void warmup() {
     (void)tls();
 }
