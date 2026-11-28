@@ -1201,7 +1201,7 @@ struct Pipeline::Impl {
     std::vector<float> resampled_buf;
     std::vector<float> out_fifo;
     size_t out_fifo_pos = 0;
-    std::vector<std::vector<uint8_t>> free_bufs;
+    std::vector<PcmBuffer> free_bufs;
 
     size_t out_fifo_frames() const { return (out_fifo.size() - out_fifo_pos) / kTargetChannels; }
     void clear_out_fifo() {
@@ -1251,10 +1251,10 @@ struct Pipeline::Impl {
 
     double tpdf() { return uniform_half() - uniform_half(); }
 
-    void pack_samples(const float* stereo, size_t frames, std::vector<uint8_t>& bytes) {
+    void pack_samples(const float* stereo, size_t frames, PcmBuffer& bytes) {
         const size_t bps = static_cast<size_t>(pcm_bits / 8);
-        bytes.resize(frames * kTargetChannels * bps);
-        uint8_t* dst = bytes.data();
+        bytes.resize_uninit(frames * kTargetChannels * bps);
+        uint8_t* __restrict dst = bytes.data();
 
         if (pcm_bits == 32) {
             const size_t total = frames * kTargetChannels;
@@ -1268,19 +1268,36 @@ struct Pipeline::Impl {
             const float32x4_t pos_half_v = vdupq_n_f32(0.5f);
             const float32x4_t neg_half_v = vdupq_n_f32(-0.5f);
             uint32x4_t over_any = vdupq_n_u32(0u);
-            // Branchless 8-wide NEON loop: zero NEON->ARM cross-domain transfers inside the hot loop.
-            for (; i + 8 <= total; i += 8) {
+            // Branchless 16-wide (64B full-cache-line) NEON loop: emits 4 back-to-back 16B stores aligned to 64B
+            // so Cortex-A72's 3-line Write-Streaming detector bypasses L1D allocation for write-once PCM output.
+            for (; i + 16 <= total; i += 16) {
                 const float32x4_t v0 = vmulq_f32(vld1q_f32(stereo + i), gain_v);
                 const float32x4_t v1 = vmulq_f32(vld1q_f32(stereo + i + 4), gain_v);
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v0), limit_v));
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v1), limit_v));
                 const float32x4_t s0 = vmulq_f32(v0, scale32_v);
                 const float32x4_t s1 = vmulq_f32(v1, scale32_v);
-                const float32x4_t b0 = vbslq_f32(vcltq_f32(s0, zero_v), neg_half_v, pos_half_v);
-                const float32x4_t b1 = vbslq_f32(vcltq_f32(s1, zero_v), neg_half_v, pos_half_v);
-                vst1q_u8(dst, vreinterpretq_u8_s32(vcvtq_s32_f32(vaddq_f32(s0, b0))));
-                vst1q_u8(dst + 16, vreinterpretq_u8_s32(vcvtq_s32_f32(vaddq_f32(s1, b1))));
-                dst += 32;
+                const uint8x16_t out0 = vreinterpretq_u8_s32(
+                    vcvtq_s32_f32(vaddq_f32(s0, vbslq_f32(vcltq_f32(s0, zero_v), neg_half_v, pos_half_v))));
+                const uint8x16_t out1 = vreinterpretq_u8_s32(
+                    vcvtq_s32_f32(vaddq_f32(s1, vbslq_f32(vcltq_f32(s1, zero_v), neg_half_v, pos_half_v))));
+
+                const float32x4_t v2 = vmulq_f32(vld1q_f32(stereo + i + 8), gain_v);
+                const float32x4_t v3 = vmulq_f32(vld1q_f32(stereo + i + 12), gain_v);
+                over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v2), limit_v));
+                over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v3), limit_v));
+                const float32x4_t s2 = vmulq_f32(v2, scale32_v);
+                const float32x4_t s3 = vmulq_f32(v3, scale32_v);
+                const uint8x16_t out2 = vreinterpretq_u8_s32(
+                    vcvtq_s32_f32(vaddq_f32(s2, vbslq_f32(vcltq_f32(s2, zero_v), neg_half_v, pos_half_v))));
+                const uint8x16_t out3 = vreinterpretq_u8_s32(
+                    vcvtq_s32_f32(vaddq_f32(s3, vbslq_f32(vcltq_f32(s3, zero_v), neg_half_v, pos_half_v))));
+
+                vst1q_u8(dst, out0);
+                vst1q_u8(dst + 16, out1);
+                vst1q_u8(dst + 32, out2);
+                vst1q_u8(dst + 48, out3);
+                dst += 64;
             }
             for (; i + 4 <= total; i += 4) {
                 const float32x4_t v = vmulq_f32(vld1q_f32(stereo + i), gain_v);

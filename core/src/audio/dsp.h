@@ -3,14 +3,67 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 #include "media/demuxer.h"
 
 namespace omega::audio {
 
+// 64-byte cache-line aligned, uninitialized PCM output buffer: avoids per-frame zero-fill on resize
+// and aligns final PCM writes to full Cortex-A72 cache lines for hardware Write-Streaming mode.
+class PcmBuffer {
+public:
+    PcmBuffer() = default;
+    ~PcmBuffer() { release(); }
+    PcmBuffer(const PcmBuffer&) = delete;
+    PcmBuffer& operator=(const PcmBuffer&) = delete;
+    PcmBuffer(PcmBuffer&& o) noexcept
+        : ptr_(std::exchange(o.ptr_, nullptr)), size_(std::exchange(o.size_, 0)), cap_(std::exchange(o.cap_, 0)) {}
+    PcmBuffer& operator=(PcmBuffer&& o) noexcept {
+        if (this != &o) {
+            release();
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            size_ = std::exchange(o.size_, 0);
+            cap_ = std::exchange(o.cap_, 0);
+        }
+        return *this;
+    }
+
+    uint8_t* data() noexcept { return ptr_; }
+    const uint8_t* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return cap_; }
+    void clear() noexcept { size_ = 0; }
+
+    void resize_uninit(size_t n) {
+        if (n > cap_) {
+            release();
+            const size_t alloc_cap = (n + 63u) & ~size_t{63};
+            ptr_ = static_cast<uint8_t*>(::operator new[](alloc_cap, std::align_val_t{64}));
+            cap_ = alloc_cap;
+        }
+        size_ = n;
+    }
+
+private:
+    void release() noexcept {
+        if (ptr_) {
+            ::operator delete[](ptr_, std::align_val_t{64});
+            ptr_ = nullptr;
+            cap_ = 0;
+        }
+        size_ = 0;
+    }
+
+    uint8_t* ptr_ = nullptr;
+    size_t size_ = 0;
+    size_t cap_ = 0;
+};
+
 struct PcmFrame {
-    std::vector<uint8_t> data;
+    PcmBuffer data;
     int64_t pts_ms = 0;
     int64_t duration_ms = 0;
 };
