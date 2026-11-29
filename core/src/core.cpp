@@ -1111,13 +1111,17 @@ void omega_init(const char* data_dir) {
         // Purge any legacy disk cache files from prior versions so startup & updates always run clean.
         std::string scan_dir = dir.substr(0, dir.size() - 1);
         if (DIR* d = opendir(scan_dir.c_str())) {
+            auto ends_with = [](const std::string& s, std::string_view suf) {
+                return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+            };
             while (dirent* ent = readdir(d)) {
                 std::string name(ent->d_name);
+                const bool keep_player_bc =
+                    name.rfind("player-", 0) == 0 &&
+                    (ends_with(name, "-qjs0180-ejs080.bc") || ends_with(name, "-qjs0180-ejs080.sts"));
                 bool is_cache = (name == "remote-config.json" || name == "remote-config.json.tmp" ||
-                                 name.rfind("player-", 0) == 0 ||
-                                 (name.rfind("feed", 0) == 0 && name.size() > 5 &&
-                                  name.compare(name.size() - 5, 5, ".json") == 0) ||
-                                 (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0));
+                                 (name.rfind("player-", 0) == 0 && !keep_player_bc) ||
+                                 (name.rfind("feed", 0) == 0 && ends_with(name, ".json")) || ends_with(name, ".tmp"));
                 if (is_cache) std::remove((dir + name).c_str());
             }
             closedir(d);
@@ -1126,6 +1130,7 @@ void omega_init(const char* data_dir) {
     OLOG("omegacore %s", kVersion);
     omega::cfg::init();
     omega::yt::shared_auth().init(dir + "accounts.json");  // migrates a legacy auth.json
+    if (!dir.empty()) omega::yt::shared_decipher().set_cache_dir(dir.substr(0, dir.size() - 1));
     std::thread([] { omega::net::warmup(); }).detach();
 }
 

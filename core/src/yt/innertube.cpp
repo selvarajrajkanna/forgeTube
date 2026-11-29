@@ -47,12 +47,13 @@ WatchNextCache& watch_next_cache() {
 
 template <typename FetchFn>
 net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher) {
+    net::CancelToken* caller_ct = net::CancelScope::current();
     WatchNextCache& c = watch_next_cache();
     const auto now = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::mutex> lock(c.mu);
         for (;;) {
-            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+            if (caller_ct && caller_ct->is_aborted()) {
                 net::Response aborted;
                 aborted.error = "cancelled";
                 return aborted;
@@ -80,7 +81,12 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
         }
     }
 
-    net::Response res = fetcher();
+    net::Response res;
+    {
+        // Shared across concurrent details()/related() callers: one cancelled caller must not abort the shared fetch.
+        net::CancelScope shared_scope(nullptr);
+        res = fetcher();
+    }
 
     {
         std::lock_guard<std::mutex> lock(c.mu);
@@ -97,6 +103,11 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
         }
     }
     c.cv.notify_all();
+    if (caller_ct && caller_ct->is_aborted()) {
+        net::Response aborted;
+        aborted.error = "cancelled";
+        return aborted;
+    }
     return res;
 }
 
@@ -856,6 +867,7 @@ XTagsInfo parse_url_xtags(std::string_view url) {
 }  // namespace
 
 bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, std::string& error) {
+    net::CancelToken* caller_ct = net::CancelScope::current();
     struct VisitorState {
         std::mutex mutex;
         std::condition_variable cv;
@@ -868,7 +880,7 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
 
     std::unique_lock<std::mutex> lock(st.mutex);
     while (st.loading) {
-        if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+        if (caller_ct && caller_ct->is_aborted()) {
             error = "cancelled";
             return false;
         }
@@ -878,6 +890,10 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
         visitor_out = st.visitor_data;
         version_out = st.web_client_version;
         return true;
+    }
+    if (caller_ct && caller_ct->is_aborted()) {
+        error = "cancelled";
+        return false;
     }
     st.loading = true;
     lock.unlock();
@@ -896,7 +912,12 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
     net::Request req;
     req.url = "https://www.youtube.com/";
     req.headers = {{"User-Agent", cfg::str({"innertube", "search", "userAgent"})}, {"Accept-Language", "en-US"}};
-    net::Response res = net::fetch(req);
+    net::Response res;
+    {
+        // Shared across screens: a leaving page must not abort visitorData fetch for another screen.
+        net::CancelScope shared_scope(nullptr);
+        res = net::fetch(req);
+    }
     if (!res.ok()) {
         error = "youtube.com: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
         return false;
@@ -930,6 +951,11 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
     st.web_client_version = std::move(web_ver);
     visitor_out = st.visitor_data;
     version_out = st.web_client_version;
+    lock.unlock();
+    if (caller_ct && caller_ct->is_aborted()) {
+        error = "cancelled";
+        return false;
+    }
     return true;
 }
 

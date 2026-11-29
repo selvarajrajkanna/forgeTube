@@ -637,7 +637,7 @@ void Connection::close() {
 
 void Connection::abort() {
     std::lock_guard<std::mutex> lock(abort_mu_);
-    aborted_ = true;
+    aborted_.store(true, std::memory_order_release);
     if (connecting_fd_ >= 0) ::shutdown(connecting_fd_, SHUT_RDWR);
     if (transport_) transport_->abort();
 }
@@ -650,14 +650,14 @@ bool Connection::connect_to(const Url& url) {
     close();
     {
         std::lock_guard<std::mutex> lock(abort_mu_);
-        if (aborted_) {
+        if (aborted_.load(std::memory_order_relaxed)) {
             error_ = "aborted";
             return false;
         }
     }
     auto register_fd = [this](int fd) {
         std::lock_guard<std::mutex> lock(abort_mu_);
-        if (aborted_) return false;
+        if (aborted_.load(std::memory_order_relaxed)) return false;
         connecting_fd_ = fd;
         return true;
     };
@@ -673,7 +673,7 @@ bool Connection::connect_to(const Url& url) {
         {
             // Published before the handshake so an abort() during it unblocks the handshake.
             std::lock_guard<std::mutex> lock(abort_mu_);
-            if (aborted_) {
+            if (aborted_.load(std::memory_order_relaxed)) {
                 error_ = "aborted";
                 return false;  // ~TlsTransport closes fd
             }
@@ -686,7 +686,7 @@ bool Connection::connect_to(const Url& url) {
     } else {
         auto t = std::make_unique<PlainTransport>(fd);
         std::lock_guard<std::mutex> lock(abort_mu_);
-        if (aborted_) {
+        if (aborted_.load(std::memory_order_relaxed)) {
             error_ = "aborted";
             return false;
         }

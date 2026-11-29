@@ -23,8 +23,10 @@ public:
 
     // Slow (parses the whole ~2.5 MB player): the preprocessed player, a few MB, to keep for load().
     static bool preprocess(std::string&& player_js, std::string& preprocessed, std::string& error);
-    // Fast: compiles & instantiates the n / sig functions in memory.
-    bool load(std::string&& preprocessed, std::string& error);
+    // Fast: compiles & instantiates the n / sig functions; optionally emits QuickJS bytecode for disk caching.
+    bool load(std::string&& preprocessed, std::string& error, std::string* bytecode_out = nullptr);
+    // Fastest: instantiates n / sig directly from cached QuickJS bytecode without parsing/compiling JS text.
+    bool load_bytecode(const std::string& bytecode, std::string& error);
     // type: "n" or "sig".
     bool solve(const char* type, const std::string& challenge, std::string& out, std::string& error);
 
@@ -35,9 +37,12 @@ private:
 };
 
 // Deciphering for the fallback player client (TV): tracks the current TV player version (youtube.com/tv),
-// prepares its solver once per session in memory (cleared on app exit), and fixes stream URLs. Thread-safe.
+// prepares its solver once per version (cached on disk as self-validated QuickJS bytecode), and fixes
+// stream URLs. Thread-safe.
 class Decipher {
 public:
+    // Directory for the cached QuickJS bytecode (app data). Empty: no disk cache.
+    void set_cache_dir(const std::string& dir);
     // Makes sure the solver matches the current player (re-checked at most hourly).
     bool ensure(std::string& error);
     // signatureTimestamp of the current player, for the player request (0 before ensure()).
@@ -51,6 +56,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     bool loading_ = false;
+    std::string cache_dir_;
     std::string player_id_;
     int sts_ = 0;
     std::chrono::steady_clock::time_point checked_{};

@@ -194,7 +194,9 @@ namespace ForgeTube.Data
                 NativeCore.CancelEnter(tok);
                 try
                 {
-                    return IsCancelled ? onCancelled : fn();
+                    if (IsCancelled) return onCancelled;
+                    T result = fn();
+                    return IsCancelled ? onCancelled : result;
                 }
                 finally
                 {

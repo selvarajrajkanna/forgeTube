@@ -41,10 +41,6 @@ add_library(omega_quickjs STATIC ${OMEGA_QUICKJS}/dtoa.c ${OMEGA_QUICKJS}/libreg
 set_target_properties(omega_quickjs PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
 target_compile_definitions(omega_quickjs PRIVATE _GNU_SOURCE)
 target_compile_options(omega_quickjs PRIVATE -O3 -falign-loops=16 -falign-functions=16 -fno-math-errno -w)
-if(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm")
-    # Full 32-bit A32 instructions accelerate QuickJS's switch-dispatch interpreter vs Thumb2.
-    target_compile_options(omega_quickjs PRIVATE -marm)
-endif()
 target_include_directories(omega_quickjs PUBLIC ${OMEGA_QUICKJS})
 target_link_libraries(omega_quickjs PUBLIC m)
 

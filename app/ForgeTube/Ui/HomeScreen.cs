@@ -123,7 +123,6 @@ namespace ForgeTube.Ui
 
         public override void OnShow()
         {
-            ResetScope();
             if (dirty)
             {
                 ApplyPending(reloadFeed: true);
@@ -168,7 +167,6 @@ namespace ForgeTube.Ui
                 }
             }
             shown?.OnHide();
-            CancelScope();
         }
 
         public override void OnResume()
@@ -189,6 +187,10 @@ namespace ForgeTube.Ui
                 return;
             }
             dirty = false;
+            if (reloadFeed)
+            {
+                ResetScope();
+            }
             if (!Rebuild() && reloadFeed)
             {
                 // Same entries, but their content changed (subscription, account): every feed is outdated.

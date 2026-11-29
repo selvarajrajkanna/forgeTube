@@ -224,10 +224,11 @@ void Auth::save_locked() {
 }
 
 bool Auth::ensure_identity(std::string& id_out, std::string& secret_out) {
+    net::CancelToken* caller_ct = net::CancelScope::current();
     {
         std::unique_lock<std::mutex> lock(mutex_);
         while (identity_loading_) {
-            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) return false;
+            if (caller_ct && caller_ct->is_aborted()) return false;
             cv_.wait_for(lock, std::chrono::milliseconds(100));
         }
         if (!client_id_.empty()) {
@@ -235,6 +236,7 @@ bool Auth::ensure_identity(std::string& id_out, std::string& secret_out) {
             secret_out = client_secret_;
             return true;
         }
+        if (caller_ct && caller_ct->is_aborted()) return false;
         identity_loading_ = true;
     }
     struct Guard {
@@ -251,22 +253,29 @@ bool Auth::ensure_identity(std::string& id_out, std::string& secret_out) {
     } guard{mutex_, cv_, identity_loading_};
 
     std::string scraped_id, scraped_secret, scrape_error;
-    if (scrape_identity(scraped_id, scraped_secret, scrape_error)) {
+    bool scraped_ok = false;
+    {
+        // Shared across screens: a leaving page must not abort another screen's identity fetch.
+        net::CancelScope shared_scope(nullptr);
+        scraped_ok = scrape_identity(scraped_id, scraped_secret, scrape_error);
+    }
+    if (scraped_ok) {
         OLOG("auth: TV client id from bundle");
     } else {
-        if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) return false;
         OLOG("auth: %s, using fallback client id", scrape_error.c_str());
         scraped_id = fallback_id();
         scraped_secret = fallback_secret();
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (client_id_.empty()) {
-        client_id_ = scraped_id;
-        client_secret_ = scraped_secret;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (client_id_.empty()) {
+            client_id_ = scraped_id;
+            client_secret_ = scraped_secret;
+        }
+        id_out = client_id_;
+        secret_out = client_secret_;
     }
-    id_out = client_id_;
-    secret_out = client_secret_;
-    return true;
+    return !(caller_ct && caller_ct->is_aborted());
 }
 
 bool Auth::begin(DeviceCode& out, std::string& error) {
@@ -325,11 +334,12 @@ PollResult Auth::poll(const DeviceCode& code, std::string& error) {
 }
 
 std::string Auth::access_token(std::string& error) {
+    net::CancelToken* caller_ct = net::CancelScope::current();
     std::string req_id, refresh_tok, cid, csec;
     {
         std::unique_lock<std::mutex> lock(mutex_);
         while (token_loading_) {
-            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+            if (caller_ct && caller_ct->is_aborted()) {
                 error = "cancelled";
                 return "";
             }
@@ -339,6 +349,10 @@ std::string Auth::access_token(std::string& error) {
         if (!a || a->refresh_token.empty()) return "";
         if (!access_token_.empty() && std::chrono::steady_clock::now() < access_expires_at_) {
             return access_token_;
+        }
+        if (caller_ct && caller_ct->is_aborted()) {
+            error = "cancelled";
+            return "";
         }
         token_loading_ = true;
         req_id = a->id;
@@ -360,10 +374,15 @@ std::string Auth::access_token(std::string& error) {
     } guard{mutex_, cv_, token_loading_};
 
     int status = 0;
-    json j = post_form(kTokenUrl,
-                       "grant_type=refresh_token&refresh_token=" + form_escape(refresh_tok) +
-                           "&client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec),
-                       status, error);
+    json j;
+    {
+        // Shared across screens: a leaving page must not abort token refresh for a new screen.
+        net::CancelScope shared_scope(nullptr);
+        j = post_form(kTokenUrl,
+                      "grant_type=refresh_token&refresh_token=" + form_escape(refresh_tok) +
+                          "&client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec),
+                      status, error);
+    }
     if (!error.empty()) return "";
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -373,6 +392,10 @@ std::string Auth::access_token(std::string& error) {
             access_token_ = tok;
             access_expires_at_ =
                 std::chrono::steady_clock::now() + std::chrono::seconds(std::max(60, j.value("expires_in", 3600) - 60));
+        }
+        if (caller_ct && caller_ct->is_aborted()) {
+            error = "cancelled";
+            return "";
         }
         return tok;
     }
