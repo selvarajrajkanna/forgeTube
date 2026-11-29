@@ -139,6 +139,7 @@ public:
         // still refused after that is YouTube blocking us (bot flag): retrying for minutes only keeps the
         // spinner up.
         int refusal_budget_ms = 0;
+        std::function<bool()> fast_fail_refusal;  // when set, refusal_budget_ms applies only while this returns true
     };
     virtual ~StreamSource() = default;
 

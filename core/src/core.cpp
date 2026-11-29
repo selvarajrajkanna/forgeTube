@@ -1,11 +1,6 @@
 #include "omega/core.h"
 
 #include <dirent.h>
-#if defined(__linux__)
-#include <pthread.h>
-#include <sched.h>
-#include <unistd.h>
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -186,14 +181,21 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.is_hdr = (video->hdr_mode != omega::yt::HdrMode::None);
     cfg.hdr_mode = (video->hdr_mode == omega::yt::HdrMode::HLG) ? 2 : (cfg.is_hdr ? 1 : 0);
     // Expired URLs (403/410): ask InnerTube again and keep the same formats (and audio language).
-    std::string id = info.id, audio_track = audio->audio_track_id;
+    std::string id = info.id, audio_track = audio->audio_track_id, client_name = info.client;
     int video_itag = video->itag, audio_itag = audio->itag;
-    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, skipped_clients](std::string& v, std::string& a) {
+    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_name, skipped_clients](std::string& v,
+                                                                                                std::string& a) {
         omega::yt::Client fresh_client;
         for (const auto& name : skipped_clients) fresh_client.skip_client(name);
         omega::yt::VideoInfo fresh;
         std::string err;
-        if (!fresh_client.player(id, fresh, err)) {
+        bool ok = false;
+        if (!client_name.empty() &&
+            std::find(skipped_clients.begin(), skipped_clients.end(), client_name) == skipped_clients.end()) {
+            ok = fresh_client.player(id, fresh, err, client_name);
+        }
+        if (!ok) ok = fresh_client.player(id, fresh, err);
+        if (!ok) {
             OLOG("refresh %s: %s", id.c_str(), err.c_str());
             return false;
         }
@@ -608,28 +610,6 @@ void omega_player_cancel_pending(void) {
     preload_state().cv.notify_all();
 }
 
-namespace {
-struct ScopedCore1Affinity {
-#if defined(__linux__)
-    bool saved = false;
-    cpu_set_t prev{};
-    ScopedCore1Affinity() {
-        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        if (ncpu >= 4 && pthread_getaffinity_np(pthread_self(), sizeof(prev), &prev) == 0) {
-            saved = true;
-            cpu_set_t one;
-            CPU_ZERO(&one);
-            CPU_SET(1, &one);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
-        }
-    }
-    ~ScopedCore1Affinity() {
-        if (saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev), &prev);
-    }
-#endif
-};
-}  // namespace
-
 void omega_yt_prewarm_decipher(void) {
     try {
         // Yield while any video open is actively resolving/preparing so prewarm doesn't compete for CPU/TLS.
@@ -639,7 +619,6 @@ void omega_yt_prewarm_decipher(void) {
             pc.cv.wait_for(lock, std::chrono::seconds(15), [&] { return pc.tokens.empty(); });
             if (!pc.tokens.empty()) return;
         }
-        ScopedCore1Affinity pin_core1;
         std::string error;
         omega::yt::shared_decipher().ensure(error);
         if (!error.empty()) OLOG("decipher prewarm: %s", error.c_str());

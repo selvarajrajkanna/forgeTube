@@ -976,6 +976,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     // ~1 s, would have played them. A refused VISIONOS costs ~0.2 s.
     std::vector<json> clients = player_clients(!only_client.empty());
     std::string errors;
+    bool prior_auth_needed = false;
     for (size_t i = 0; i < clients.size(); i++) {
         if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
             error = "cancelled";
@@ -986,11 +987,12 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
         if (!only_client.empty() && name != only_client) continue;
         if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
         std::string err;
-        if (try_client(c, video_id, visitor, out, err)) {
+        if (try_client(c, video_id, visitor, out, err, prior_auth_needed)) {
             out.client = name;
             if (i > 0) OLOG("yt: %s played through %s", video_id.c_str(), name.c_str());
             return true;
         }
+        if (refusal_.status == "LOGIN_REQUIRED" || refusal_.status.rfind("AGE_", 0) == 0) prior_auth_needed = true;
         OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
         errors += (errors.empty() ? "" : "; ") + name + ": " + err;
     }
@@ -1001,7 +1003,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
 // One client: deciphering when its URLs need the player JS, and (auth "retry") once more as the signed-in
 // account when YouTube wants a login (bot check, age); auth "always" sends the account right away.
 bool Client::try_client(const json& c, const std::string& video_id, const std::string& visitor, VideoInfo& out,
-                        std::string& error) {
+                        std::string& error, bool prefer_auth) {
     bool decipher = c.value("decipher", false);
     if (decipher && !shared_decipher().ensure(error)) return false;
     std::string auth = c.value("auth", "never");
@@ -1010,8 +1012,14 @@ bool Client::try_client(const json& c, const std::string& video_id, const std::s
         std::string token_error;
         token = shared_auth().access_token(token_error);
     }
-    if (auth == "always" && !token.empty())
-        return player_with(c, video_id, visitor, out, error, token) && !out.formats.empty();
+    if ((auth == "always" || (auth == "retry" && prefer_auth)) && !token.empty()) {
+        if (player_with(c, video_id, visitor, out, error, token) && !out.formats.empty()) return true;
+        if (auth == "always") return false;
+        error.clear();
+        if (player_with(c, video_id, visitor, out, error) && !out.formats.empty()) return true;
+        if (error.empty()) error = decipher ? "no playable formats" : "no direct formats";
+        return false;
+    }
     if (player_with(c, video_id, visitor, out, error) && !out.formats.empty()) return true;
     bool account_may_help = refusal_.status == "LOGIN_REQUIRED" || refusal_.status.rfind("AGE_", 0) == 0;
     if (auth == "retry" && account_may_help && !token.empty()) {

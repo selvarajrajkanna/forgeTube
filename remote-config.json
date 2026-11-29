@@ -1,6 +1,6 @@
 {
   "_comment": "Fetched by the app at startup from the main branch; also embedded at build time as the offline default. Edit it to adapt to YouTube changes without shipping a new build.",
-  "version": 1,
+  "version": 2,
   "innertube": {
     "player": {
       "_comment": "Pre-playerClients builds only (kept for installed versions reading this file from main).",
@@ -46,6 +46,21 @@
         }
       },
       {
+        "_comment": "Direct, non-ciphered URLs without PO token (2026-10).",
+        "clientName": "ANDROID_VR",
+        "clientVersion": "1.65.10",
+        "clientNameId": 28,
+        "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        "context": {
+          "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+          "deviceMake": "Oculus",
+          "deviceModel": "Quest 3",
+          "androidSdkVersion": 32,
+          "osName": "Android",
+          "osVersion": "12L"
+        }
+      },
+      {
         "_comment": "URLs deciphered with the TV player JS (QuickJS + yt-dlp EJS). Accepts the account's token: asked again signed in on LOGIN_REQUIRED / AGE_*.",
         "clientName": "TVHTML5",
         "clientVersion": "5.20260707",
@@ -60,22 +75,6 @@
         },
         "decipher": true,
         "auth": "retry"
-      },
-      {
-        "_comment": "Candidate from yt-dlp's android_vr client (direct URLs, no account). 2026-10-30 from a bot-flagged IP: LOGIN_REQUIRED (bot check). Recheck from a clean IP with CLIENT=ANDROID_VR ./ytcheck <id> 1 before enabling.",
-        "enabled": false,
-        "clientName": "ANDROID_VR",
-        "clientVersion": "1.65.10",
-        "clientNameId": 28,
-        "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        "context": {
-          "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-          "deviceMake": "Oculus",
-          "deviceModel": "Quest 3",
-          "androidSdkVersion": 32,
-          "osName": "Android",
-          "osVersion": "12L"
-        }
       },
       {
         "_comment": "Candidate from yt-dlp's tv_simply client (TVHTML5_SIMPLY: needs the player JS, no PO token). 2026-10-30 from a bot-flagged IP: UNPLAYABLE with the bot-check reason. Recheck from a clean IP with CLIENT=TVHTML5_SIMPLY ./ytcheck <id> 1 before enabling.",

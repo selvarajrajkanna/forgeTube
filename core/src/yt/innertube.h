@@ -187,7 +187,7 @@ public:
 
 private:
     bool try_client(const nlohmann::json& client, const std::string& video_id, const std::string& visitor,
-                    VideoInfo& out, std::string& error);
+                    VideoInfo& out, std::string& error, bool prefer_auth = false);
     bool player_with(const nlohmann::json& client, const std::string& video_id, const std::string& visitor,
                      VideoInfo& out, std::string& error, const std::string& access_token = "");
     bool ensure_visitor(std::string& visitor_out, std::string& version_out, std::string& error);

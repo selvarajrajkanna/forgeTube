@@ -84,7 +84,7 @@ public:
     const media::TrackInfo& video_info() const { return video_.info; }
     const std::string& error() const { return error_; }
     // start() failed because YouTube kept refusing a stream (403/410), not a network or codec issue.
-    bool stream_refused() const { return stream_refused_; }
+    bool stream_refused() const { return stream_refused_.load(std::memory_order_relaxed); }
 
 private:
     struct alignas(64) Track {
@@ -98,6 +98,7 @@ private:
         size_t queued_bytes = 0;
         std::atomic<uint64_t> buffer_wake_seq{0};
         bool demux_done = false;
+        std::atomic<bool> demux_ready{false};
         std::atomic<bool> ready_to_feed{false};
         std::atomic<bool> packet_fed{false};
         std::atomic<bool> waiting_clock{false};  // feed_loop is blocked on position_ms_ advancing
@@ -124,6 +125,7 @@ private:
     void feed_loop(Track& t);
     void control_loop();
     void notify_track(Track& t);
+    void mark_track_demuxed(Track& t);
     void mark_track_fed(Track& t);
     void confirm_active_dsp();
 
@@ -144,7 +146,7 @@ private:
     esp::State last_state_ = esp::STATE_NONE;
     void* sound_stream_info_ = nullptr;
     std::string error_;
-    bool stream_refused_ = false;
+    std::atomic<bool> stream_refused_{false};
 
     bool has_color_info_ = false;
     esp::ESMatroskaColor color_info_{};
@@ -158,7 +160,6 @@ private:
     std::atomic<int32_t> dsp_bits_{0}, dsp_hf_{0};
     std::atomic<bool> prepared_{false}, prepare_failed_{false}, start_failed_{false}, paused_{false}, eos_{false},
                       dsp_confirmed_{false};
-    std::atomic<int64_t> deferred_seek_ms_{0};
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
     std::atomic<uint32_t> errors_{0}, stalls_{0}, dropped_frames_{0}, video_bitrate_kbps_{0};

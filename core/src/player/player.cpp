@@ -2,18 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
-#include <initializer_list>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__GLIBC__)
 #include <malloc.h>
-#endif
-#if defined(__linux__)
-#include <pthread.h>
-#include <sched.h>
-#include <unistd.h>
 #endif
 
 #include "net/http.h"
@@ -31,36 +26,6 @@ int64_t ms_since(Clock::time_point t) {
 }
 
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
-
-// Pins a playback worker to a dedicated Cortex-A72 core (off Core 0's IRQs) to keep its 48K L1I,
-// 32K L1D, and branch history warm across wakeups. Silently no-ops if <4 cores or cgroup-restricted.
-void pin_thread_core(int core) {
-#if defined(__linux__)
-    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 4 || core < 0 || core >= ncpu) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(core, &set);
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-#else
-    (void)core;
-#endif
-}
-
-void pin_thread_cores(std::initializer_list<int> cores) {
-#if defined(__linux__)
-    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 4) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int core : cores) {
-        if (core >= 0 && core < ncpu) CPU_SET(core, &set);
-    }
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-#else
-    (void)cores;
-#endif
-}
 
 // Enables ARM hardware Flush-to-Zero (FPSCR.FZ / FPCR.FZ, bit 24) on the audio DSP thread so
 // decaying EMAs and quiet audio tails (< 1.17e-38, -758 dB) never trigger slow scalar VFP subnormal traps.
@@ -245,7 +210,7 @@ bool Player::start() {
             hooks.aborted = [is_cancelled] { return is_cancelled(); };
             if (!cfg_.live) {
                 hooks.refresh_url = [this, &t] { return fresh_url(t); };
-                hooks.refusal_budget_ms = 4000;
+                hooks.refusal_budget_ms = 1500;
             }
             src.http->set_hooks(std::move(hooks));
         }
@@ -325,14 +290,25 @@ bool Player::start() {
         }
     }
     auto rewind_sources = [&]() -> bool {
+        auto attach_open_hooks = [&](Track& t, net::StreamSource& src) {
+            net::StreamSource::Hooks hooks;
+            hooks.aborted = [is_cancelled] { return is_cancelled(); };
+            if (!cfg_.live) {
+                hooks.refresh_url = [this, &t] { return fresh_url(t); };
+                hooks.refusal_budget_ms = 1500;
+            }
+            src.set_hooks(std::move(hooks));
+        };
         for (size_t i = 0; i < sources.size(); ++i) {
             Track& t = *sources[i].track;
             if (cfg_.live) {
                 sources[i].http = std::make_unique<net::LiveReader>(t.url, cfg_.stream_headers, live_seq);
+                attach_open_hooks(t, *sources[i].http);
             } else if (!t.segments.empty()) {
                 const media::Segment& seg = t.segments.front();
                 sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, 4 * 1024 * 1024,
                                                                      seg.offset, t.type == esp::STREAM_VIDEO);
+                attach_open_hooks(t, *sources[i].http);
                 net::StreamSource* http = sources[i].http.get();
                 sources[i].reader = media::resume_demuxer(
                     [http](void* dst, size_t n) { return http->read(dst, n); },
@@ -341,10 +317,14 @@ bool Player::start() {
             } else {
                 sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, 4 * 1024 * 1024, 0,
                                                                      t.type == esp::STREAM_VIDEO);
+                attach_open_hooks(t, *sources[i].http);
             }
             net::StreamSource* http = sources[i].http.get();
             sources[i].reader = media::open_demuxer([http](void* dst, size_t n) { return http->read(dst, n); });
-            if (!sources[i].reader->read_header()) return false;
+            if (!sources[i].reader->read_header()) {
+                stream_refused_.store(http->refused(), std::memory_order_relaxed);
+                return false;
+            }
             if (cfg_.live) {
                 auto& dst = first_samples[&t == &video_ ? 0 : 1];
                 dst.clear();
@@ -354,28 +334,42 @@ bool Player::start() {
         return true;
     };
 
-    auto await_prepare = [&](int net_wait_ms, int esp_wait_ms) {
+    auto await_prepare = [&](int net_wait_ms, int feed_wait_ms, int esp_wait_ms) -> std::pair<bool, bool> {
         const auto net_deadline = Clock::now() + std::chrono::milliseconds(net_wait_ms);
+        Clock::time_point feed_deadline{};
         Clock::time_point esp_deadline{};
+        auto tracks_demuxed = [&] {
+            return (!cfg_.use_video || video_.demux_ready.load(std::memory_order_relaxed) ||
+                    video_.packet_fed.load(std::memory_order_relaxed)) &&
+                   (!cfg_.use_audio || audio_.demux_ready.load(std::memory_order_relaxed) ||
+                    audio_.packet_fed.load(std::memory_order_relaxed));
+        };
         auto tracks_fed = [&] {
             return (!cfg_.use_video || video_.packet_fed.load(std::memory_order_relaxed)) &&
                    (!cfg_.use_audio || audio_.packet_fed.load(std::memory_order_relaxed));
         };
+        bool demuxed = false;
         bool fed = false;
         std::unique_lock<std::mutex> lock(state_mutex_);
         for (;;) {
+            demuxed = tracks_demuxed();
             fed = tracks_fed();
             if (!running_ || prepared_ || prepare_failed_ || is_cancelled()) break;
             const auto now = Clock::now();
+            if (feed_deadline == Clock::time_point{} && demuxed) {
+                feed_deadline = now + std::chrono::milliseconds(feed_wait_ms);
+            }
             if (esp_deadline == Clock::time_point{} && fed) {
                 esp_deadline = now + std::chrono::milliseconds(esp_wait_ms);
             }
-            const auto deadline = (esp_deadline != Clock::time_point{}) ? esp_deadline : net_deadline;
+            const auto deadline = (esp_deadline != Clock::time_point{})
+                                      ? esp_deadline
+                                      : ((feed_deadline != Clock::time_point{}) ? feed_deadline : net_deadline);
             if (now >= deadline) break;
             // Wakes every 100 ms to notice a cancellation (Back / another video picked).
             state_cv_.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)));
         }
-        return fed;
+        return {demuxed, fed};
     };
 
     // Tears the half-started player down after a cancellation.
@@ -614,7 +608,7 @@ bool Player::start() {
         prepared_ = false;
         prepare_failed_ = false;
         start_failed_ = false;
-        deferred_seek_ms_ = 0;
+        stream_refused_ = false;
         dsp_confirmed_ = false;
         paused_ = false;
         eos_ = false;
@@ -629,7 +623,6 @@ bool Player::start() {
             int64_t target = std::min<int64_t>(cfg_.start_ms, duration_ms_ > 0 ? duration_ms_ - 1000 : cfg_.start_ms);
             rc = api_->seek(handle_, static_cast<uint64_t>(target));
             OLOG("esp start position %lld ms -> %d", static_cast<long long>(target), rc);
-            if (rc != 0) deferred_seek_ms_ = target;
             feed_from_ms_ = target;
             position_ms_ = target;
             for (Source& src : sources) {
@@ -657,6 +650,8 @@ bool Player::start() {
         sources_consumed = true;
         for (Source& src : sources) {
             Track& t = *src.track;
+            t.demux_done = false;
+            t.demux_ready = (cfg_.live && !t.queue.empty());
             t.ready_to_feed = false;
             t.packet_fed = false;
             start_track(t, src.reader.release(), src.http.release());
@@ -679,23 +674,32 @@ bool Player::start() {
         }
 
         if (audio_dsp_) {
-            const bool fed = await_prepare((cached > 0) ? 5000 : 8000, (cached > 0) ? 5000 : 3500);
+            const auto [demuxed, fed] = await_prepare((cached > 0) ? 5000 : 8000,
+                                                      (cached > 0) ? 2500 : 1200,
+                                                      (cached > 0) ? 5000 : 2500);
             if (is_cancelled()) {
                 abort_start();
                 return false;
             }
+            if (stream_refused_.load(std::memory_order_relaxed)) {
+                running_ = false;
+                for (Source& src : sources) stop_track(*src.track);
+                teardown_esp();
+                error_ = "stream refused during prepare";
+                return false;
+            }
             if (!prepared_) {
                 const bool rejected = prepare_failed_.load();
-                // Only a starved network says nothing about PCM: packets that were fed but never prepared
-                // count as a rejection, so g_cached_pcm_bits can latch and later videos skip the probing.
-                if (!rejected && !fed) all_pcm_rejected = false;
-                if (!rejected && !fed && cached > 0) {
+                // Only a starved network says nothing about PCM: packets that were demuxed/fed but never
+                // prepared count as a rejection, so g_cached_pcm_bits can latch and skip probing later.
+                if (!rejected && !demuxed && !fed) all_pcm_rejected = false;
+                if (!rejected && !demuxed && !fed && cached > 0) {
                     // Slow network/resume loading with a known-good PCM mode: keep DSP active and let
                     // control_loop() finish waiting (bounded by its prepare timeout).
                     OLOG("audio dsp: prepare still loading (network), keeping PCM_S%dLE", pcm_bits);
                 } else {
-                    OLOG("audio dsp: esp prepare %s for PCM_S%dLE (fed=%d cached=%d)",
-                         rejected ? "failed" : "timed out", pcm_bits, fed ? 1 : 0, cached);
+                    OLOG("audio dsp: esp prepare %s for PCM_S%dLE (demuxed=%d fed=%d cached=%d)",
+                         rejected ? "failed" : "timed out", pcm_bits, demuxed ? 1 : 0, fed ? 1 : 0, cached);
                     running_ = false;
                     for (Source& src : sources) stop_track(*src.track);
                     teardown_esp();
@@ -711,21 +715,33 @@ bool Player::start() {
             } else {
                 confirm_active_dsp();
             }
-        } else if (pcm_fell_back) {
-            await_prepare((cached < 0 && all_pcm_rejected) ? 12000 : 5000,
-                          (cached < 0 && all_pcm_rejected) ? 3500 : 5000);
+        } else {
+            const auto [demuxed, fed] = await_prepare(8000, 2500, 4500);
             if (is_cancelled()) {
                 abort_start();
                 return false;
             }
-            if (prepared_ && cached < 0 && all_pcm_rejected) {
-                g_cached_pcm_bits = 0;
-                OLOG("audio dsp: TV rejected all PCM modes, latching HW decoder");
-            } else if (!prepared_ && prepare_failed_) {
+            if (stream_refused_.load(std::memory_order_relaxed)) {
                 running_ = false;
                 for (Source& src : sources) stop_track(*src.track);
                 teardown_esp();
-                error_ = "prepare failed in HW audio fallback";
+                error_ = "stream refused during prepare";
+                return false;
+            }
+            if (prepared_) {
+                if (pcm_fell_back && cached < 0 && all_pcm_rejected) {
+                    g_cached_pcm_bits = 0;
+                    OLOG("audio dsp: TV rejected all PCM modes, latching HW decoder");
+                }
+            } else if (prepare_failed_.load() || demuxed || fed) {
+                const bool rejected = prepare_failed_.load();
+                OLOG("player: esp prepare %s in HW audio mode (demuxed=%d fed=%d)",
+                     rejected ? "failed" : "timed out", demuxed ? 1 : 0, fed ? 1 : 0);
+                running_ = false;
+                for (Source& src : sources) stop_track(*src.track);
+                teardown_esp();
+                error_ = std::string("TV decoder prepare ") + (rejected ? "failed" : "timed out") + " for " +
+                         media::codec_name(video_.info.codec) + " + audio " + media::codec_name(audio_.info.codec);
                 return false;
             }
         }
@@ -745,6 +761,8 @@ void Player::attach_hooks(Track& t, net::StreamSource& source) {
     hooks.aborted = [this, &t] { return !running_ || !t.active; };
     hooks.refresh_url = [this, &t] { return fresh_url(t); };
     hooks.on_recovering = [&t](bool on) { t.reconnecting = on; };
+    hooks.fast_fail_refusal = [this] { return !prepared_.load(std::memory_order_relaxed); };
+    hooks.refusal_budget_ms = 1500;
     source.set_hooks(std::move(hooks));
 }
 
@@ -780,6 +798,15 @@ void Player::notify_track(Track& t) {
         std::lock_guard<std::mutex> lock(t.mutex);
     }
     t.cv.notify_all();
+}
+
+void Player::mark_track_demuxed(Track& t) {
+    if (t.demux_ready.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        t.demux_ready.store(true, std::memory_order_relaxed);
+    }
+    state_cv_.notify_all();
 }
 
 void Player::mark_track_fed(Track& t) {
@@ -818,6 +845,7 @@ void Player::stop_track(Track& t) {
         t.queued_ms = 0;
         t.queued_bytes = 0;
         t.demux_done = false;
+        t.demux_ready = false;
     }
     if (t.pool) t.pool->reset_active();
 #if defined(__GLIBC__)
@@ -902,6 +930,7 @@ bool Player::seek(int64_t ms) {
 
 // Rebases (live) and queues demuxed samples for the feeder.
 void Player::push_samples(Track& t, std::deque<media::Sample>& samples) {
+    if (samples.empty()) return;
     int64_t ms = 0;
     size_t bytes = 0;
     for (auto& s : samples) {
@@ -909,16 +938,17 @@ void Player::push_samples(Track& t, std::deque<media::Sample>& samples) {
         ms += s.duration_ms;
         bytes += s.data.size();
     }
-    std::lock_guard<std::mutex> lock(t.mutex);
-    for (auto& s : samples) t.queue.push_back(std::move(s));
-    t.queued_ms += ms;
-    t.queued_bytes += bytes;
-    t.cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(t.mutex);
+        for (auto& s : samples) t.queue.push_back(std::move(s));
+        t.queued_ms += ms;
+        t.queued_bytes += bytes;
+        t.cv.notify_all();
+    }
+    mark_track_demuxed(t);
 }
 
 void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource* source_raw) {
-    if (t.type == esp::STREAM_VIDEO) pin_thread_core(3);
-    else pin_thread_cores({1, 3});
     std::unique_ptr<media::Demuxer> reader(reader_raw);
     std::unique_ptr<net::StreamSource> source(source_raw);
     // Published so stop_track()/stop() can shutdown(2) the socket under a blocked read.
@@ -970,16 +1000,27 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
                  static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()),
                  reader->error().empty() ? "eof" : reader->error().c_str(), source->error().empty() ? "" : ", http: ",
                  source->error().c_str());
+            if (source->refused() && !prepared_.load(std::memory_order_relaxed)) {
+                stream_refused_.store(true, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> slock(state_mutex_);
+                    prepare_failed_ = true;
+                }
+                state_cv_.notify_all();
+            }
             break;
         }
         if (!fragment.empty()) push_samples(t, fragment);
     }
-    std::lock_guard<std::mutex> lock(t.mutex);
-    if (source->url() != initial_url && t.url == initial_url) {
-        t.url = source->url();  // keep redirected edge URL without overwriting a concurrent fresh_url()
+    {
+        std::lock_guard<std::mutex> lock(t.mutex);
+        if (source->url() != initial_url && t.url == initial_url) {
+            t.url = source->url();  // keep redirected edge URL without overwriting a concurrent fresh_url()
+        }
+        t.demux_done = true;
+        t.cv.notify_all();
     }
-    t.demux_done = true;
-    t.cv.notify_all();
+    mark_track_demuxed(t);
 }
 
 bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* data, size_t size, int64_t pts_ms,
@@ -1038,10 +1079,7 @@ bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* dat
 
 void Player::feed_loop(Track& t) {
     if (t.type == esp::STREAM_AUDIO) {
-        pin_thread_core(2);
         enable_fp_flush_to_zero();
-    } else {
-        pin_thread_cores({1, 3});
     }
     {
         std::unique_lock<std::mutex> lock(t.mutex);
@@ -1133,7 +1171,6 @@ void Player::feed_loop(Track& t) {
 }
 
 void Player::control_loop() {
-    pin_thread_cores({1, 3});
     {
         std::unique_lock<std::mutex> lock(state_mutex_);
         state_cv_.wait_for(lock, std::chrono::seconds(20), [&] { return !running_ || prepared_ || prepare_failed_; });
@@ -1151,11 +1188,6 @@ void Player::control_loop() {
     {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
         if (!handle_ || !running_) return;
-        int64_t pending_seek = deferred_seek_ms_.exchange(0);
-        if (pending_seek > 0) {
-            int seek_rc = api_->seek(handle_, static_cast<uint64_t>(pending_seek));
-            OLOG("esp deferred start seek(%lld) -> %d", static_cast<long long>(pending_seek), seek_rc);
-        }
         rc = api_->start(handle_);
         const double init_rate = playback_rate_.load(std::memory_order_relaxed);
         if (rc == 0 && init_rate > 0.0 && init_rate != 1.0) {

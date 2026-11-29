@@ -119,7 +119,7 @@ namespace ForgeTube
                 YouTube.Call(NativeCore.ConfigRefresh());
                 NativeCore.YtPrewarmVisitor();
             });
-            await System.Threading.Tasks.Task.Delay(3000);
+            await System.Threading.Tasks.Task.Delay(12000);
             await System.Threading.Tasks.Task.Run(() => NativeCore.YtPrewarmDecipher());
         }
 
