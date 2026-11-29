@@ -115,6 +115,8 @@ constexpr int kTpTaps = 12;
 constexpr int kTpHist = kTpTaps - 1;
 constexpr int kTpLookahead = 6;
 constexpr float kBs1770MaxL1 = 2.02282715f;           // exact L1 norm of Phase 1/2 (16571 / 8192)
+constexpr float kBs1770Core4L1 = 1.61169434f;         // exact L1 norm of Phase 1/2 central taps j=4..7
+constexpr float kBs1770Outer8L1 = 0.41113281f;        // exact L1 norm of Phase 1/2 outer taps j=0..3,8..11
 constexpr float kTpCeiling = 0.94406088f;            // -0.50 dBTP true-peak ceiling
 constexpr double kMinTpTrim = 0.50118723;            // -6.00 dB maximum auto-trim floor
 constexpr int kTpHoldChunks = 500;                   // 10.0 s hold at 20 ms/chunk (zero pumping)
@@ -1222,9 +1224,11 @@ struct Pipeline::Impl {
     double base_atten_db = 1.0;
     double tp_trim = 1.0;
     int tp_hold_chunks = 0;
-    std::atomic<double> eff_atten_db{1.0};
+    std::atomic<float> eff_atten_db{1.0f};
     std::atomic<int> hf_mode{0};
 
+    std::array<float, kTpHist> tp_hist_l_{};
+    std::array<float, kTpHist> tp_hist_r_{};
     alignas(64) std::array<float, kTpHist + kFrameSamples + kTpLookahead> tp_buf_l_{};
     alignas(64) std::array<float, kTpHist + kFrameSamples + kTpLookahead> tp_buf_r_{};
 
@@ -1300,8 +1304,64 @@ struct Pipeline::Impl {
         first_over_frame = frames;
         if (frames == 0) return 0.0f;
 
+        const size_t la_copy = std::min(lookahead_frames, static_cast<size_t>(kTpLookahead));
+        float max_sample_abs = 0.0f;
+        for (int k = 0; k < kTpHist; ++k) {
+            max_sample_abs = std::max({max_sample_abs, std::abs(tp_hist_l_[k]), std::abs(tp_hist_r_[k])});
+        }
+        const size_t total_st = frames * kTargetChannels;
+        size_t s = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        {
+            float32x4_t m0 = vdupq_n_f32(0.0f);
+            float32x4_t m1 = vdupq_n_f32(0.0f);
+            float32x4_t m2 = vdupq_n_f32(0.0f);
+            float32x4_t m3 = vdupq_n_f32(0.0f);
+            for (; s + 16 <= total_st; s += 16) {
+                m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(stereo + s)));
+                m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(stereo + s + 4)));
+                m2 = vmaxq_f32(m2, vabsq_f32(vld1q_f32(stereo + s + 8)));
+                m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(stereo + s + 12)));
+            }
+            for (; s + 4 <= total_st; s += 4) {
+                m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(stereo + s)));
+            }
+            max_sample_abs = std::max(max_sample_abs, neon_hmax(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3))));
+        }
+#endif
+        for (; s < total_st; ++s) {
+            max_sample_abs = std::max(max_sample_abs, std::abs(stereo[s]));
+        }
+        for (size_t k = 0; k < la_copy * kTargetChannels; ++k) {
+            max_sample_abs = std::max(max_sample_abs, std::abs(lookahead_stereo[k]));
+        }
+
+        const float safe_gain = std::max(cur_gain, 1e-6f);
+        const float over_raw_thresh = kTpCeiling / safe_gain;
+        const float gate_thresh = over_raw_thresh / kBs1770MaxL1;
+        if (max_sample_abs <= gate_thresh) {
+            if (frames >= static_cast<size_t>(kTpHist)) {
+                const float* __restrict tail = stereo + (frames - static_cast<size_t>(kTpHist)) * kTargetChannels;
+                for (int k = 0; k < kTpHist; ++k) {
+                    tp_hist_l_[k] = tail[2 * k];
+                    tp_hist_r_[k] = tail[2 * k + 1];
+                }
+            } else {
+                const size_t keep = static_cast<size_t>(kTpHist) - frames;
+                std::memmove(tp_hist_l_.data(), tp_hist_l_.data() + frames, keep * sizeof(float));
+                std::memmove(tp_hist_r_.data(), tp_hist_r_.data() + frames, keep * sizeof(float));
+                for (size_t k = 0; k < frames; ++k) {
+                    tp_hist_l_[keep + k] = stereo[2 * k];
+                    tp_hist_r_[keep + k] = stereo[2 * k + 1];
+                }
+            }
+            return max_sample_abs;
+        }
+
         float* __restrict bl = tp_buf_l_.data();
         float* __restrict br = tp_buf_r_.data();
+        std::memcpy(bl, tp_hist_l_.data(), static_cast<size_t>(kTpHist) * sizeof(float));
+        std::memcpy(br, tp_hist_r_.data(), static_cast<size_t>(kTpHist) * sizeof(float));
         float* __restrict cur_l = bl + kTpHist;
         float* __restrict cur_r = br + kTpHist;
 
@@ -1317,8 +1377,6 @@ struct Pipeline::Impl {
             cur_l[i] = stereo[2 * i];
             cur_r[i] = stereo[2 * i + 1];
         }
-
-        const size_t la_copy = std::min(lookahead_frames, static_cast<size_t>(kTpLookahead));
         for (size_t k = 0; k < la_copy; ++k) {
             cur_l[frames + k] = lookahead_stereo[2 * k];
             cur_r[frames + k] = lookahead_stereo[2 * k + 1];
@@ -1330,63 +1388,82 @@ struct Pipeline::Impl {
 
         const size_t eval_frames = frames + static_cast<size_t>(kTpLookahead);
         const size_t total_span = static_cast<size_t>(kTpHist) + eval_frames;
-        float max_sample_abs = 0.0f;
-        size_t s = 0;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        float32x4_t max_v = vdupq_n_f32(0.0f);
-        for (; s + 4 <= total_span; s += 4) {
-            const float32x4_t al = vabsq_f32(vld1q_f32(bl + s));
-            const float32x4_t ar = vabsq_f32(vld1q_f32(br + s));
-            max_v = vmaxq_f32(max_v, vmaxq_f32(al, ar));
-        }
-        max_sample_abs = neon_hmax(max_v);
-#endif
-        for (; s < total_span; ++s) {
-            max_sample_abs = std::max({max_sample_abs, std::abs(bl[s]), std::abs(br[s])});
-        }
-
-        const float safe_gain = std::max(cur_gain, 1e-6f);
-        const float gate_thresh = kTpCeiling / (kBs1770MaxL1 * safe_gain);
-        if (max_sample_abs <= gate_thresh) {
-            std::memmove(bl, bl + frames, static_cast<size_t>(kTpHist) * sizeof(float));
-            std::memmove(br, br + frames, static_cast<size_t>(kTpHist) * sizeof(float));
-            return max_sample_abs;
-        }
-
-        const float over_raw_thresh = kTpCeiling / safe_gain;
+        float dyn_thresh = over_raw_thresh;
+        float dyn_gate = gate_thresh;
         float max_tp = 0.0f;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        float32x4_t max_tp_v = vdupq_n_f32(0.0f);
+#endif
         for (size_t f = 0; f < eval_frames; ++f) {
             if ((f & 3u) == 0u && f + 16 <= total_span) {
                 float blk_max = 0.0f;
+                float core_max = 0.0f;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-                float32x4_t bm = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f)), vabsq_f32(vld1q_f32(br + f)));
-                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 4)), vabsq_f32(vld1q_f32(br + f + 4))));
-                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 8)), vabsq_f32(vld1q_f32(br + f + 8))));
-                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 12)), vabsq_f32(vld1q_f32(br + f + 12))));
-                blk_max = neon_hmax(bm);
+                const float32x4_t bm0 = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f)), vabsq_f32(vld1q_f32(br + f)));
+                const float32x4_t bm1 = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 4)), vabsq_f32(vld1q_f32(br + f + 4)));
+                const float32x4_t bm2 = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 8)), vabsq_f32(vld1q_f32(br + f + 8)));
+                const float32x4_t bm3 = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 12)), vabsq_f32(vld1q_f32(br + f + 12)));
+                const float32x4_t core4_v = vmaxq_f32(bm1, bm2);
+                const float32x4_t blk_v = vmaxq_f32(vmaxq_f32(bm0, bm3), core4_v);
+                blk_max = neon_hmax(blk_v);
+                if (blk_max <= dyn_gate) {
+                    max_tp = std::max(max_tp, blk_max);
+                    f += 3;
+                    continue;
+                }
+                core_max = neon_hmax(core4_v);
 #else
                 for (size_t k = 0; k < 16; ++k) {
-                    blk_max = std::max({blk_max, std::abs(bl[f + k]), std::abs(br[f + k])});
+                    const float av = std::max(std::abs(bl[f + k]), std::abs(br[f + k]));
+                    blk_max = std::max(blk_max, av);
+                    if (k >= 4 && k < 12) core_max = std::max(core_max, av);
+                }
+                if (blk_max <= dyn_gate) {
+                    max_tp = std::max(max_tp, blk_max);
+                    f += 3;
+                    continue;
                 }
 #endif
-                if (blk_max <= gate_thresh) {
-                    max_tp = std::max(max_tp, blk_max);
+                if (kBs1770Core4L1 * core_max + kBs1770Outer8L1 * blk_max <= dyn_thresh) {
+                    max_tp = std::max(max_tp, core_max);
                     f += 3;
                     continue;
                 }
             }
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            float32x4_t acc_l = vdupq_n_f32(0.0f);
-            float32x4_t acc_r = vdupq_n_f32(0.0f);
-            for (int j = 0; j < kTpTaps; ++j) {
-                const float32x4_t taps = vld1q_f32(kBs1770Fwd[j]);
-                acc_l = neon_fma(acc_l, taps, vdupq_n_f32(bl[f + static_cast<size_t>(j)]));
-                acc_r = neon_fma(acc_r, taps, vdupq_n_f32(br[f + static_cast<size_t>(j)]));
+            float32x4_t acc_l0 = vdupq_n_f32(0.0f);
+            float32x4_t acc_l1 = vdupq_n_f32(0.0f);
+            float32x4_t acc_r0 = vdupq_n_f32(0.0f);
+            float32x4_t acc_r1 = vdupq_n_f32(0.0f);
+            for (int j = 0; j < kTpTaps; j += 2) {
+                const float32x4_t t0 = vld1q_f32(kBs1770Fwd[j]);
+                const float32x4_t t1 = vld1q_f32(kBs1770Fwd[j + 1]);
+                acc_l0 = neon_fma(acc_l0, t0, vld1q_dup_f32(bl + f + static_cast<size_t>(j)));
+                acc_l1 = neon_fma(acc_l1, t1, vld1q_dup_f32(bl + f + static_cast<size_t>(j + 1)));
+                acc_r0 = neon_fma(acc_r0, t0, vld1q_dup_f32(br + f + static_cast<size_t>(j)));
+                acc_r1 = neon_fma(acc_r1, t1, vld1q_dup_f32(br + f + static_cast<size_t>(j + 1)));
             }
-            float frame_tp = neon_hmax(vmaxq_f32(vabsq_f32(acc_l), vabsq_f32(acc_r)));
+            float32x4_t pk_v = vmaxq_f32(vabsq_f32(vaddq_f32(acc_l0, acc_l1)), vabsq_f32(vaddq_f32(acc_r0, acc_r1)));
             if (f < frames) {
-                frame_tp = std::max({frame_tp, std::abs(cur_l[f]), std::abs(cur_r[f])});
+                pk_v = vmaxq_f32(pk_v, vabsq_f32(vld1q_dup_f32(cur_l + f)));
+                pk_v = vmaxq_f32(pk_v, vabsq_f32(vld1q_dup_f32(cur_r + f)));
+            }
+            if (first_over_frame < frames) {
+                max_tp_v = vmaxq_f32(max_tp_v, pk_v);
+                if ((f & 3u) == 3u) {
+                    max_tp = std::max(max_tp, neon_hmax(max_tp_v));
+                    dyn_thresh = std::max(over_raw_thresh, max_tp);
+                    dyn_gate = dyn_thresh / kBs1770MaxL1;
+                }
+            } else {
+                const float frame_tp = neon_hmax(pk_v);
+                max_tp = std::max(max_tp, frame_tp);
+                if (frame_tp > over_raw_thresh) {
+                    first_over_frame = (f >= 5) ? std::min<size_t>(f - 5, frames - 1) : 0;
+                    dyn_thresh = std::max(over_raw_thresh, max_tp);
+                    dyn_gate = dyn_thresh / kBs1770MaxL1;
+                }
             }
 #else
             float frame_tp = (f < frames) ? std::max(std::abs(cur_l[f]), std::abs(cur_r[f])) : 0.0f;
@@ -1400,15 +1477,22 @@ struct Pipeline::Impl {
                 }
                 frame_tp = std::max({frame_tp, std::abs(sl), std::abs(sr)});
             }
-#endif
             max_tp = std::max(max_tp, frame_tp);
-            if (first_over_frame == frames && frame_tp > over_raw_thresh) {
-                first_over_frame = (f >= 5) ? std::min<size_t>(f - 5, frames - 1) : 0;
+            if (frame_tp > dyn_thresh) {
+                if (first_over_frame == frames && frame_tp > over_raw_thresh) {
+                    first_over_frame = (f >= 5) ? std::min<size_t>(f - 5, frames - 1) : 0;
+                }
+                dyn_thresh = std::max(over_raw_thresh, max_tp);
+                dyn_gate = dyn_thresh / kBs1770MaxL1;
             }
+#endif
         }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        max_tp = std::max(max_tp, neon_hmax(max_tp_v));
+#endif
 
-        std::memmove(bl, bl + frames, static_cast<size_t>(kTpHist) * sizeof(float));
-        std::memmove(br, br + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+        std::memcpy(tp_hist_l_.data(), bl + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+        std::memcpy(tp_hist_r_.data(), br + frames, static_cast<size_t>(kTpHist) * sizeof(float));
         return max_tp;
     }
 
@@ -1424,28 +1508,51 @@ struct Pipeline::Impl {
             uint8_t* const dst_base = dst;
             const size_t ramp_samples = ramp_frames * kTargetChannels;
             size_t i = 0;
-            for (size_t f = 0; f < ramp_frames; ++f) {
-                const double g = g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp);
-                for (int c = 0; c < kTargetChannels; ++c) {
-                    const double v = guard_peak(static_cast<double>(stereo[i]) * g);
-                    const long long q = std::llrint(v * 2147483647.0);
-                    const uint32_t u = static_cast<uint32_t>(
-                        static_cast<int32_t>(std::clamp<long long>(q, INT32_MIN, INT32_MAX)));
-                    dst[0] = static_cast<uint8_t>(u & 0xffu);
-                    dst[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
-                    dst[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
-                    dst[3] = static_cast<uint8_t>((u >> 24) & 0xffu);
-                    dst += 4;
-                    ++i;
-                }
-            }
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            const float32x4_t gain_v = vdupq_n_f32(static_cast<float>(g_end));
             const float32x4_t limit_v = vdupq_n_f32(0.995f);
             const float32x4_t scale32_v = vdupq_n_f32(2147483648.0f);
             const float32x4_t zero_v = vdupq_n_f32(0.0f);
             const float32x4_t pos_half_v = vdupq_n_f32(0.5f);
             const float32x4_t neg_half_v = vdupq_n_f32(-0.5f);
+            if (ramp_frames > 0) {
+                const float g0 = static_cast<float>(g_start);
+                const float dg = static_cast<float>((g_end - g_start) * inv_ramp);
+                const float g_init[4] = {g0 + dg, g0 + dg, g0 + 2.0f * dg, g0 + 2.0f * dg};
+                float32x4_t ramp_g_v = vld1q_f32(g_init);
+                const float32x4_t ramp_step_v = vdupq_n_f32(2.0f * dg);
+                uint32x4_t over_ramp = vdupq_n_u32(0u);
+                for (; i < ramp_samples; i += 4) {
+                    const float32x4_t v = vmulq_f32(vld1q_f32(stereo + i), ramp_g_v);
+                    over_ramp = vorrq_u32(over_ramp, vcgtq_f32(vabsq_f32(v), limit_v));
+                    const float32x4_t s = vmulq_f32(v, scale32_v);
+                    const float32x4_t b = vbslq_f32(vcltq_f32(s, zero_v), neg_half_v, pos_half_v);
+                    vst1q_u8(dst, vreinterpretq_u8_s32(vcvtq_s32_f32(vaddq_f32(s, b))));
+                    dst += 16;
+                    ramp_g_v = vaddq_f32(ramp_g_v, ramp_step_v);
+                }
+                const uint32x2_t r_any2 = vorr_u32(vget_low_u32(over_ramp), vget_high_u32(over_ramp));
+                if (vget_lane_u32(vpmax_u32(r_any2, r_any2), 0) != 0u) {
+                    for (size_t f = 0; f < ramp_frames; ++f) {
+                        const double g = g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp);
+                        for (int c = 0; c < kTargetChannels; ++c) {
+                            const size_t k = f * kTargetChannels + static_cast<size_t>(c);
+                            const double raw = static_cast<double>(stereo[k]) * g;
+                            if (std::abs(raw) > 0.995) {
+                                const double sv = guard_peak(raw);
+                                const long long sq = std::llrint(sv * 2147483647.0);
+                                const uint32_t u = static_cast<uint32_t>(
+                                    static_cast<int32_t>(std::clamp<long long>(sq, INT32_MIN, INT32_MAX)));
+                                uint8_t* p = dst_base + 4 * k;
+                                p[0] = static_cast<uint8_t>(u & 0xffu);
+                                p[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+                                p[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
+                                p[3] = static_cast<uint8_t>((u >> 24) & 0xffu);
+                            }
+                        }
+                    }
+                }
+            }
+            const float32x4_t gain_v = vdupq_n_f32(static_cast<float>(g_end));
             uint32x4_t over_any = vdupq_n_u32(0u);
             // Branchless 16-wide (64B full-cache-line) NEON loop: emits 4 back-to-back 16B stores aligned to 64B
             // so Cortex-A72's 3-line Write-Streaming detector bypasses L1D allocation for write-once PCM output.
@@ -1502,6 +1609,22 @@ struct Pipeline::Impl {
                         p[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
                         p[3] = static_cast<uint8_t>((u >> 24) & 0xffu);
                     }
+                }
+            }
+#else
+            for (size_t f = 0; f < ramp_frames; ++f) {
+                const double g = g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp);
+                for (int c = 0; c < kTargetChannels; ++c) {
+                    const double v = guard_peak(static_cast<double>(stereo[i]) * g);
+                    const long long q = std::llrint(v * 2147483647.0);
+                    const uint32_t u = static_cast<uint32_t>(
+                        static_cast<int32_t>(std::clamp<long long>(q, INT32_MIN, INT32_MAX)));
+                    dst[0] = static_cast<uint8_t>(u & 0xffu);
+                    dst[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+                    dst[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
+                    dst[3] = static_cast<uint8_t>((u >> 24) & 0xffu);
+                    dst += 4;
+                    ++i;
                 }
             }
 #endif
@@ -1597,7 +1720,13 @@ struct Pipeline::Impl {
                 }
             }
             if (tp_trim != prev_trim) {
-                eff_atten_db.store(base_atten_db - 20.0 * std::log10(tp_trim), std::memory_order_relaxed);
+                if (tp_trim >= 1.0) {
+                    eff_atten_db.store(static_cast<float>(base_atten_db), std::memory_order_relaxed);
+                } else {
+                    constexpr float kTpLog2ToDb = 6.02059991328f;
+                    const float trim_db = std::max(0.0f, -kTpLog2ToDb * fast_log2f(static_cast<float>(tp_trim)));
+                    eff_atten_db.store(static_cast<float>(base_atten_db) + trim_db, std::memory_order_relaxed);
+                }
             }
             const double g_start = base_gain * prev_trim;
             const double g_end = base_gain * tp_trim;
@@ -1638,7 +1767,9 @@ bool Pipeline::init(const media::TrackInfo& track, bool has_loudness_db, double 
     impl_->base_gain = std::pow(10.0, -impl_->base_atten_db / 20.0);
     impl_->tp_trim = 1.0;
     impl_->tp_hold_chunks = 0;
-    impl_->eff_atten_db.store(impl_->base_atten_db, std::memory_order_relaxed);
+    impl_->eff_atten_db.store(static_cast<float>(impl_->base_atten_db), std::memory_order_relaxed);
+    impl_->tp_hist_l_.fill(0.0f);
+    impl_->tp_hist_r_.fill(0.0f);
     impl_->tp_buf_l_.fill(0.0f);
     impl_->tp_buf_r_.fill(0.0f);
     impl_->ns_err_l.fill(0.0);
@@ -1735,6 +1866,8 @@ void Pipeline::reset() {
     impl_->clear_out_fifo();
     impl_->pts_anchored = false;
     impl_->emitted_frames = 0;
+    impl_->tp_hist_l_.fill(0.0f);
+    impl_->tp_hist_r_.fill(0.0f);
     impl_->tp_buf_l_.fill(0.0f);
     impl_->tp_buf_r_.fill(0.0f);
     impl_->ns_err_l.fill(0.0);
@@ -1877,6 +2010,6 @@ int Pipeline::source_sample_rate() const {
 }
 int Pipeline::pcm_bits() const { return impl_->pcm_bits; }
 int Pipeline::hf_mode() const { return impl_->hf_mode.load(std::memory_order_relaxed); }
-double Pipeline::attenuation_db() const { return impl_->eff_atten_db.load(std::memory_order_relaxed); }
+double Pipeline::attenuation_db() const { return static_cast<double>(impl_->eff_atten_db.load(std::memory_order_relaxed)); }
 
 }  // namespace omega::audio
