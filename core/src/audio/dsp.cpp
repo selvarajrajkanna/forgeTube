@@ -57,6 +57,13 @@ inline float neon_hsum(float32x4_t v) {
     return vget_lane_f32(pair, 0);
 }
 
+// 32-bit ARMv8 + AArch64 compatible horizontal max (avoids AArch64-only vmaxvq_f32).
+inline float neon_hmax(float32x4_t v) {
+    float32x2_t pair = vmax_f32(vget_low_f32(v), vget_high_f32(v));
+    pair = vpmax_f32(pair, pair);
+    return vget_lane_f32(pair, 0);
+}
+
 inline float32x4_t neon_rev4(float32x4_t v) {
     const float32x4_t r = vrev64q_f32(v);
     return vcombine_f32(vget_high_f32(r), vget_low_f32(r));
@@ -101,6 +108,37 @@ double guard_peak(double v) {
     const double shaped = 0.995 + 0.005 * std::tanh((av - 0.995) / 0.005);
     return v < 0.0 ? -shaped : shaped;
 }
+
+// Normative ITU-R BS.1770-4 Annex 2 Table 3 4x oversampling polyphase FIR filter (48 taps = 4 phases x 12 taps).
+// Exact Q13 dyadic rationals (k / 8192.0f), stored forward-indexed for sequential [f + 0 .. f + 11] NEON FMA.
+constexpr int kTpTaps = 12;
+constexpr int kTpHist = kTpTaps - 1;
+constexpr int kTpLookahead = 6;
+constexpr float kBs1770MaxL1 = 2.02282715f;           // exact L1 norm of Phase 1/2 (16571 / 8192)
+constexpr float kTpCeiling = 0.94406088f;            // -0.50 dBTP true-peak ceiling
+constexpr double kMinTpTrim = 0.50118723;            // -6.00 dB maximum auto-trim floor
+constexpr int kTpHoldChunks = 500;                   // 10.0 s hold at 20 ms/chunk (zero pumping)
+constexpr double kTpReleasePerChunk = 1.0002302850208247;  // +0.002 dB/chunk (+0.10 dB/s)
+
+alignas(64) constexpr float kBs1770Fwd[kTpTaps][4] = {
+    {-0.00830078125f, -0.0189208984375f, -0.0291748046875f, 0.001708984375f},
+    {0.014892578125f, 0.0330810546875f, 0.029296875f, 0.010986328125f},
+    {-0.026611328125f, -0.0582275390625f, -0.0517578125f, -0.0196533203125f},
+    {0.047607421875f, 0.1015625f, 0.089111328125f, 0.033203125f},
+    {-0.102294921875f, -0.2003173828125f, -0.16650390625f, -0.0594482421875f},
+    {0.97216796875f, 0.77978515625f, 0.465087890625f, 0.1373291015625f},
+    {0.1373291015625f, 0.465087890625f, 0.77978515625f, 0.97216796875f},
+    {-0.0594482421875f, -0.16650390625f, -0.2003173828125f, -0.102294921875f},
+    {0.033203125f, 0.089111328125f, 0.1015625f, 0.047607421875f},
+    {-0.0196533203125f, -0.0517578125f, -0.0582275390625f, -0.026611328125f},
+    {0.010986328125f, 0.029296875f, 0.0330810546875f, 0.014892578125f},
+    {0.001708984375f, -0.0291748046875f, -0.0189208984375f, -0.00830078125f},
+};
+
+// Robert A. Wannamaker (JAES Vol. 40, 1992) 3-tap F-weighted psychoacoustic noise-shaping FIR.
+constexpr double kWanH1 = 1.623;
+constexpr double kWanH2 = -0.982;
+constexpr double kWanH3 = 0.109;
 
 // Stereo polyphase Kaiser-windowed sinc resampler targeting 48 kHz.
 // Kernel is designed in double precision (~125 dB stopband) and convolved in float32 (NEON-accelerated
@@ -1180,9 +1218,15 @@ private:
 
 struct Pipeline::Impl {
     int pcm_bits = 32;
-    double gain = 1.0;
-    double atten_db = 1.0;
+    double base_gain = 1.0;
+    double base_atten_db = 1.0;
+    double tp_trim = 1.0;
+    int tp_hold_chunks = 0;
+    std::atomic<double> eff_atten_db{1.0};
     std::atomic<int> hf_mode{0};
+
+    alignas(64) std::array<float, kTpHist + kFrameSamples + kTpLookahead> tp_buf_l_{};
+    alignas(64) std::array<float, kTpHist + kFrameSamples + kTpLookahead> tp_buf_r_{};
 
     // Decoders (at most one active)
     OpusDecoder* opus = nullptr;
@@ -1225,10 +1269,10 @@ struct Pipeline::Impl {
     int64_t emitted_frames = 0;
     uint64_t frames_decoded = 0;
 
-    // 16-bit TPDF dither + 1st-order noise-shaping fallback state
+    // 16-bit TPDF dither + Wannamaker 3-tap F-weighted noise-shaping fallback state
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
-    double ns_err_l = 0.0;
-    double ns_err_r = 0.0;
+    std::array<double, 3> ns_err_l{};
+    std::array<double, 3> ns_err_r{};
 
     ~Impl() {
         if (opus) {
@@ -1251,17 +1295,152 @@ struct Pipeline::Impl {
 
     double tpdf() { return uniform_half() - uniform_half(); }
 
-    void pack_samples(const float* stereo, size_t frames, PcmBuffer& bytes) {
+    float measure_true_peak(const float* stereo, size_t frames, const float* lookahead_stereo, size_t lookahead_frames,
+                            float cur_gain, size_t& first_over_frame) {
+        first_over_frame = frames;
+        if (frames == 0) return 0.0f;
+
+        float* __restrict bl = tp_buf_l_.data();
+        float* __restrict br = tp_buf_r_.data();
+        float* __restrict cur_l = bl + kTpHist;
+        float* __restrict cur_r = br + kTpHist;
+
+        size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for (; i + 4 <= frames; i += 4) {
+            const float32x4x2_t lr = vld2q_f32(stereo + 2 * i);
+            vst1q_f32(cur_l + i, lr.val[0]);
+            vst1q_f32(cur_r + i, lr.val[1]);
+        }
+#endif
+        for (; i < frames; ++i) {
+            cur_l[i] = stereo[2 * i];
+            cur_r[i] = stereo[2 * i + 1];
+        }
+
+        const size_t la_copy = std::min(lookahead_frames, static_cast<size_t>(kTpLookahead));
+        for (size_t k = 0; k < la_copy; ++k) {
+            cur_l[frames + k] = lookahead_stereo[2 * k];
+            cur_r[frames + k] = lookahead_stereo[2 * k + 1];
+        }
+        for (size_t k = la_copy; k < static_cast<size_t>(kTpLookahead); ++k) {
+            cur_l[frames + k] = 0.0f;
+            cur_r[frames + k] = 0.0f;
+        }
+
+        const size_t eval_frames = frames + static_cast<size_t>(kTpLookahead);
+        const size_t total_span = static_cast<size_t>(kTpHist) + eval_frames;
+        float max_sample_abs = 0.0f;
+        size_t s = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        float32x4_t max_v = vdupq_n_f32(0.0f);
+        for (; s + 4 <= total_span; s += 4) {
+            const float32x4_t al = vabsq_f32(vld1q_f32(bl + s));
+            const float32x4_t ar = vabsq_f32(vld1q_f32(br + s));
+            max_v = vmaxq_f32(max_v, vmaxq_f32(al, ar));
+        }
+        max_sample_abs = neon_hmax(max_v);
+#endif
+        for (; s < total_span; ++s) {
+            max_sample_abs = std::max({max_sample_abs, std::abs(bl[s]), std::abs(br[s])});
+        }
+
+        const float safe_gain = std::max(cur_gain, 1e-6f);
+        const float gate_thresh = kTpCeiling / (kBs1770MaxL1 * safe_gain);
+        if (max_sample_abs <= gate_thresh) {
+            std::memmove(bl, bl + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+            std::memmove(br, br + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+            return max_sample_abs;
+        }
+
+        const float over_raw_thresh = kTpCeiling / safe_gain;
+        float max_tp = 0.0f;
+        for (size_t f = 0; f < eval_frames; ++f) {
+            if ((f & 3u) == 0u && f + 16 <= total_span) {
+                float blk_max = 0.0f;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                float32x4_t bm = vmaxq_f32(vabsq_f32(vld1q_f32(bl + f)), vabsq_f32(vld1q_f32(br + f)));
+                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 4)), vabsq_f32(vld1q_f32(br + f + 4))));
+                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 8)), vabsq_f32(vld1q_f32(br + f + 8))));
+                bm = vmaxq_f32(bm, vmaxq_f32(vabsq_f32(vld1q_f32(bl + f + 12)), vabsq_f32(vld1q_f32(br + f + 12))));
+                blk_max = neon_hmax(bm);
+#else
+                for (size_t k = 0; k < 16; ++k) {
+                    blk_max = std::max({blk_max, std::abs(bl[f + k]), std::abs(br[f + k])});
+                }
+#endif
+                if (blk_max <= gate_thresh) {
+                    max_tp = std::max(max_tp, blk_max);
+                    f += 3;
+                    continue;
+                }
+            }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            float32x4_t acc_l = vdupq_n_f32(0.0f);
+            float32x4_t acc_r = vdupq_n_f32(0.0f);
+            for (int j = 0; j < kTpTaps; ++j) {
+                const float32x4_t taps = vld1q_f32(kBs1770Fwd[j]);
+                acc_l = neon_fma(acc_l, taps, vdupq_n_f32(bl[f + static_cast<size_t>(j)]));
+                acc_r = neon_fma(acc_r, taps, vdupq_n_f32(br[f + static_cast<size_t>(j)]));
+            }
+            float frame_tp = neon_hmax(vmaxq_f32(vabsq_f32(acc_l), vabsq_f32(acc_r)));
+            if (f < frames) {
+                frame_tp = std::max({frame_tp, std::abs(cur_l[f]), std::abs(cur_r[f])});
+            }
+#else
+            float frame_tp = (f < frames) ? std::max(std::abs(cur_l[f]), std::abs(cur_r[f])) : 0.0f;
+            for (int ph = 0; ph < 4; ++ph) {
+                float sl = 0.0f;
+                float sr = 0.0f;
+                for (int j = 0; j < kTpTaps; ++j) {
+                    const float c = kBs1770Fwd[j][ph];
+                    sl += c * bl[f + static_cast<size_t>(j)];
+                    sr += c * br[f + static_cast<size_t>(j)];
+                }
+                frame_tp = std::max({frame_tp, std::abs(sl), std::abs(sr)});
+            }
+#endif
+            max_tp = std::max(max_tp, frame_tp);
+            if (first_over_frame == frames && frame_tp > over_raw_thresh) {
+                first_over_frame = (f >= 5) ? std::min<size_t>(f - 5, frames - 1) : 0;
+            }
+        }
+
+        std::memmove(bl, bl + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+        std::memmove(br, br + frames, static_cast<size_t>(kTpHist) * sizeof(float));
+        return max_tp;
+    }
+
+    void pack_samples(const float* stereo, size_t frames, double g_start, double g_end, size_t ramp_frames,
+                      PcmBuffer& bytes) {
         const size_t bps = static_cast<size_t>(pcm_bits / 8);
         bytes.resize_uninit(frames * kTargetChannels * bps);
         uint8_t* __restrict dst = bytes.data();
+        const double inv_ramp = (ramp_frames > 0) ? (1.0 / static_cast<double>(ramp_frames)) : 0.0;
 
         if (pcm_bits == 32) {
             const size_t total = frames * kTargetChannels;
             uint8_t* const dst_base = dst;
+            const size_t ramp_samples = ramp_frames * kTargetChannels;
             size_t i = 0;
+            for (size_t f = 0; f < ramp_frames; ++f) {
+                const double g = g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp);
+                for (int c = 0; c < kTargetChannels; ++c) {
+                    const double v = guard_peak(static_cast<double>(stereo[i]) * g);
+                    const long long q = std::llrint(v * 2147483647.0);
+                    const uint32_t u = static_cast<uint32_t>(
+                        static_cast<int32_t>(std::clamp<long long>(q, INT32_MIN, INT32_MAX)));
+                    dst[0] = static_cast<uint8_t>(u & 0xffu);
+                    dst[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+                    dst[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
+                    dst[3] = static_cast<uint8_t>((u >> 24) & 0xffu);
+                    dst += 4;
+                    ++i;
+                }
+            }
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            const float32x4_t gain_v = vdupq_n_f32(static_cast<float>(gain));
+            const float32x4_t gain_v = vdupq_n_f32(static_cast<float>(g_end));
             const float32x4_t limit_v = vdupq_n_f32(0.995f);
             const float32x4_t scale32_v = vdupq_n_f32(2147483648.0f);
             const float32x4_t zero_v = vdupq_n_f32(0.0f);
@@ -1310,8 +1489,8 @@ struct Pipeline::Impl {
             const uint32x2_t any2 = vorr_u32(vget_low_u32(over_any), vget_high_u32(over_any));
             if (vget_lane_u32(vpmax_u32(any2, any2), 0) != 0u) {
                 // Rare (<0.1%): fix up only samples exceeding 0.995 with exact soft-peak guard.
-                for (size_t k = 0; k < i; ++k) {
-                    const double raw = static_cast<double>(stereo[k]) * gain;
+                for (size_t k = ramp_samples; k < i; ++k) {
+                    const double raw = static_cast<double>(stereo[k]) * g_end;
                     if (std::abs(raw) > 0.995) {
                         const double sv = guard_peak(raw);
                         const long long sq = std::llrint(sv * 2147483647.0);
@@ -1327,8 +1506,9 @@ struct Pipeline::Impl {
             }
 #endif
             (void)dst_base;
+            (void)ramp_samples;
             for (; i < total; ++i) {
-                const double v = guard_peak(static_cast<double>(stereo[i]) * gain);
+                const double v = guard_peak(static_cast<double>(stereo[i]) * g_end);
                 const long long q = std::llrint(v * 2147483647.0);
                 const uint32_t u = static_cast<uint32_t>(
                     static_cast<int32_t>(std::clamp<long long>(q, INT32_MIN, INT32_MAX)));
@@ -1340,29 +1520,42 @@ struct Pipeline::Impl {
             }
         } else if (pcm_bits == 24) {
             constexpr double inv_24 = 1.0 / 8388607.0;
-            for (size_t i = 0; i < frames * kTargetChannels; ++i) {
-                const double v = guard_peak(static_cast<double>(stereo[i]) * gain) + tpdf() * inv_24;
-                const long long q = std::llrint(v * 8388607.0);
-                const uint32_t u = static_cast<uint32_t>(
-                    static_cast<int32_t>(std::clamp<long long>(q, -8388608LL, 8388607LL)));
-                dst[0] = static_cast<uint8_t>(u & 0xffu);
-                dst[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
-                dst[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
-                dst += 3;
-            }
-        } else {
-            // 16-bit fallback: Lipshitz TPDF dither + 1st-order E-weighted error feedback.
             for (size_t f = 0; f < frames; ++f) {
-                double* errs[2] = {&ns_err_l, &ns_err_r};
+                const double g = (f < ramp_frames)
+                                     ? (g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp))
+                                     : g_end;
                 for (int c = 0; c < kTargetChannels; ++c) {
-                    const double v = guard_peak(static_cast<double>(stereo[f * kTargetChannels + c]) * gain);
-                    const double target = v * 32767.0;
-                    const double shaped = target + tpdf() + 0.5 * (*errs[c]);
-                    const long long q = std::llrint(std::clamp(shaped, -32768.0, 32767.0));
-                    *errs[c] = target - static_cast<double>(q);
-                    const uint16_t u = static_cast<uint16_t>(static_cast<int16_t>(q));
+                    const double v =
+                        guard_peak(static_cast<double>(stereo[f * kTargetChannels + c]) * g) + tpdf() * inv_24;
+                    const long long q = std::llrint(v * 8388607.0);
+                    const uint32_t u = static_cast<uint32_t>(
+                        static_cast<int32_t>(std::clamp<long long>(q, -8388608LL, 8388607LL)));
                     dst[0] = static_cast<uint8_t>(u & 0xffu);
                     dst[1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+                    dst[2] = static_cast<uint8_t>((u >> 16) & 0xffu);
+                    dst += 3;
+                }
+            }
+        } else {
+            // 16-bit fallback: Lipshitz TPDF dither + Wannamaker 3-tap F-weighted error feedback.
+            std::array<double, 3>* errs[2] = {&ns_err_l, &ns_err_r};
+            for (size_t f = 0; f < frames; ++f) {
+                const double g = (f < ramp_frames)
+                                     ? (g_start + (g_end - g_start) * (static_cast<double>(f + 1) * inv_ramp))
+                                     : g_end;
+                for (int c = 0; c < kTargetChannels; ++c) {
+                    auto& eh = *errs[c];
+                    const double v = guard_peak(static_cast<double>(stereo[f * kTargetChannels + c]) * g);
+                    const double target = v * 32767.0;
+                    const double u = target + kWanH1 * eh[0] + kWanH2 * eh[1] + kWanH3 * eh[2];
+                    const long long q = std::llrint(std::clamp(u + tpdf(), -32768.0, 32767.0));
+                    const double e = std::clamp(u - static_cast<double>(q), -2.0, 2.0);
+                    eh[2] = eh[1];
+                    eh[1] = eh[0];
+                    eh[0] = e;
+                    const uint16_t out_u = static_cast<uint16_t>(static_cast<int16_t>(q));
+                    dst[0] = static_cast<uint8_t>(out_u & 0xffu);
+                    dst[1] = static_cast<uint8_t>((out_u >> 8) & 0xffu);
                     dst += 2;
                 }
             }
@@ -1383,7 +1576,38 @@ struct Pipeline::Impl {
             }
             pkt.pts_ms = base_pts_ms + (emitted_frames * 1000LL + kTargetRate / 2) / kTargetRate;
             pkt.duration_ms = std::max<int64_t>(1, (static_cast<int64_t>(take) * 1000LL + kTargetRate / 2) / kTargetRate);
-            pack_samples(out_fifo.data() + out_fifo_pos + offset_frames * kTargetChannels, take, pkt.data);
+            const float* const chunk_ptr = out_fifo.data() + out_fifo_pos + offset_frames * kTargetChannels;
+            const size_t rem_frames = avail_frames - offset_frames - take;
+            const size_t la_frames = std::min<size_t>(kTpLookahead, rem_frames);
+            const float* const la_ptr = (la_frames > 0) ? (chunk_ptr + take * kTargetChannels) : nullptr;
+            size_t first_over_frame = take;
+            const float chunk_tp =
+                measure_true_peak(chunk_ptr, take, la_ptr, la_frames, static_cast<float>(base_gain * tp_trim),
+                                  first_over_frame);
+            const double prev_trim = tp_trim;
+            if (static_cast<double>(chunk_tp) * base_gain * tp_trim > static_cast<double>(kTpCeiling)) {
+                tp_trim = std::clamp(static_cast<double>(kTpCeiling) / (static_cast<double>(chunk_tp) * base_gain),
+                                     kMinTpTrim, tp_trim);
+                tp_hold_chunks = kTpHoldChunks;
+            } else if (tp_trim < 1.0) {
+                if (tp_hold_chunks > 0) {
+                    --tp_hold_chunks;
+                } else {
+                    tp_trim = std::min(1.0, tp_trim * kTpReleasePerChunk);
+                }
+            }
+            if (tp_trim != prev_trim) {
+                eff_atten_db.store(base_atten_db - 20.0 * std::log10(tp_trim), std::memory_order_relaxed);
+            }
+            const double g_start = base_gain * prev_trim;
+            const double g_end = base_gain * tp_trim;
+            size_t ramp_frames = 0;
+            if (g_start != g_end) {
+                const size_t raw_ramp = (g_end < g_start) ? first_over_frame : take;
+                ramp_frames = (pcm_bits == 32) ? std::min<size_t>(64, raw_ramp & ~size_t{7})
+                                               : std::min<size_t>(64, raw_ramp);
+            }
+            pack_samples(chunk_ptr, take, g_start, g_end, ramp_frames, pkt.data);
             out.push_back(std::move(pkt));
             offset_frames += take;
             emitted_frames += static_cast<int64_t>(take);
@@ -1408,10 +1632,17 @@ bool Pipeline::init(const media::TrackInfo& track, bool has_loudness_db, double 
     impl_->pcm_bits = pcm_bits;
 
     // Linear-only normalization: honor YouTube loudnessDb attenuation (never boost into limiting),
-    // with >= 1.0 dB inter-sample peak headroom so hot lossy frames never clip DAC/Bluetooth stages.
+    // with >= 1.0 dB base pad plus ITU-R BS.1770-4 true-peak auto-headroom so hot lossy frames never clip DAC/Bluetooth stages.
     const double yt_atten = (has_loudness_db && loudness_db > 0.0) ? std::clamp(loudness_db, 0.0, 18.0) : 0.0;
-    impl_->atten_db = std::max(1.0, yt_atten);
-    impl_->gain = std::pow(10.0, -impl_->atten_db / 20.0);
+    impl_->base_atten_db = std::max(1.0, yt_atten);
+    impl_->base_gain = std::pow(10.0, -impl_->base_atten_db / 20.0);
+    impl_->tp_trim = 1.0;
+    impl_->tp_hold_chunks = 0;
+    impl_->eff_atten_db.store(impl_->base_atten_db, std::memory_order_relaxed);
+    impl_->tp_buf_l_.fill(0.0f);
+    impl_->tp_buf_r_.fill(0.0f);
+    impl_->ns_err_l.fill(0.0);
+    impl_->ns_err_r.fill(0.0);
     impl_->frames_decoded = 0;
     impl_->opus_is_swb = false;
     impl_->aac_native_sbr = false;
@@ -1504,8 +1735,10 @@ void Pipeline::reset() {
     impl_->clear_out_fifo();
     impl_->pts_anchored = false;
     impl_->emitted_frames = 0;
-    impl_->ns_err_l = 0.0;
-    impl_->ns_err_r = 0.0;
+    impl_->tp_buf_l_.fill(0.0f);
+    impl_->tp_buf_r_.fill(0.0f);
+    impl_->ns_err_l.fill(0.0);
+    impl_->ns_err_r.fill(0.0);
 }
 
 bool Pipeline::process(const uint8_t* data, size_t size, int64_t pts_ms, bool emit_output, std::vector<PcmFrame>& out) {
@@ -1644,6 +1877,6 @@ int Pipeline::source_sample_rate() const {
 }
 int Pipeline::pcm_bits() const { return impl_->pcm_bits; }
 int Pipeline::hf_mode() const { return impl_->hf_mode.load(std::memory_order_relaxed); }
-double Pipeline::attenuation_db() const { return impl_->atten_db; }
+double Pipeline::attenuation_db() const { return impl_->eff_atten_db.load(std::memory_order_relaxed); }
 
 }  // namespace omega::audio
