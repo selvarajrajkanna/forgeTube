@@ -10,7 +10,7 @@
 <p align="center">
   <b>A rebuilt, zero-bloat native YouTube client for Samsung Smart TVs (Tizen 10+)</b><br>
   Engineered for reference video clarity, studio-clean 48 kHz audio, instant responsiveness, and an uninterrupted couch experience.<br>
-  <sub>Forked from <a href="https://github.com/IIyn/forgetube">IIyn/forgetube</a> — kept the spirit, replaced almost everything else. Independent project, not affiliated with Google, YouTube, or Samsung.</sub>
+  <sub>Forked from <a href="https://github.com/IIyn/omegatube">IIyn/omegatube</a> — kept the spirit, replaced almost everything else. Independent project, not affiliated with Google, YouTube, or Samsung.</sub>
 </p>
 
 ---
@@ -18,7 +18,7 @@
 ## Contents
 
 - [Why forgetube Exists](#why-forgetube-exists)
-- [forgetube vs Original ForgeTube](#forgetube-vs-original-forgetube)
+- [forgetube vs Original OmegaTube](#forgetube-vs-original-omegatube)
 - [Built for Watching Videos](#built-for-watching-videos)
   - [Picture and Hardware Decoding](#picture-and-hardware-decoding)
   - [Audiophile C++ Float Audio Pipeline and Bluetooth Sync](#audiophile-c-float-audio-pipeline-and-bluetooth-sync)
@@ -36,7 +36,7 @@
 
 ## Why forgetube Exists
 
-**forgetube** started as a fork of [IIyn/forgetube](https://github.com/IIyn/forgetube) with a simple rule: treat your TV like modern 2026 hardware, not a Tizen 5.5 museum exhibit.
+**forgetube** started as a fork of [IIyn/omegatube](https://github.com/IIyn/omegatube) with a simple rule: treat your TV like modern 2026 hardware, not a Tizen 5.5 museum exhibit.
 
 Instead of wrapping YouTube's sluggish web player in a TV browser—or carrying legacy workarounds for decade-old firmware—**forgetube** pairs a native GPU-accelerated **Tizen 10 NUI** interface with a **C++20 / ARMv8 NEON** media core that decodes, cleans, and feeds streams directly into Samsung's hardware pipelines.
 
@@ -44,11 +44,11 @@ You press play, the video starts cleanly, the picture looks crisp, the sound sta
 
 ---
 
-## forgetube vs Original ForgeTube
+## forgetube vs Original OmegaTube
 
-Much love to [IIyn/forgetube](https://github.com/IIyn/forgetube) for proving a native YouTube app on Samsung TVs could exist without a browser. That said, living on the original fork felt like driving a sports car with the handbrake on:
+Much love to [IIyn/omegatube](https://github.com/IIyn/omegatube) for proving a native YouTube app on Samsung TVs could exist without a browser. That said, living on the original fork felt like driving a sports car with the handbrake on:
 
-| Experience | Original `IIyn/forgetube` | `forgetube` |
+| Experience | Original `IIyn/omegatube` | `forgetube` |
 | --- | --- | --- |
 | **Target Platform** | Stretched across Tizen 5.5–9.0 with runtime ELF-loader hacks, glibc shims, and legacy API 6 fallbacks | Laser-focused on **Tizen 10+ (`.NET 8`, ARMv8-A Cortex-A72 / NQ4 AI Gen2, tuned for Samsung S85H)** — zero legacy shims, zero dead fallback baggage |
 | **Home and Chrome** | Heavy carousel/preview scaffolding, bitmap `round_mask.png` alpha masks, disk feed caches, and blocking startup checks | Stripped **~2,100+ lines** of heavy preview/theme bloat (`Hero`, `PreviewRing`, `Backdrop`); native **GPU `CornerRadius`** + crisp **skeleton loading placeholders** |
@@ -128,7 +128,7 @@ Key engineering optimizations baked across both layers:
 
 ## Install on Your TV
 
-> **Supported TVs:** Samsung Smart TVs running **Tizen 10.0 or newer**. For older Tizen 6.0–9.0 TVs, see [IIyn/forgetube](https://github.com/IIyn/forgetube).
+> **Supported TVs:** Samsung Smart TVs running **Tizen 10.0 or newer**. For older Tizen 6.0–9.0 TVs, see [IIyn/omegatube](https://github.com/IIyn/omegatube).
 
 You need a computer (Windows 10/11, macOS, or Linux) on the **same local network** as your TV and a free **Samsung account** (used to sign the `.tpk` for your TV).
 
@@ -204,7 +204,7 @@ For local development, run `scripts/fetch-deps.sh` once, then build the C++20 co
 
 **forgetube** is free software licensed under the [GNU GPL v3](LICENSE).
 
-- Originally forked from [IIyn/forgetube](https://github.com/IIyn/forgetube).
+- Originally forked from [IIyn/omegatube](https://github.com/IIyn/omegatube).
 - Built on the work of [SmartTube](https://github.com/yuliskov/SmartTube), [ytps5-sponsorblock](https://github.com/animatian112/ytps5-sponsorblock), [SponsorBlock](https://sponsor.ajay.app), [Opus](https://opus-codec.org/), [FAAD2](https://github.com/knik0/faad2), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [yyjson](https://github.com/ibireme/yyjson), [zlib](https://zlib.net/), [QuickJS-ng](https://github.com/quickjs-ng/quickjs), and [yt-dlp EJS](https://github.com/yt-dlp/ejs). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and licenses.
 
 YouTube is a trademark of Google LLC. **forgetube** is an independent project and is not affiliated with Google, YouTube, or Samsung.
