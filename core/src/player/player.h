@@ -46,6 +46,7 @@ struct PlayerConfig {
     size_t max_queue_bytes = 48u << 20;  // ...and its memory cap (4K VP9 runs at 20-40 Mb/s)
     int64_t feed_ahead_ms = 6000;   // how far ahead of the playback clock we submit to ESPlayer
     double playback_rate = 1.0;     // initial playback speed applied right after esplusplayer_start()
+    int refusal_budget_ms = 1500;   // startup 403/410 retry budget before switching player client
     std::function<bool()> cancel_check;  // true: the caller no longer wants this player (aborts start())
 };
 

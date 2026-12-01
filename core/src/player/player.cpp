@@ -210,7 +210,7 @@ bool Player::start() {
             hooks.aborted = [is_cancelled] { return is_cancelled(); };
             if (!cfg_.live) {
                 hooks.refresh_url = [this, &t] { return fresh_url(t); };
-                hooks.refusal_budget_ms = 1500;
+                hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
             }
             src.http->set_hooks(std::move(hooks));
         }
@@ -295,7 +295,7 @@ bool Player::start() {
             hooks.aborted = [is_cancelled] { return is_cancelled(); };
             if (!cfg_.live) {
                 hooks.refresh_url = [this, &t] { return fresh_url(t); };
-                hooks.refusal_budget_ms = 1500;
+                hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
             }
             src.set_hooks(std::move(hooks));
         };
@@ -762,7 +762,7 @@ void Player::attach_hooks(Track& t, net::StreamSource& source) {
     hooks.refresh_url = [this, &t] { return fresh_url(t); };
     hooks.on_recovering = [&t](bool on) { t.reconnecting = on; };
     hooks.fast_fail_refusal = [this] { return !prepared_.load(std::memory_order_relaxed); };
-    hooks.refusal_budget_ms = 1500;
+    hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
     source.set_hooks(std::move(hooks));
 }
 

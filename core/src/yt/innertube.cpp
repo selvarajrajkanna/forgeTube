@@ -992,8 +992,10 @@ std::vector<json> player_clients(bool include_disabled) {
 
 bool Client::player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client) {
     refusal_ = {};
-    std::string visitor, web_ver;
-    if (!ensure_visitor(visitor, web_ver, error)) {
+    std::string visitor, web_ver, visitor_err;
+    const bool have_visitor = ensure_visitor(visitor, web_ver, visitor_err);
+    if (!have_visitor && !shared_auth().signed_in()) {
+        error = visitor_err;
         refusal_ = {"NETWORK", error};
         return false;
     }
@@ -1002,7 +1004,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     // ~1 s, would have played them. A refused VISIONOS costs ~0.2 s.
     std::vector<json> clients = player_clients(!only_client.empty());
     std::string errors;
-    bool prior_auth_needed = false;
+    bool prior_auth_needed = !have_visitor;
     for (size_t i = 0; i < clients.size(); i++) {
         if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
             error = "cancelled";
@@ -1012,6 +1014,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
         std::string name = c.value("clientName", "");
         if (!only_client.empty() && name != only_client) continue;
         if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
+        if (!have_visitor && c.value("auth", "never") == "never") continue;
         std::string err;
         if (try_client(c, video_id, visitor, out, err, prior_auth_needed)) {
             out.client = name;
@@ -1022,7 +1025,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
         OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
         errors += (errors.empty() ? "" : "; ") + name + ": " + err;
     }
-    error = errors.empty() ? "no player client" : errors;
+    error = errors.empty() ? (have_visitor ? "no player client" : visitor_err) : errors;
     return false;
 }
 
@@ -1062,7 +1065,9 @@ bool Client::try_client(const json& c, const std::string& video_id, const std::s
 bool Client::player_with(const json& c, const std::string& video_id, const std::string& visitor, VideoInfo& out,
                          std::string& error, const std::string& access_token) {
     bool decipher = c.value("decipher", false);
-    ClientDef def = client_def_from(c, visitor);
+    const std::string empty_visitor;
+    const std::string& eff_visitor = access_token.empty() ? visitor : empty_visitor;
+    ClientDef def = client_def_from(c, eff_visitor);
     json body = {
         {"context", {{"client", def.client}}},
         {"videoId", video_id},
@@ -1084,7 +1089,7 @@ bool Client::player_with(const json& c, const std::string& video_id, const std::
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-    req.headers = client_headers(def, visitor);
+    req.headers = client_headers(def, eff_visitor);
     if (!access_token.empty()) req.headers.emplace_back("Authorization", "Bearer " + access_token);
     req.body = body.dump();
     net::Response res = net::fetch(req);
@@ -1129,6 +1134,8 @@ bool Client::player_with(const json& c, const std::string& video_id, const std::
     parse_captions(yobj(r, "captions"), out);
     out.formats.clear();
     out.user_agent = def.user_agent;
+    out.used_auth = !access_token.empty();
+    out.deciphered = decipher;
     size_t failed = 0;
     size_t total_adaptive = 0;
     std::string first_err;

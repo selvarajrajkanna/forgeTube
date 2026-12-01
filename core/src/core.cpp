@@ -180,6 +180,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.start_ms = info.is_live ? 0 : start_ms;
     cfg.is_hdr = (video->hdr_mode != omega::yt::HdrMode::None);
     cfg.hdr_mode = (video->hdr_mode == omega::yt::HdrMode::HLG) ? 2 : (cfg.is_hdr ? 1 : 0);
+    cfg.refusal_budget_ms = (info.used_auth || info.deciphered) ? 5000 : 1500;
     // Expired URLs (403/410): ask InnerTube again and keep the same formats (and audio language).
     std::string id = info.id, audio_track = audio->audio_track_id, client_name = info.client;
     int video_itag = video->itag, audio_itag = audio->itag;
@@ -558,9 +559,9 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             return nullptr;
         }
         OLOG("youtube %s: streams refused for %s, trying another player client", video_id, info.client.c_str());
-        skipped_clients.push_back(info.client);
-        remember_refused_client(info.client);
-        client.skip_client(info.client);
+        const std::string refused_client = info.client;
+        skipped_clients.push_back(refused_client);
+        client.skip_client(refused_client);
         if (is_cancelled()) return nullptr;
         if (!client.player(video_id, info, error)) {
             OLOG("youtube %s: %s", video_id, error.c_str());
@@ -575,6 +576,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             set_play_error("login", "STREAM_REFUSED", "", detail);
             return nullptr;
         }
+        remember_refused_client(refused_client);
     }
 } catch (const std::exception& e) {
     OLOG("youtube %s: exception: %s", video_id ? video_id : "-", e.what());

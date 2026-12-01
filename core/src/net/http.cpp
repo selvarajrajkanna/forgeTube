@@ -1208,13 +1208,17 @@ bool RangeReader::recover() {
     if (++failures_ > kMaxFailures) return false;
     if (hooks_.aborted && hooks_.aborted()) return false;
     bool refusal = last_status_ == 403 || last_status_ == 410;
-    refusals_ = refusal ? refusals_ + 1 : 0;
-    if (refusals_ == 1) first_refusal_ = std::chrono::steady_clock::now();
+    if (refusal) {
+        ++refusals_;
+    } else {
+        refusals_ = 0;
+        refusal_elapsed_ms_ = 0;
+    }
     const bool use_budget =
         hooks_.refusal_budget_ms > 0 && (!hooks_.fast_fail_refusal || hooks_.fast_fail_refusal());
-    if (use_budget && refusals_ > 1 &&
-        std::chrono::steady_clock::now() - first_refusal_ > std::chrono::milliseconds(hooks_.refusal_budget_ms)) {
-        OLOG("range: stream still refused (http %d) after %d retries, giving up", last_status_, refusals_ - 1);
+    if (use_budget && refusals_ > 1 && refusal_elapsed_ms_ >= hooks_.refusal_budget_ms) {
+        OLOG("range: stream still refused (http %d) after %d retries (%d ms), giving up", last_status_, refusals_ - 1,
+             refusal_elapsed_ms_);
         refused_ = true;
         return false;
     }
@@ -1223,7 +1227,7 @@ bool RangeReader::recover() {
          last_status_, failures_);
     conn_.close();
     bool got_new_url = false;
-    if ((last_status_ == 403 || last_status_ == 410) && hooks_.refresh_url) {
+    if (refusal && hooks_.refresh_url) {
         std::string fresh = hooks_.refresh_url();
         if (!fresh.empty() && fresh != url_) {
             url_ = fresh;
@@ -1234,12 +1238,18 @@ bool RangeReader::recover() {
     // When fast-failing a startup 403, try a fresh URL immediately and keep subsequent retry sleeps short.
     int wait_ms = std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
     if (refusal && use_budget) {
-        if (refusals_ == 1 && got_new_url) wait_ms = 0;
-        else if (refusals_ >= 2 && !got_new_url) wait_ms = std::min(wait_ms, 400);
+        if (refusals_ == 1 && got_new_url) {
+            wait_ms = 0;
+        } else if (hooks_.refusal_budget_ms <= 2000 && refusals_ >= 2 && !got_new_url) {
+            wait_ms = std::min(wait_ms, 400);
+        }
     }
     for (int waited = 0; waited < wait_ms; waited += 100) {
         if (hooks_.aborted && hooks_.aborted()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (refusal) {
+        refusal_elapsed_ms_ += std::max(wait_ms, 150);
     }
     error_.clear();
     return true;
@@ -1274,6 +1284,7 @@ size_t RangeReader::read(void* dst, size_t n) {
             OLOG("range: recovered at byte %llu after %d retries", static_cast<unsigned long long>(pos_), failures_);
             failures_ = 0;
             refusals_ = 0;
+            refusal_elapsed_ms_ = 0;
             if (hooks_.on_recovering) hooks_.on_recovering(false);
         }
         total += got;
@@ -1287,6 +1298,7 @@ void RangeReader::seek_to(uint64_t offset) {
     error_.clear();
     failures_ = 0;
     refusals_ = 0;
+    refusal_elapsed_ms_ = 0;
     if (offset == pos_) return;
     if (open_ && !sequential_) {
         const int64_t rem = conn_.remaining();

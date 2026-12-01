@@ -197,7 +197,7 @@ private:
     int last_status_ = 0;
     int failures_ = 0;  // consecutive
     int refusals_ = 0;  // consecutive 403/410
-    std::chrono::steady_clock::time_point first_refusal_;
+    int refusal_elapsed_ms_ = 0;
     bool refused_ = false;
 };
 
