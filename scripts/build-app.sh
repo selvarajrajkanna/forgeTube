@@ -7,7 +7,7 @@ PROFILE="${TIZEN_PROFILE:-forgetube}"
 TIZEN="${TIZEN_STUDIO:-$HOME/tizen-studio}/tools/ide/bin/tizen"
 
 # Single version source: VERSION -> manifest (the core embeds it at compile time).
-VERSION=$(head -n1 VERSION)
+VERSION=$(tr -d '\r' < VERSION | head -n1)
 # (" version=" with a leading space, so api-version is left alone)
 sed -i -E "/<manifest /s/ version=\"[^\"]*\"/ version=\"$VERSION\"/" app/ForgeTube/tizen-manifest.xml
 
@@ -27,6 +27,10 @@ rm -rf app/ForgeTube/bin/Release
 dotnet build app/ForgeTube/ForgeTube.csproj -c Release
 
 TPK=$(find app/ForgeTube/bin/Release -name '*.tpk' | head -n1)
+if [ -z "$TPK" ] || [ ! -s "$TPK" ]; then
+  echo "error: no .tpk produced under app/ForgeTube/bin/Release" >&2
+  exit 1
+fi
 # OMEGA_NO_SIGN=1 (CI): keep the SDK's test signature, users re-sign for their TV (scripts/install-tv.sh).
 if [ -z "${OMEGA_NO_SIGN:-}" ]; then
   "$TIZEN" package -t tpk -s "$PROFILE" -- "$TPK"

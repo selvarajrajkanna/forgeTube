@@ -1,7 +1,8 @@
 # Unified CI & Release workflow:
 # - On PRs: runs checks, native host build, and builds the .tpk artifact without publishing a release.
-# - On pushes to main / workflow_dispatch: runs checks, builds the .tpk once, publishes a GitHub Release
-#   with the .tpk and installer scripts, and prunes older releases to keep only the latest 5.
+# - On pushes to main / workflow_dispatch: runs checks, native host build, and .tpk build; only publishes
+#   a GitHub Release when code/build files changed since the latest release (or on workflow_dispatch),
+#   and prunes older releases to keep only the latest 5.
 name: CI
 
 on:
@@ -15,7 +16,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
@@ -33,13 +34,13 @@ jobs:
       - name: JSON files are valid
         run: |
           for f in $(git ls-files '*.json'); do
-            python3 -c "import json, sys; json.load(open(sys.argv[1]))" "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
+            python3 -c "import json, sys; json.load(open(sys.argv[1], encoding='utf-8'))" "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
           done
 
       - name: Issue templates and workflows are valid YAML
         run: |
           for f in $(git ls-files '.github/*.yml' '.github/**/*.yml'); do
-            python3 -c "import yaml, sys; yaml.safe_load(open(sys.argv[1]))" "$f" || { echo "::error file=$f::invalid YAML"; exit 1; }
+            python3 -c "import yaml, sys; yaml.safe_load(open(sys.argv[1], encoding='utf-8'))" "$f" || { echo "::error file=$f::invalid YAML"; exit 1; }
           done
 
       # The in-app report screen pre-fills bug.yml through URL parameters (app/ForgeTube/BugReport.cs).
@@ -47,8 +48,8 @@ jobs:
         run: |
           python3 - <<'EOF'
           import re, sys, yaml
-          ids = {f.get("id") for f in yaml.safe_load(open(".github/ISSUE_TEMPLATE/bug.yml"))["body"]}
-          params = set(re.findall(r'"&(\w+)="', open("app/ForgeTube/BugReport.cs").read())) - {"title"}
+          ids = {f.get("id") for f in yaml.safe_load(open(".github/ISSUE_TEMPLATE/bug.yml", encoding="utf-8"))["body"]}
+          params = set(re.findall(r'"&(\w+)="', open("app/ForgeTube/BugReport.cs", encoding="utf-8").read())) - {"title"}
           missing = sorted(params - ids)
           if missing:
               print(f"::error file=.github/ISSUE_TEMPLATE/bug.yml::BugReport.cs fills fields missing from bug.yml: {missing}")
@@ -58,14 +59,27 @@ jobs:
 
       - name: Shell scripts parse
         run: |
+          for f in VERSION scripts/*.sh; do
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "::error file=$f::contains CRLF line endings (expected LF)"
+              exit 1
+            fi
+          done
           for f in scripts/*.sh; do bash -n "$f"; done
           shellcheck -S error scripts/*.sh
 
   core-host:
     name: Core + PC tools (native build)
+    needs: [checks]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+
+      - name: Cache third-party sources
+        uses: actions/cache@v6
+        with:
+          path: build/deps
+          key: deps-v1-${{ hashFiles('scripts/fetch-deps.sh') }}
 
       - name: Fetch third-party sources
         run: scripts/fetch-deps.sh
@@ -74,23 +88,31 @@ jobs:
         run: |
           cmake -S core -B build/host -DOMEGA_HOST_TOOLS=ON -DCMAKE_BUILD_TYPE=Release -Wno-dev
           cmake --build build/host -j"$(nproc)"
+          test -s build/host/libomegacore.so
+          test -x build/host/mp4dump
+          test -x build/host/ytcheck
 
   tpk:
-    name: TV package (.tpk) & Release
+    name: TV package (.tpk)
+    needs: [checks]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
       - name: Install Tizen workload
-        run: curl -sSL https://raw.githubusercontent.com/Samsung/Tizen.NET/main/workload/scripts/workload-install.sh | bash
+        run: curl -fsSL --retry 3 --retry-delay 2 https://raw.githubusercontent.com/Samsung/Tizen.NET/main/workload/scripts/workload-install.sh | bash
+
+      - name: Cache third-party sources
+        uses: actions/cache@v6
+        with:
+          path: build/deps
+          key: deps-v1-${{ hashFiles('scripts/fetch-deps.sh') }}
 
       - name: Fetch third-party sources
         run: scripts/fetch-deps.sh
@@ -103,18 +125,61 @@ jobs:
         with:
           name: forgetube-${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || github.sha }}
           path: app/ForgeTube/bin/Release/net8.0-tizen10.0/**/*.tpk
+          if-no-files-found: error
           retention-days: 14
 
-      # Stable names: install.sh downloads them from releases/latest/download/.
-      - name: Publish GitHub Release
-        if: github.event_name != 'pull_request'
+  release:
+    name: Publish GitHub Release
+    needs: [checks, core-host, tpk]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check changes since last release
+        id: release_check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LAST_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty' || true)
+          if [ -n "$LAST_TAG" ] && git rev-parse -q --verify "refs/tags/$LAST_TAG" >/dev/null && git merge-base --is-ancestor "$LAST_TAG" HEAD; then
+            echo "last_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
+            CODE_CHANGES=$(git diff --name-only "$LAST_TAG"..HEAD | grep -Ev '^(\.github/ISSUE_TEMPLATE/|branding/|.*\.md$|LICENSE$|THIRD_PARTY_NOTICES\.md$)' || true)
+            if [ -z "$CODE_CHANGES" ]; then
+              echo "No code or build changes since $LAST_TAG; skipping release."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download .tpk artifact
+        if: steps.release_check.outputs.publish == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: forgetube-${{ github.sha }}
+          path: artifact-tpk
+
+      # Stable names: install.sh downloads them from releases/latest/download/.
+      - name: Publish GitHub Release
+        if: steps.release_check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST_TAG: ${{ steps.release_check.outputs.last_tag }}
+        run: |
           mkdir -p dist
-          VERSION=$(head -n1 VERSION)
+          VERSION=$(tr -d '\r' < VERSION | head -n1)
           COMMIT_ID=$(git rev-parse --short HEAD)
-          TPK=$(find app/ForgeTube/bin/Release -name '*.tpk' | head -n1)
+          TPK=$(find artifact-tpk -name '*.tpk' | head -n1)
+          [ -n "$TPK" ] && [ -s "$TPK" ] || { echo "error: downloaded .tpk artifact missing" >&2; exit 1; }
           cp "$TPK" dist/forgetube.tpk
           cp "$TPK" "dist/forgetube-${VERSION}-${COMMIT_ID}.tpk"
           cp scripts/install-tv.sh dist/install.sh
@@ -123,15 +188,21 @@ jobs:
 
           RELEASE_ID="v${VERSION}-${COMMIT_ID}"
           RELEASE_NAME="${VERSION} (${COMMIT_ID})"
-          COMMIT_MSG=$(git log -1 --pretty=format:"- %s (%h)")
+          NOTES=""
+          if [ -n "$LAST_TAG" ]; then
+            NOTES=$(git log --no-merges --pretty=format:"- %s (%h)" "${LAST_TAG}..HEAD" || true)
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES=$(git log -1 --pretty=format:"- %s (%h)")
+          fi
           gh release create "$RELEASE_ID" dist/* \
             --title "$RELEASE_NAME" \
             --target "$GITHUB_SHA" \
-            --notes "$COMMIT_MSG" \
+            --notes "$NOTES" \
             || gh release upload "$RELEASE_ID" dist/* --clobber
 
       - name: Prune older releases (keep latest 5)
-        if: github.event_name != 'pull_request'
+        if: steps.release_check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

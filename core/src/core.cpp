@@ -947,7 +947,7 @@ char* omega_yt_details(const char* video_id) {
         std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
         omega::yt::VideoDetails d;
         if (!omega::yt::shared_client().details(id, token, d, error)) return to_c_json({{"error", error}});
-        json chapters = json::array();
+        nlohmann::json chapters = nlohmann::json::array();
         for (const auto& c : d.chapters) {
             chapters.push_back({{"startMs", c.start_ms}, {"title", c.title}});
         }

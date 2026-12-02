@@ -20,6 +20,8 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src forgetube-toolchai
   $STRIP $OUT/libomegacore.so &&
   file $OUT/libomegacore.so"
 
+[ -s "$OUT/libomegacore.so" ] || { echo "error: $OUT/libomegacore.so was not produced" >&2; exit 1; }
+
 # Ensure libomegacore.so does not pull in glibc symbols newer than the toolchain baseline (bookworm = 2.36).
 MAX_GLIBC="${OMEGA_MAX_GLIBC:-2.36}"
 NEWER=$(readelf --dyn-syms -W "$OUT/libomegacore.so" | grep -oE '@GLIBC_[0-9.]+' | sort -u | sed 's/@GLIBC_//' |
