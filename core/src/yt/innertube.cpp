@@ -1535,6 +1535,189 @@ std::string find_comments_token(yyjson_val* j) {
     return "";
 }
 
+std::string chapter_title_of(yyjson_val* obj, const char* key) {
+    yyjson_val* v = yyjson_is_obj(obj) ? yyjson_obj_get(obj, key) : nullptr;
+    if (!v) return "";
+    if (yyjson_is_str(v)) return trimmed(std::string(ysv(v)));
+    if (yyjson_is_obj(v)) return trimmed(ytext(v));
+    return "";
+}
+
+bool parse_timestamp_ms(std::string_view sv, int64_t& out_ms) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    if (sv.empty()) return false;
+    int64_t parts[3] = {0, 0, 0};
+    int count = 0;
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+        if (count >= 3) return false;
+        size_t colon = sv.find(':', pos);
+        std::string_view seg = colon == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, colon - pos);
+        if (seg.empty()) return false;
+        if (count > 0 && seg.size() != 2) return false;
+        int64_t val = 0;
+        for (char ch : seg) {
+            if (ch < '0' || ch > '9') return false;
+            val = val * 10 + (ch - '0');
+        }
+        parts[count++] = val;
+        if (colon == std::string_view::npos) break;
+        pos = colon + 1;
+    }
+    if (count == 2) {
+        if (parts[0] < 0 || parts[0] > 240 || parts[1] < 0 || parts[1] >= 60) return false;
+        out_ms = (parts[0] * 60 + parts[1]) * 1000;
+        return true;
+    }
+    if (count == 3) {
+        if (parts[0] < 0 || parts[0] > 99 || parts[1] < 0 || parts[1] >= 60 || parts[2] < 0 || parts[2] >= 60)
+            return false;
+        out_ms = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+        return true;
+    }
+    return false;
+}
+
+void collect_chapters_from_markers_map(yyjson_val* bar, std::vector<Chapter>& out) {
+    yyjson_val* map = yarr(bar, "markersMap");
+    if (!map) return;
+    int best_rank = 0;
+    std::vector<Chapter> best;
+    yyjson_arr_iter it = yyjson_arr_iter_with(map);
+    while (yyjson_val* entry = yyjson_arr_iter_next(&it)) {
+        std::string key = ystr(entry, "key");
+        int rank = key == "DESCRIPTION_CHAPTERS" ? 3 : key == "AUTO_CHAPTERS" ? 2 : 1;
+        if (rank <= best_rank) continue;
+        yyjson_val* chapters = yarr(yobj(entry, "value"), "chapters");
+        if (!chapters) continue;
+        std::vector<Chapter> cand;
+        yyjson_arr_iter cit = yyjson_arr_iter_with(chapters);
+        while (yyjson_val* item = yyjson_arr_iter_next(&cit)) {
+            yyjson_val* cr = yobj(item, "chapterRenderer");
+            if (!cr) continue;
+            std::string title = chapter_title_of(cr, "title");
+            int64_t start_ms = yint(cr, "timeRangeStartMillis");
+            if (!title.empty() && start_ms >= 0) cand.push_back({start_ms, std::move(title)});
+        }
+        if (!cand.empty()) {
+            best_rank = rank;
+            best = std::move(cand);
+        }
+    }
+    out = std::move(best);
+}
+
+void walk_chapter_entities(yyjson_val* node, int& best_rank, std::vector<Chapter>& best) {
+    if (!node) return;
+    if (yyjson_is_obj(node)) {
+        if (yyjson_val* ent = yobj(node, "macroMarkersListEntity")) {
+            yyjson_val* ml = yobj(ent, "markersList");
+            std::string mtype = ystr(ml, "markerType");
+            if (mtype != "MARKER_TYPE_HEATMAP") {
+                int rank = mtype == "MARKER_TYPE_CHAPTERS" ? 3 : mtype == "MARKER_TYPE_TIMESTAMPS" ? 2 : 1;
+                if (rank > best_rank) {
+                    if (yyjson_val* markers = yarr(ml, "markers")) {
+                        std::vector<Chapter> cand;
+                        yyjson_arr_iter mit = yyjson_arr_iter_with(markers);
+                        while (yyjson_val* m = yyjson_arr_iter_next(&mit)) {
+                            std::string title = chapter_title_of(m, "title");
+                            int64_t start_ms = yint(m, "startMillis");
+                            if (!title.empty() && start_ms >= 0) cand.push_back({start_ms, std::move(title)});
+                        }
+                        if (!cand.empty()) {
+                            best_rank = rank;
+                            best = std::move(cand);
+                        }
+                    }
+                }
+            }
+        }
+        yyjson_obj_iter it = yyjson_obj_iter_with(node);
+        while (yyjson_val* k = yyjson_obj_iter_next(&it)) {
+            walk_chapter_entities(yyjson_obj_iter_get_val(k), best_rank, best);
+        }
+    } else if (yyjson_is_arr(node)) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(node);
+        while (yyjson_val* v = yyjson_arr_iter_next(&it)) {
+            walk_chapter_entities(v, best_rank, best);
+        }
+    }
+}
+
+void walk_macro_markers_renderers(yyjson_val* node, std::vector<Chapter>& out) {
+    if (!node || !out.empty()) return;
+    if (yyjson_is_obj(node)) {
+        if (yyjson_val* mm = yobj(node, "macroMarkersListRenderer")) {
+            if (yyjson_val* contents = yarr(mm, "contents")) {
+                std::vector<Chapter> cand;
+                yyjson_arr_iter it = yyjson_arr_iter_with(contents);
+                while (yyjson_val* item = yyjson_arr_iter_next(&it)) {
+                    yyjson_val* ir = yobj(item, "macroMarkersListItemRenderer");
+                    if (!ir) continue;
+                    std::string title = chapter_title_of(ir, "title");
+                    if (title.empty()) continue;
+                    int64_t start_ms = -1;
+                    yyjson_val* we = yobj(yobj(ir, "onTap"), "watchEndpoint");
+                    yyjson_val* sts = yyjson_is_obj(we) ? yyjson_obj_get(we, "startTimeSeconds") : nullptr;
+                    if (sts) {
+                        if (yyjson_is_real(sts)) {
+                            start_ms = static_cast<int64_t>(yyjson_get_real(sts) * 1000.0 + 0.5);
+                        } else if (yyjson_is_sint(sts) || yyjson_is_uint(sts) || yyjson_is_str(sts)) {
+                            start_ms = yint(we, "startTimeSeconds") * 1000;
+                        }
+                    }
+                    if (start_ms < 0) parse_timestamp_ms(chapter_title_of(ir, "timeDescription"), start_ms);
+                    if (start_ms >= 0) cand.push_back({start_ms, std::move(title)});
+                }
+                if (!cand.empty()) {
+                    out = std::move(cand);
+                    return;
+                }
+            }
+        }
+        yyjson_obj_iter it = yyjson_obj_iter_with(node);
+        while (yyjson_val* k = yyjson_obj_iter_next(&it)) {
+            walk_macro_markers_renderers(yyjson_obj_iter_get_val(k), out);
+            if (!out.empty()) return;
+        }
+    } else if (yyjson_is_arr(node)) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(node);
+        while (yyjson_val* v = yyjson_arr_iter_next(&it)) {
+            walk_macro_markers_renderers(v, out);
+            if (!out.empty()) return;
+        }
+    }
+}
+
+std::vector<Chapter> extract_chapters(yyjson_val* root) {
+    std::vector<Chapter> chapters;
+    if (yyjson_val* bar = yfind(root, "multiMarkersPlayerBarRenderer")) {
+        collect_chapters_from_markers_map(bar, chapters);
+    }
+    if (chapters.empty()) {
+        int best_rank = 0;
+        if (yyjson_val* muts = yarr(yobj(yobj(root, "frameworkUpdates"), "entityBatchUpdate"), "mutations")) {
+            walk_chapter_entities(muts, best_rank, chapters);
+        } else {
+            walk_chapter_entities(root, best_rank, chapters);
+        }
+    }
+    if (chapters.empty()) {
+        walk_macro_markers_renderers(root, chapters);
+    }
+    chapters.erase(std::remove_if(chapters.begin(), chapters.end(),
+                                  [](const Chapter& c) { return c.start_ms < 0 || c.title.empty(); }),
+                   chapters.end());
+    std::stable_sort(chapters.begin(), chapters.end(),
+                     [](const Chapter& a, const Chapter& b) { return a.start_ms < b.start_ms; });
+    chapters.erase(std::unique(chapters.begin(), chapters.end(),
+                               [](const Chapter& a, const Chapter& b) { return a.start_ms == b.start_ms; }),
+                   chapters.end());
+    if (chapters.size() > 500) chapters.resize(500);
+    return chapters;
+}
+
 }  // namespace
 
 bool Client::details(const std::string& video_id, const std::string& access_token, VideoDetails& out,
@@ -1614,6 +1797,7 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
         cached_comments_token_ = std::move(comments_tok);
         cached_comments_at_ = std::chrono::steady_clock::now();
     }
+    out.chapters = extract_chapters(r);
     doc.reset();  // release the WEB arena before parsing the TV account-state arena
 
     // Parse the account's subscribe state fetched above.

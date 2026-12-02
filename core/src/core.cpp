@@ -947,13 +947,18 @@ char* omega_yt_details(const char* video_id) {
         std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
         omega::yt::VideoDetails d;
         if (!omega::yt::shared_client().details(id, token, d, error)) return to_c_json({{"error", error}});
+        json chapters = json::array();
+        for (const auto& c : d.chapters) {
+            chapters.push_back({{"startMs", c.start_ms}, {"title", c.title}});
+        }
         return to_c_json({{"channelId", d.channel_id},
                           {"channel", d.channel},
                           {"channelAvatar", d.channel_avatar},
                           {"subscribers", d.subscribers},
                           {"date", d.date},
                           {"likeCount", d.like_count},
-                          {"subscribed", d.subscribed}});
+                          {"subscribed", d.subscribed},
+                          {"chapters", std::move(chapters)}});
     });
 }
 

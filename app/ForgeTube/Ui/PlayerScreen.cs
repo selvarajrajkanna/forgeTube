@@ -46,7 +46,7 @@ namespace ForgeTube.Ui
             public bool Active;      // subscribed
             public bool Selectable = true;
         }
-        private enum Action { Restart, PlayPause, Next, Comments, Description, Skip, Autoplay, Captions, Audio, Speed, Quality, Loop, Stats }
+        private enum Action { Restart, PlayPause, Next, Comments, Description, Chapters, Skip, Autoplay, Captions, Audio, Speed, Quality, Loop, Stats }
 
         private class Button
         {
@@ -69,6 +69,11 @@ namespace ForgeTube.Ui
         private static readonly int[] DefaultHeights = { 2160, 1440, 1080, 720, 480, 360 };  // until the core answers
         private static readonly Color M3Surface = new Color(0.13f, 0.13f, 0.16f, 0.82f);
         private static readonly Color M3TitleSurface = new Color(0.08f, 0.08f, 0.10f, 0.72f);
+        private static readonly Color TrackIdleColor = new Color(1, 1, 1, 0.28f);
+        private static readonly Color ChapterBlue = new Color(0.22f, 0.58f, 1.0f, 1.0f);
+        private static readonly Color ChapterFillBlue = new Color(0.22f, 0.58f, 1.0f, 0.48f);
+        private static readonly Color ChapterTrackBlue = new Color(0.20f, 0.48f, 0.85f, 0.30f);
+        private static readonly Color ChapterTickColor = new Color(0.06f, 0.06f, 0.08f, 0.95f);
         private const int ProgressWidth = 1760, ProgressX = 80;
         private const int TitleY = 808, MetaY = 846, ActionsY = 876, ChipH = 36;
         private const int TrackY = 928, ButtonsY = 970, ButtonSize = 46;
@@ -214,12 +219,14 @@ namespace ForgeTube.Ui
         private readonly View barA, barB;      // black bars where the video does not cover the screen (4:3, 21:9)
         private readonly View spinner;
         private Animation spin;
-        private readonly View track, progressFill, playhead;
+        private readonly View track, progressFill, playhead, chapterHighlight, chapterInfoPill, chipsHost;
+        private readonly TextLabel chapterInfoLabel;
         private readonly List<View> markViews = new List<View>();
+        private readonly List<View> chapterTickViews = new List<View>();
         private readonly List<Button> buttons = new List<Button>();
         private readonly List<Button> rightButtons = new List<Button>();  // laid out from the right edge
         private readonly List<int> visibleOrder = new List<int>();        // button indices sorted by X
-        private readonly Button skipButton, playButton;
+        private readonly Button skipButton, playButton, chaptersButton;
         private readonly ListPanel panel;
         private readonly TextLabel captionLabel;
         private readonly List<Chip> chips = new List<Chip>();
@@ -268,6 +275,12 @@ namespace ForgeTube.Ui
         private string runtimeStatsTag;
         private NativeCore.PlayerStats stats;
         private List<SkipSegment> segments = new List<SkipSegment>();
+        private List<VideoChapter> chapters = new List<VideoChapter>();
+        private bool chaptersFromDetails;
+        private bool chapterMarksDrawn;
+        private bool chapterSeekMode;
+        private int chapterSeekIndex;
+        private string lastChapterInfoText;
         private SkipSegment offered;       // manual segment currently offered with the skip button
         private bool marksDrawn;
         private bool playbackStarted;      // the OSD timeout counts from the first frame, not from the loading screen
@@ -382,6 +395,8 @@ namespace ForgeTube.Ui
             SetMeta(MetaLine());
             chrome.Add(metaLabel);
             signedIn = YouTube.SignedIn();
+            chipsHost = new View { Size = new Size(1920, 1080) };
+            chrome.Add(chipsHost);
             AddChip(Social.Channel, null, string.IsNullOrEmpty(item.Channel) ? T("Channel") : item.Channel);
             AddChip(Social.Subscribe, null, T("Subscribe")).View.Hide();
             AddChip(Social.Like, "thumb_up", "", selectable: false).View.Hide();
@@ -394,15 +409,30 @@ namespace ForgeTube.Ui
             clockLabel.VerticalAlignment = VerticalAlignment.Center;
             chrome.Add(clockLabel);
 
-            track = Widgets.Rounded(new Color(1, 1, 1, 0.28f), ProgressWidth, 4, 2);
+            track = Widgets.Rounded(TrackIdleColor, ProgressWidth, 4, 2);
             track.Position = new Position(ProgressX, TrackY);
             chrome.Add(track);
             progressFill = Widgets.Rounded(Theme.Accent, 0, 4, 2);
             track.Add(progressFill);
+            chapterHighlight = Widgets.Rounded(ChapterBlue, 0, 4, 2);
+            chapterHighlight.Hide();
+            track.Add(chapterHighlight);
             playhead = Widgets.Rounded(Theme.Accent, 14, 14, 7);
             playhead.Position = new Position(ProgressX - 7, TrackY - 5);
             playhead.Hide();
             chrome.Add(playhead);
+            chapterInfoPill = Widgets.Rounded(new Color(0.08f, 0.10f, 0.15f, 0.94f), 220, 36, 18);
+            chapterInfoPill.BorderlineWidth = 1.5f;
+            chapterInfoPill.BorderlineColor = ChapterBlue;
+            chapterInfoPill.Position = new Position(ProgressX, TrackY - 48);
+            chapterInfoPill.Hide();
+            chrome.Add(chapterInfoPill);
+            chapterInfoLabel = Widgets.Bold(Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 192, 36));
+            chapterInfoLabel.HorizontalAlignment = HorizontalAlignment.Center;
+            chapterInfoLabel.VerticalAlignment = VerticalAlignment.Center;
+            chapterInfoLabel.Ellipsis = true;
+            chapterInfoLabel.Position = new Position(14, 0);
+            chapterInfoPill.Add(chapterInfoLabel);
             timeLabel = Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 400);
             timeLabel.Position = new Position(ProgressX, TrackY + 10);
             chrome.Add(timeLabel);
@@ -417,6 +447,8 @@ namespace ForgeTube.Ui
             AddButton(Action.Next, "skip_next", ref x);
             AddButton(Action.Comments, null, ref x);
             AddButton(Action.Description, "info_outline", ref x);
+            chaptersButton = AddButton(Action.Chapters, null, ref x);
+            chaptersButton.Available = false;
             // Right group, right to left.
             AddRightButton(Action.Stats, "stats");
             AddRightButton(Action.Loop, "repeat");
@@ -504,6 +536,21 @@ namespace ForgeTube.Ui
                 tail.Position = new Position(14, 27);
                 view.Add(tail);
             }
+            else if (action == Action.Chapters)
+            {
+                // Native Tizen.NUI timestamp/clock icon.
+                var dial = Widgets.Rounded(Color.Transparent, 22, 22, 11);
+                dial.Position = new Position(12, 12);
+                dial.BorderlineWidth = 2f;
+                dial.BorderlineColor = Theme.Text;
+                var handV = Widgets.Rounded(Theme.Text, 2, 7, 1);
+                handV.Position = new Position(10, 5);
+                dial.Add(handV);
+                var handH = Widgets.Rounded(Theme.Text, 6, 2, 1);
+                handH.Position = new Position(10, 10);
+                dial.Add(handH);
+                view.Add(dial);
+            }
             else if (action == Action.Autoplay)
             {
                 // Native Tizen.NUI toggle switch icon.
@@ -572,6 +619,14 @@ namespace ForgeTube.Ui
                 }
                 right -= 10;
             }
+            if (chaptersButton != null)
+            {
+                Widgets.SetVisible(chaptersButton.View, chaptersButton.Available);
+                if (!chaptersButton.Available)
+                {
+                    chaptersButton.Indicator?.Hide();
+                }
+            }
             visibleOrder.Clear();
             for (int i = 0; i < buttons.Count; i++)
             {
@@ -581,6 +636,10 @@ namespace ForgeTube.Ui
                 }
             }
             visibleOrder.Sort((a, b) => buttons[a].X.CompareTo(buttons[b].X));
+            if (focus == Focus.Buttons && (buttonIndex < 0 || buttonIndex >= buttons.Count || !buttons[buttonIndex].Available))
+            {
+                buttonIndex = buttons.IndexOf(playButton);
+            }
             UpdateIndicators();
         }
 
@@ -702,6 +761,7 @@ namespace ForgeTube.Ui
             rightButtons.Find(b => b.Action == Action.Loop).Available = !live;
             rightButtons.Find(b => b.Action == Action.Autoplay).Available = !live;
             LayoutRightButtons();
+            RefreshChapters();
             if (!captionsAutoPicked)
             {
                 captionsAutoPicked = true;
@@ -880,7 +940,7 @@ namespace ForgeTube.Ui
             label.VerticalAlignment = VerticalAlignment.Center;
             label.Position = new Position(image != null ? (kind == Social.Channel ? 36 : 38) : 16, 0);
             view.Add(label);
-            chrome.Add(view);
+            chipsHost.Add(view);
             var chip = new Chip { Kind = kind, View = view, Image = image, Label = label, Selectable = selectable };
             chips.Add(chip);
             return chip;
@@ -948,6 +1008,7 @@ namespace ForgeTube.Ui
                 return;
             }
             details = d;
+            RefreshChapters();
             if (d.ChannelId.Length == 0)
             {
                 d.ChannelId = info.ChannelId ?? "";   // videoDetails.channelId from the player answer
@@ -1286,7 +1347,9 @@ namespace ForgeTube.Ui
             ended = false;
             pendingSeekMs = -1;
             seekingTargetMs = -1;
+            ExitChapterSeekMode();
             ClearMarks();
+            ClearChapterMarks();
             UiGuard.Fire("PlayerScreen.Start", Start);
         }
 
@@ -1358,8 +1421,9 @@ namespace ForgeTube.Ui
             }
             CheckSegments(now);
             DrawMarks();
-            // Controls hide on their own while playing (not while paused, nor in a panel / the suggestions).
-            if ((focus == Focus.Hidden || focus == Focus.Actions || focus == Focus.Timeline || focus == Focus.Buttons) && chrome.Visibility && stats.State == 3 && now > chromeUntil && pendingSeekMs < 0)
+            DrawChapterMarks();
+            // Controls hide on their own while playing (not while paused, nor in a panel / the suggestions / chapter seek mode).
+            if ((focus == Focus.Hidden || focus == Focus.Actions || focus == Focus.Timeline || focus == Focus.Buttons) && chrome.Visibility && stats.State == 3 && now > chromeUntil && pendingSeekMs < 0 && !chapterSeekMode)
             {
                 HideChrome();
             }
@@ -1709,7 +1773,10 @@ namespace ForgeTube.Ui
             long dur = Math.Max(stats.DurationMs, 1);
             float fill = (float)(ProgressWidth * Math.Min(1.0, pos / (double)dur));
             progressFill.SizeWidth = fill;
-            playhead.PositionX = ProgressX + fill - 7;
+            if (!chapterSeekMode)
+            {
+                playhead.PositionX = ProgressX + fill - 7;
+            }
             string timeText = pendingSeekMs >= 0 ? $"{Format(pos)}   ({SignedSeconds(pendingSeekMs - stats.PositionMs)})" : Format(pos);
             if (lastTimeText != timeText)
             {
@@ -2064,11 +2131,225 @@ namespace ForgeTube.Ui
                 SponsorCategory cat = SponsorCategory.Find(s.Category);
                 float x = (float)(ProgressWidth * s.StartMs / (double)stats.DurationMs);
                 float w = Math.Max(4f, (float)(ProgressWidth * (s.EndMs - s.StartMs) / (double)stats.DurationMs));
-                var mark = new View { BackgroundColor = cat?.Color ?? Theme.Text, Position = new Position(x, 0), Size = new Size(w, 4) };
+                var mark = new View { BackgroundColor = cat?.Color ?? Theme.Text, Position = new Position(x, 0), Size = new Size(w, track.SizeHeight) };
                 track.Add(mark);
                 markViews.Add(mark);
             }
+            RaiseTrackLayers();
+        }
+
+        private void RaiseTrackLayers()
+        {
             progressFill.RaiseToTop();
+            chapterHighlight.RaiseToTop();
+            foreach (View t in chapterTickViews)
+            {
+                t.RaiseToTop();
+            }
+        }
+
+        private void RefreshChapters()
+        {
+            if (live)
+            {
+                chapters.Clear();
+                chaptersFromDetails = false;
+                ExitChapterSeekMode();
+                ClearChapterMarks();
+                chaptersButton.Available = false;
+                LayoutRightButtons();
+                return;
+            }
+            long dur = stats.DurationMs > 0 ? stats.DurationMs : ParseDuration(item.Duration);
+            List<VideoChapter> next;
+            if (details != null && details.Chapters.Count > 0)
+            {
+                chaptersFromDetails = true;
+                next = new List<VideoChapter>(details.Chapters.Count);
+                foreach (VideoChapter c in details.Chapters)
+                {
+                    if (c.StartMs >= 0 && (dur <= 0 || c.StartMs < dur))
+                    {
+                        next.Add(c);
+                    }
+                }
+            }
+            else
+            {
+                chaptersFromDetails = false;
+                next = YouTube.ParseDescriptionChapters(info.Description, dur);
+            }
+            chapters = next;
+            ClearChapterMarks();
+            chaptersButton.Available = chapters.Count > 0 && !live;
+            LayoutRightButtons();
+            if (focus == Focus.Buttons)
+            {
+                RefreshButtons();
+            }
+            if (chapterSeekMode)
+            {
+                if (chapters.Count == 0)
+                {
+                    ExitChapterSeekMode();
+                }
+                else
+                {
+                    chapterSeekIndex = Math.Clamp(chapterSeekIndex, 0, chapters.Count - 1);
+                    UpdateChapterSeekUi();
+                }
+            }
+        }
+
+        private void ClearChapterMarks()
+        {
+            foreach (View v in chapterTickViews)
+            {
+                track.Remove(v);
+                v.Dispose();
+            }
+            chapterTickViews.Clear();
+            chapterMarksDrawn = false;
+        }
+
+        private void DrawChapterMarks()
+        {
+            if (chapterMarksDrawn || live || stats.DurationMs <= 0 || chapters.Count == 0)
+            {
+                return;
+            }
+            for (int i = chapters.Count - 1; i >= 0; i--)
+            {
+                if (chapters[i].StartMs >= stats.DurationMs)
+                {
+                    chapters.RemoveAt(i);
+                }
+            }
+            if (!chaptersFromDetails && chapters.Count < 2)
+            {
+                chapters.Clear();
+            }
+            if (chapters.Count == 0)
+            {
+                chaptersButton.Available = false;
+                LayoutRightButtons();
+                ExitChapterSeekMode();
+                return;
+            }
+            chapterMarksDrawn = true;
+            float lastX = -10f;
+            int h = (int)track.SizeHeight;
+            foreach (VideoChapter c in chapters)
+            {
+                if (c.StartMs <= 0)
+                {
+                    continue;
+                }
+                float x = (float)(ProgressWidth * (c.StartMs / (double)stats.DurationMs)) - 1.5f;
+                x = Math.Clamp(x, 1f, ProgressWidth - 4f);
+                if (x - lastX < 4f)
+                {
+                    continue;
+                }
+                lastX = x;
+                var tickView = new View { BackgroundColor = ChapterTickColor, Position = new Position(x, 0), Size = new Size(3, h) };
+                track.Add(tickView);
+                chapterTickViews.Add(tickView);
+            }
+            RaiseTrackLayers();
+        }
+
+        internal static int FindChapterIndex(IReadOnlyList<VideoChapter> list, long posMs)
+        {
+            if (list == null || list.Count == 0)
+            {
+                return 0;
+            }
+            int idx = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].StartMs <= posMs)
+                {
+                    idx = i;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return idx;
+        }
+
+        private void EnterChapterSeekMode()
+        {
+            if (chapters.Count == 0 || live || stats.DurationMs <= 0)
+            {
+                return;
+            }
+            chapterSeekMode = true;
+            long pos = seekingTargetMs >= 0 ? seekingTargetMs : stats.PositionMs;
+            chapterSeekIndex = FindChapterIndex(chapters, pos);
+            lastChapterInfoText = null;
+            UpdateChapterSeekUi();
+        }
+
+        private void ExitChapterSeekMode()
+        {
+            if (!chapterSeekMode)
+            {
+                return;
+            }
+            chapterSeekMode = false;
+            lastChapterInfoText = null;
+            track.BackgroundColor = TrackIdleColor;
+            progressFill.BackgroundColor = Theme.Accent;
+            playhead.BackgroundColor = Theme.Accent;
+            chapterHighlight.Hide();
+            chapterInfoPill.Hide();
+            chipsHost.Show();
+        }
+
+        private void UpdateChapterSeekUi()
+        {
+            if (!chapterSeekMode || chapters.Count == 0)
+            {
+                return;
+            }
+            chapterSeekIndex = Math.Clamp(chapterSeekIndex, 0, chapters.Count - 1);
+            VideoChapter ch = chapters[chapterSeekIndex];
+            long dur = Math.Max(stats.DurationMs, 1);
+            long endMs = chapterSeekIndex + 1 < chapters.Count ? Math.Min(dur, chapters[chapterSeekIndex + 1].StartMs) : dur;
+            float startX = (float)(ProgressWidth * Math.Min(1.0, ch.StartMs / (double)dur));
+            float endX = (float)(ProgressWidth * Math.Min(1.0, endMs / (double)dur));
+            float segW = Math.Max(6f, endX - startX);
+
+            track.BackgroundColor = ChapterTrackBlue;
+            progressFill.BackgroundColor = ChapterFillBlue;
+            playhead.BackgroundColor = ChapterBlue;
+            chapterHighlight.PositionX = startX;
+            chapterHighlight.SizeWidth = segW;
+            chapterHighlight.SizeHeight = track.SizeHeight;
+            chapterHighlight.Show();
+            RaiseTrackLayers();
+
+            playhead.PositionX = ProgressX + startX - 7;
+            chipsHost.Hide();
+
+            string infoText = $"{Format(ch.StartMs)}  •  {ch.Title}";
+            if (lastChapterInfoText != infoText)
+            {
+                lastChapterInfoText = infoText;
+                chapterInfoLabel.Text = infoText;
+            }
+            float estW = Widgets.EstimateTextWidth(infoText, Theme.SmallSize - 1) + 40f;
+            float pillW = Math.Clamp(estW, 180f, 920f);
+            chapterInfoPill.SizeWidth = pillW;
+            chapterInfoLabel.SizeWidth = pillW - 28f;
+            float centerX = ProgressX + startX + segW * 0.5f;
+            float pillX = Math.Clamp(centerX - pillW * 0.5f, ProgressX, ProgressX + ProgressWidth - pillW);
+            chapterInfoPill.PositionX = pillX;
+            chapterInfoPill.Show();
+            chapterInfoPill.RaiseToTop();
         }
 
         // ---------------------------------------------------------------- chrome & focus
@@ -2104,11 +2385,21 @@ namespace ForgeTube.Ui
             playhead.Scale = onTimeline ? new Vector3(1.5f, 1.5f, 1f) : Vector3.One;
             track.SizeHeight = onTimeline ? 8 : 4;
             progressFill.SizeHeight = track.SizeHeight;
+            chapterHighlight.SizeHeight = track.SizeHeight;
+            foreach (View m in markViews)
+            {
+                m.SizeHeight = track.SizeHeight;
+            }
+            foreach (View t in chapterTickViews)
+            {
+                t.SizeHeight = track.SizeHeight;
+            }
             UpdateChrome(DateTime.Now);
         }
 
         private void HideChrome()
         {
+            ExitChapterSeekMode();
             focus = Focus.Hidden;
             chrome.Hide();
             chrome.PositionY = 0;
@@ -2169,6 +2460,7 @@ namespace ForgeTube.Ui
                 Action.Next => InList ? T("Next in the list") : T("Next video"),
                 Action.Comments => T("Comments"),
                 Action.Description => T("Description"),
+                Action.Chapters => T("Chapters"),
                 Action.Autoplay => autoplay ? T("Autoplay: on") : T("Autoplay: off"),
                 Action.Captions => T("Subtitles: {0}", captions != null ? CaptionName(captions) : T("off")),
                 Action.Audio => T("Audio track: {0}", AudioName(info.AudioTrack)),
@@ -2272,6 +2564,7 @@ namespace ForgeTube.Ui
                 {
                     if (focus != Focus.Panel && focus != Focus.UpNext && focus != Focus.Comments)
                     {
+                        ExitChapterSeekMode();
                         SeekBy(key == "XF86AudioRewind" ? -1 : 1);
                         if (!live)
                         {
@@ -2322,6 +2615,58 @@ namespace ForgeTube.Ui
                     return true;
 
                 case Focus.Timeline:
+                    if (chapterSeekMode)
+                    {
+                        switch (key)
+                        {
+                            case "Left":
+                                if (chapterSeekIndex > 0)
+                                {
+                                    chapterSeekIndex--;
+                                    UpdateChapterSeekUi();
+                                }
+                                break;
+                            case "Right":
+                                if (chapterSeekIndex < chapters.Count - 1)
+                                {
+                                    chapterSeekIndex++;
+                                    UpdateChapterSeekUi();
+                                }
+                                break;
+                            case "Return":
+                                if (chapterSeekIndex >= 0 && chapterSeekIndex < chapters.Count)
+                                {
+                                    long targetMs = chapters[chapterSeekIndex].StartMs;
+                                    ExitChapterSeekMode();
+                                    SeekToChapter(targetMs);
+                                    if (closing)
+                                    {
+                                        return true;
+                                    }
+                                }
+                                else
+                                {
+                                    ExitChapterSeekMode();
+                                }
+                                break;
+                            case "Down":
+                                ExitChapterSeekMode();
+                                buttonIndex = buttons.IndexOf(playButton);
+                                focus = Focus.Buttons;
+                                break;
+                            case "Up":
+                                ExitChapterSeekMode();
+                                focus = Focus.Actions;
+                                break;
+                            case "XF86Back":
+                            case "Escape":
+                                ExitChapterSeekMode();
+                                ShowChrome(Focus.Timeline);
+                                return true;
+                        }
+                        ShowChrome(Focus.Hidden);
+                        return true;
+                    }
                     switch (key)
                     {
                         case "Left":
@@ -2332,6 +2677,10 @@ namespace ForgeTube.Ui
                             if (pendingSeekMs >= 0)
                             {
                                 CommitSeek();
+                            }
+                            else if (chapters.Count > 0 && !live && stats.DurationMs > 0)
+                            {
+                                EnterChapterSeekMode();
                             }
                             else
                             {
@@ -2541,6 +2890,9 @@ namespace ForgeTube.Ui
                     break;
                 case Action.Description:
                     OpenDescriptionSplit();
+                    break;
+                case Action.Chapters:
+                    OpenChaptersSplit();
                     break;
                 case Action.Skip:
                     if (offered != null)
@@ -2961,6 +3313,28 @@ namespace ForgeTube.Ui
             focus = Focus.Comments;
             string title = item.IsList && info.Title.Length > 0 ? info.Title : item.Title;
             commentsPanel.OpenDescription(title, MetaLine(), info.Description);
+        }
+
+        private void OpenChaptersSplit()
+        {
+            if (chapters.Count == 0 || live)
+            {
+                return;
+            }
+            HideChrome();
+            focus = Focus.Comments;
+            long pos = pendingSeekMs >= 0 ? pendingSeekMs : seekingTargetMs >= 0 ? seekingTargetMs : stats.PositionMs;
+            commentsPanel.OpenChapters(chapters, pos, SeekToChapter);
+        }
+
+        private void SeekToChapter(long targetMs)
+        {
+            if (ended)
+            {
+                App.Replace(new PlayerScreen(App, item, targetMs, maxHeight));
+                return;
+            }
+            Seek(targetMs);
         }
 
         private void CloseCommentsSplit()

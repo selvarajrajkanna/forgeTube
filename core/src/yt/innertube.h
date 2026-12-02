@@ -100,11 +100,17 @@ struct VideoInfo {
     std::vector<std::pair<std::string, std::string>> translations;
 };
 
+struct Chapter {
+    int64_t start_ms = 0;
+    std::string title;
+};
+
 struct VideoDetails {
     std::string channel_id, channel, channel_avatar, subscribers;  // subscribers: display text ("1,2 M d'abonnés")
     std::string date;           // display text ("12 mars 2023")
     std::string like_count;     // display count ("12K", "1,2 M"), empty when hidden/unavailable
     int subscribed = -1;        // 1 / 0, -1 unknown
+    std::vector<Chapter> chapters;
 };
 
 struct ChannelInfo {

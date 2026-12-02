@@ -31,9 +31,17 @@ namespace ForgeTube.Ui
         private const float MetaFont = Theme.SmallSize - 2;   // 17f
         private const float LineFactor = 1.32f;
 
-        private enum Mode { Comments, Description }
+        private enum Mode { Comments, Description, Chapters }
         private enum Part { Sort, Form, Comment }
         private enum Tool { Like, Dislike, Reply, Replies }
+
+        private class ChapterEntry
+        {
+            public VideoChapter Chapter;
+            public View Root, TimeBadge;
+            public TextLabel TimeLabel, TitleLabel;
+            public float Top, Height;
+        }
 
         private class ToolButton
         {
@@ -73,9 +81,14 @@ namespace ForgeTube.Ui
         private readonly View list;
         private readonly View descView;
         private readonly TextLabel descTitleLabel, descMetaLabel, descBodyLabel;
+        private readonly View chaptersView;
+        private readonly List<ChapterEntry> chapterEntries = new List<ChapterEntry>();
         private readonly List<Entry> entries = new List<Entry>();
 
         private Mode mode = Mode.Comments;
+        private int chapterFocusIndex;
+        private int activeChapterIndex = -1;
+        private Action<long> onSelectChapter;
         private string commentsTitle = T("Comments");
         private float scrollY;
         private Animation scrollAnim;
@@ -96,6 +109,11 @@ namespace ForgeTube.Ui
         private static readonly Color FocusedToolIconColor = new Color(0.16f, 0.16f, 0.16f, 1f);
         private static readonly Color SortIdleBg = new Color(1, 1, 1, 0.10f);
         private static readonly Color FormFocusBg = new Color(1, 1, 1, 0.08f);
+        private static readonly Color ChapterBadgeBg = new Color(0.22f, 0.58f, 1.0f, 0.20f);
+        private static readonly Color ChapterBadgeActiveBg = new Color(0.22f, 0.58f, 1.0f, 0.35f);
+        private static readonly Color ChapterBadgeFocusedBg = new Color(0.14f, 0.46f, 0.92f, 1.0f);
+        private static readonly Color ChapterBadgeText = new Color(0.48f, 0.76f, 1.0f, 1.0f);
+        private static readonly Color ChapterActiveRowBg = new Color(1f, 1f, 1f, 0.06f);
 
         private static string myPhoto, myHandle;
 
@@ -195,6 +213,10 @@ namespace ForgeTube.Ui
             descView.Hide();
             content.Add(descView);
 
+            chaptersView = new View { Size = new Size(ContentWidth, 10), Position = new Position(Pad, 12) };
+            chaptersView.Hide();
+            content.Add(chaptersView);
+
             UpdateSortLabel();
             ArrangeParts();
             Hide();
@@ -213,6 +235,7 @@ namespace ForgeTube.Ui
             mode = Mode.Comments;
             countLabel.Text = commentsTitle;
             descView.Hide();
+            chaptersView.Hide();
             list.Show();
             Widgets.SetVisible(sortButton, !disabled && (sortTop.Length > 0 || sortNewest.Length > 0));
             UpdateForm();
@@ -235,6 +258,7 @@ namespace ForgeTube.Ui
             form.Hide();
             status.Hide();
             list.Hide();
+            chaptersView.Hide();
             descView.Show();
 
             int titleChars = Widgets.CharsPerLine(ContentWidth, BodyFont + 2);
@@ -275,6 +299,189 @@ namespace ForgeTube.Ui
             Show();
         }
 
+        public void OpenChapters(IReadOnlyList<VideoChapter> items, long currentPosMs, Action<long> onSelect)
+        {
+            CloseEntry();
+            mode = Mode.Chapters;
+            onSelectChapter = onSelect;
+            countLabel.Text = T("Chapters");
+            sortButton.Hide();
+            form.Hide();
+            status.Hide();
+            list.Hide();
+            descView.Hide();
+            ClearChapters();
+
+            if (items != null && items.Count > 0)
+            {
+                activeChapterIndex = 0;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (items[i].StartMs <= currentPosMs)
+                    {
+                        activeChapterIndex = i;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                activeChapterIndex = -1;
+            }
+            chapterFocusIndex = Math.Max(0, activeChapterIndex);
+
+            bool anyHours = false;
+            if (items != null)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (items[i].StartMs >= 3_600_000)
+                    {
+                        anyHours = true;
+                        break;
+                    }
+                }
+            }
+            int badgeW = anyHours ? 104 : 82;
+            int titleX = 12 + badgeW + 14;
+            int titleW = ContentWidth - titleX - 12;
+            int titleChars = Widgets.CharsPerLine(titleW, BodyFont - 1);
+
+            float y = 0;
+            if (items != null)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    VideoChapter ch = items[i];
+                    List<string> lines = Widgets.WrapLines(ch.Title ?? "", titleChars);
+                    int shownCount = Math.Min(2, Math.Max(1, lines.Count));
+                    string wrapped = lines.Count <= 2
+                        ? string.Join("\n", lines)
+                        : lines[0] + "\n" + lines[1] + "…";
+                    float textH = shownCount * (BodyFont - 1) * LineFactor;
+                    int rowH = Math.Max(54, (int)Math.Ceiling(textH) + 20);
+
+                    var row = Widgets.Rounded(Color.Transparent, ContentWidth, rowH, 12);
+                    row.Position = new Position(0, y);
+
+                    var badge = Widgets.Rounded(ChapterBadgeBg, badgeW, 32, 8);
+                    badge.Position = new Position(12, (rowH - 32) / 2);
+                    var timeLabel = Widgets.Bold(Widgets.Label(FormatChapterTime(ch.StartMs), MetaFont, ChapterBadgeText, badgeW, 32));
+                    timeLabel.HorizontalAlignment = HorizontalAlignment.Center;
+                    timeLabel.VerticalAlignment = VerticalAlignment.Center;
+                    badge.Add(timeLabel);
+                    row.Add(badge);
+
+                    var titleLabel = Widgets.Label(wrapped, BodyFont - 1, Theme.Text, titleW, rowH - 12);
+                    titleLabel.MultiLine = shownCount > 1;
+                    titleLabel.Ellipsis = true;
+                    titleLabel.VerticalAlignment = VerticalAlignment.Center;
+                    titleLabel.Position = new Position(titleX, 6);
+                    row.Add(titleLabel);
+
+                    chaptersView.Add(row);
+                    chapterEntries.Add(new ChapterEntry
+                    {
+                        Chapter = ch,
+                        Root = row,
+                        TimeBadge = badge,
+                        TimeLabel = timeLabel,
+                        TitleLabel = titleLabel,
+                        Top = 12 + y,
+                        Height = rowH,
+                    });
+                    y += rowH + 6;
+                }
+            }
+
+            chaptersView.SizeHeight = y;
+            chaptersView.Show();
+            total = 12 + y + 24;
+            content.SizeHeight = Math.Max(ViewportHeight, total);
+
+            if (scrollAnim != null)
+            {
+                scrollAnim.Stop();
+            }
+            if (chapterFocusIndex >= 0 && chapterFocusIndex < chapterEntries.Count)
+            {
+                ChapterEntry sel = chapterEntries[chapterFocusIndex];
+                float targetY = sel.Top - (ViewportHeight - sel.Height) / 2f;
+                scrollY = Math.Max(0, Math.Min(MaxScroll, targetY));
+            }
+            else
+            {
+                scrollY = 0;
+            }
+            content.PositionY = -scrollY;
+            PaintChapters();
+            Show();
+        }
+
+        private void ClearChapters()
+        {
+            foreach (ChapterEntry ce in chapterEntries)
+            {
+                chaptersView.Remove(ce.Root);
+                ce.Root.Dispose();
+            }
+            chapterEntries.Clear();
+            onSelectChapter = null;
+        }
+
+        private static string FormatChapterTime(long ms)
+        {
+            var t = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+            return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
+        }
+
+        private void PaintChapters()
+        {
+            for (int i = 0; i < chapterEntries.Count; i++)
+            {
+                ChapterEntry ce = chapterEntries[i];
+                bool focused = i == chapterFocusIndex;
+                bool active = i == activeChapterIndex;
+                ce.Root.BackgroundColor = focused ? Theme.CardInfoFocused
+                                        : active ? ChapterActiveRowBg
+                                        : Color.Transparent;
+                ce.TitleLabel.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
+                ce.TimeBadge.BackgroundColor = focused ? ChapterBadgeFocusedBg
+                                             : active ? ChapterBadgeActiveBg
+                                             : ChapterBadgeBg;
+                ce.TimeLabel.TextColor = focused ? Color.White : ChapterBadgeText;
+            }
+        }
+
+        private void RevealChapter(int direction)
+        {
+            if (chapterFocusIndex < 0 || chapterFocusIndex >= chapterEntries.Count)
+            {
+                return;
+            }
+            ChapterEntry ce = chapterEntries[chapterFocusIndex];
+            float top = ce.Top;
+            float bottom = ce.Top + ce.Height;
+            const float margin = 20;
+            if (bottom - top > ViewportHeight - 2 * margin)
+            {
+                scrollY = direction > 0 ? top - margin : bottom - ViewportHeight + margin;
+            }
+            else if (top - margin < scrollY)
+            {
+                scrollY = top - margin;
+            }
+            else if (bottom + margin > scrollY + ViewportHeight)
+            {
+                scrollY = bottom + margin - ViewportHeight;
+            }
+            scrollY = Math.Max(0, Math.Min(MaxScroll, scrollY));
+            scrollAnim = Widgets.Slide(content, 0, -scrollY, scrollAnim, 160);
+        }
+
         public void ClosePanel()
         {
             CloseEntry();
@@ -302,6 +509,7 @@ namespace ForgeTube.Ui
                 scrollAnim = null;
             }
             ClearEntries();
+            ClearChapters();
         }
 
         protected override void Dispose(DisposeTypes type)
@@ -904,6 +1112,37 @@ namespace ForgeTube.Ui
                 {
                     scrollY = Math.Max(0, scrollY - 260);
                     scrollAnim = Widgets.Slide(content, 0, -scrollY, scrollAnim, 160);
+                }
+                return true;
+            }
+            if (mode == Mode.Chapters)
+            {
+                switch (key)
+                {
+                    case "Up":
+                        if (chapterFocusIndex > 0)
+                        {
+                            chapterFocusIndex--;
+                            PaintChapters();
+                            RevealChapter(-1);
+                        }
+                        break;
+                    case "Down":
+                        if (chapterFocusIndex < chapterEntries.Count - 1)
+                        {
+                            chapterFocusIndex++;
+                            PaintChapters();
+                            RevealChapter(+1);
+                        }
+                        break;
+                    case "Return":
+                        if (chapterFocusIndex >= 0 && chapterFocusIndex < chapterEntries.Count)
+                        {
+                            long targetMs = chapterEntries[chapterFocusIndex].Chapter.StartMs;
+                            onSelectChapter?.Invoke(targetMs);
+                            return false;
+                        }
+                        break;
                 }
                 return true;
             }

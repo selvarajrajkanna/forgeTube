@@ -28,6 +28,12 @@ namespace ForgeTube.Data
         public bool Done;   // skipped once (or passed): never re-triggered
     }
 
+    public class VideoChapter
+    {
+        public long StartMs;
+        public string Title = "";
+    }
+
     // One entry of the quality panel: the format a height cap selects.
     public class VideoQuality
     {
@@ -80,6 +86,7 @@ namespace ForgeTube.Data
         public string ChannelId = "", Channel = "", ChannelAvatar = "", Subscribers = "", Date = "";
         public string LikeCount = "";              // display count ("12K"), empty when unavailable
         public int Subscribed = -1;                // 1 / 0 / -1 unknown
+        public List<VideoChapter> Chapters = new List<VideoChapter>();
         public string Error;
     }
 
@@ -245,16 +252,233 @@ namespace ForgeTube.Data
         {
             return RunScoped(scope, () => ParseNative(
                 NativeCore.YtDetails(videoId),
-                root => new VideoDetails
+                root =>
                 {
-                    ChannelId = Json.Str(root, "channelId"), Channel = Json.Str(root, "channel"),
-                    ChannelAvatar = Json.Str(root, "channelAvatar"), Subscribers = Json.Str(root, "subscribers"),
-                    Date = Json.Str(root, "date"), LikeCount = Json.Str(root, "likeCount"),
-                    Subscribed = (int)Json.Long(root, "subscribed", -1), Error = Json.Str(root, "error", null),
+                    var d = new VideoDetails
+                    {
+                        ChannelId = Json.Str(root, "channelId"), Channel = Json.Str(root, "channel"),
+                        ChannelAvatar = Json.Str(root, "channelAvatar"), Subscribers = Json.Str(root, "subscribers"),
+                        Date = Json.Str(root, "date"), LikeCount = Json.Str(root, "likeCount"),
+                        Subscribed = (int)Json.Long(root, "subscribed", -1), Error = Json.Str(root, "error", null),
+                    };
+                    if (Json.TryArr(root, "chapters", out JsonElement chArr))
+                    {
+                        foreach (JsonElement o in chArr.EnumerateArray())
+                        {
+                            long startMs = Json.Long(o, "startMs", -1);
+                            string title = Json.Str(o, "title").Trim();
+                            if (startMs >= 0 && title.Length > 0)
+                            {
+                                d.Chapters.Add(new VideoChapter { StartMs = startMs, Title = title });
+                            }
+                        }
+                        d.Chapters.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+                    }
+                    return d;
                 },
                 err => new VideoDetails { Error = err }),
                 () => new VideoDetails { Error = "cancelled" });
         }
+
+        // Fallback parser for creator-written timestamp lines in video descriptions (e.g. "0:00 Intro", "Intro - 1:23:45").
+        public static List<VideoChapter> ParseDescriptionChapters(string description, long durationMs = 0)
+        {
+            var result = new List<VideoChapter>();
+            if (string.IsNullOrWhiteSpace(description))
+            {
+                return result;
+            }
+            foreach (string rawLine in description.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (line.Length < 4 || line.Length > 300)
+                {
+                    continue;
+                }
+                if (TryExtractChapterLine(line, out long startMs, out string title))
+                {
+                    if (durationMs > 0 && startMs >= durationMs)
+                    {
+                        continue;
+                    }
+                    if (title.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                        title.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    result.Add(new VideoChapter { StartMs = startMs, Title = title });
+                }
+            }
+            result.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+            int write = 0;
+            for (int i = 0; i < result.Count; i++)
+            {
+                if (write == 0 || result[i].StartMs != result[write - 1].StartMs)
+                {
+                    result[write++] = result[i];
+                }
+            }
+            if (write < result.Count)
+            {
+                result.RemoveRange(write, result.Count - write);
+            }
+            if (result.Count < 2)
+            {
+                result.Clear();
+            }
+            return result;
+        }
+
+        private static bool TryExtractChapterLine(string line, out long startMs, out string title)
+        {
+            startMs = 0;
+            title = "";
+            string s = StripLeadingListPrefix(line);
+            if (TryParseLeadingTimestamp(s, out startMs, out int afterTs))
+            {
+                title = CleanChapterTitle(s.Substring(afterTs));
+                return title.Length > 0;
+            }
+            if (TryParseTrailingTimestamp(s, out startMs, out int beforeTs))
+            {
+                title = CleanChapterTitle(s.Substring(0, beforeTs));
+                return title.Length > 0;
+            }
+            return false;
+        }
+
+        private static string StripLeadingListPrefix(string line)
+        {
+            int i = 0;
+            while (i < line.Length && char.IsWhiteSpace(line[i])) i++;
+            if (i < line.Length && (line[i] == '-' || line[i] == '*' || line[i] == '•' ||
+                                    line[i] == '–' || line[i] == '—' || line[i] == '▸' || line[i] == '►'))
+            {
+                int j = i + 1;
+                while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
+                return line.Substring(j);
+            }
+            int d = i;
+            while (d < line.Length && char.IsDigit(line[d]) && d - i < 3) d++;
+            if (d > i && d < line.Length && (line[d] == '.' || line[d] == ')'))
+            {
+                int j = d + 1;
+                while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
+                if (TryParseLeadingTimestamp(line.Substring(j), out _, out _))
+                {
+                    return line.Substring(j);
+                }
+            }
+            return line.Substring(i);
+        }
+
+        private static bool TryParseLeadingTimestamp(string s, out long ms, out int nextIndex)
+        {
+            ms = 0;
+            nextIndex = 0;
+            if (s.Length < 4) return false;
+            int start = 0;
+            char close = '\0';
+            if (s[0] == '[') { start = 1; close = ']'; }
+            else if (s[0] == '(') { start = 1; close = ')'; }
+
+            int end = start;
+            while (end < s.Length && (char.IsDigit(s[end]) || (s[end] == ':' && end + 1 < s.Length && char.IsDigit(s[end + 1]))))
+            {
+                end++;
+            }
+            if (end == start) return false;
+            if (!TryParseTimestampToken(s.AsSpan(start, end - start), out ms)) return false;
+
+            if (close != '\0')
+            {
+                if (end >= s.Length || s[end] != close) return false;
+                end++;
+            }
+            if (end < s.Length && char.IsLetterOrDigit(s[end])) return false;
+            nextIndex = end;
+            return true;
+        }
+
+        private static bool TryParseTrailingTimestamp(string s, out long ms, out int startIndex)
+        {
+            ms = 0;
+            startIndex = 0;
+            int end = s.Length;
+            while (end > 0 && char.IsWhiteSpace(s[end - 1])) end--;
+            if (end < 4) return false;
+
+            char open = '\0';
+            int tokEnd = end;
+            if (s[end - 1] == ']') { open = '['; tokEnd--; }
+            else if (s[end - 1] == ')') { open = '('; tokEnd--; }
+
+            int tokStart = tokEnd;
+            while (tokStart > 0 && (char.IsDigit(s[tokStart - 1]) || s[tokStart - 1] == ':')) tokStart--;
+            if (tokStart == tokEnd) return false;
+            if (!TryParseTimestampToken(s.AsSpan(tokStart, tokEnd - tokStart), out ms)) return false;
+
+            if (open != '\0')
+            {
+                if (tokStart == 0 || s[tokStart - 1] != open) return false;
+                tokStart--;
+            }
+            if (tokStart > 0 && char.IsLetterOrDigit(s[tokStart - 1])) return false;
+            startIndex = tokStart;
+            return true;
+        }
+
+        private static bool TryParseTimestampToken(ReadOnlySpan<char> tok, out long ms)
+        {
+            ms = 0;
+            int p0 = 0, p1 = 0, p2 = 0, count = 0;
+            int i = 0;
+            while (i <= tok.Length)
+            {
+                if (count >= 3) return false;
+                int colon = tok.Slice(i).IndexOf(':');
+                ReadOnlySpan<char> seg = colon < 0 ? tok.Slice(i) : tok.Slice(i, colon);
+                if (seg.Length == 0 || seg.Length > 3) return false;
+                if (count > 0 && seg.Length != 2) return false;
+                int v = 0;
+                for (int k = 0; k < seg.Length; k++)
+                {
+                    if (!char.IsDigit(seg[k])) return false;
+                    v = v * 10 + (seg[k] - '0');
+                }
+                if (count == 0) p0 = v;
+                else if (count == 1) p1 = v;
+                else p2 = v;
+                count++;
+                if (colon < 0) break;
+                i += colon + 1;
+            }
+            if (count == 2)
+            {
+                if (p0 < 0 || p0 > 240 || p1 < 0 || p1 >= 60) return false;
+                ms = (p0 * 60L + p1) * 1000L;
+                return true;
+            }
+            if (count == 3)
+            {
+                if (p0 < 0 || p0 > 99 || p1 < 0 || p1 >= 60 || p2 < 0 || p2 >= 60) return false;
+                ms = (p0 * 3600L + p1 * 60L + p2) * 1000L;
+                return true;
+            }
+            return false;
+        }
+
+        private static string CleanChapterTitle(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            int a = 0, b = raw.Length - 1;
+            while (a <= b && IsTitleSeparator(raw[a])) a++;
+            while (b >= a && IsTitleSeparator(raw[b])) b--;
+            return a <= b ? raw.Substring(a, b - a + 1).Trim() : "";
+        }
+
+        private static bool IsTitleSeparator(char c) =>
+            char.IsWhiteSpace(c) || c == '-' || c == '–' || c == '—' || c == ':' || c == '|' || c == '•';
 
         public static Task<string> Subscribe(string channelId, bool subscribe, AsyncScope scope = null) =>
             RunScoped(scope, () => ParseNative(NativeCore.YtSubscribe(channelId, subscribe), root => Json.Str(root, "error", null), err => err),
