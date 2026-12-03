@@ -3,5 +3,5 @@
 FROM debian:bookworm
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends g++-arm-linux-gnueabi g++-i686-linux-gnu g++ cmake make file \
+ && apt-get install -y --no-install-recommends g++-arm-linux-gnueabi g++-i686-linux-gnu g++ cmake make file python3 \
  && rm -rf /var/lib/apt/lists/*
