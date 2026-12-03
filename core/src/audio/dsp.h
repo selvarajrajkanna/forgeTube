@@ -69,9 +69,9 @@ struct PcmFrame {
 };
 
 // High-precision floating-point decode, polyphase sinc resampling (44.1 -> 48 kHz), linear
-// loudness/ITU-R BS.1770-4 true-peak auto-headroom scaling, Wannamaker 16-bit noise shaping,
-// and fixed-20 ms PCM output pipeline. Keeps the source waveform strictly linear without dynamic
-// compression, EQ coloration, or TV DSP effects.
+// loudness + ITU-R BS.1770-5 parabolic true-peak auto-headroom scaling, ADAA2 soft-peak guard,
+// ISO 226:2023 48 kHz psychoacoustic noise shaping, and fixed-20 ms PCM output pipeline.
+// Keeps the source waveform strictly linear without dynamic compression, EQ coloration, or TV DSP effects.
 class Pipeline {
 public:
     Pipeline();
