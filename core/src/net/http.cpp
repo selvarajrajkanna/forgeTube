@@ -11,8 +11,6 @@
 #include <sys/auxv.h>
 #endif
 
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
@@ -55,7 +53,7 @@ std::string tls_error(int rc) {
     return buf;
 }
 
-// Mirrors Mbed TLS 3.6's aesce.c compile-time + Linux runtime ARMv8 Crypto Extension check.
+// Mirrors Mbed TLS 4.1's aesce.c compile-time + Linux runtime ARMv8 Crypto Extension check.
 bool hw_aes_ce_active() {
     static const bool active = []() -> bool {
 #if defined(MBEDTLS_AESCE_C) && defined(__linux__)
@@ -129,29 +127,22 @@ TlsStatusTracker& tls_status_tracker() {
     return *tracker;
 }
 
-// Process-wide TLS configuration: CA chain, RNG and client defaults are shared by all connections.
+// Process-wide TLS configuration: CA chain, PSA RNG and client defaults are shared by all connections.
 struct TlsContext {
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context drbg;
     mbedtls_x509_crt ca;
     mbedtls_ssl_config conf;
     bool ok = false;
 
     TlsContext() {
-        psa_crypto_init();
-        mbedtls_entropy_init(&entropy);
-        mbedtls_ctr_drbg_init(&drbg);
-        mbedtls_x509_crt_init(&ca);
-        mbedtls_ssl_config_init(&conf);
-        const char* pers = "forgetube";
-        int rc = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
-                                       reinterpret_cast<const unsigned char*>(pers), strlen(pers));
-        if (rc != 0) {
-            OLOG("tls: drbg seed failed: %s", tls_error(rc).c_str());
+        const psa_status_t psa_rc = psa_crypto_init();
+        if (psa_rc != PSA_SUCCESS) {
+            OLOG("tls: psa_crypto_init failed: %d", static_cast<int>(psa_rc));
             return;
         }
-        rc = mbedtls_x509_crt_parse(&ca, reinterpret_cast<const unsigned char*>(omega_cacert_pem),
-                                    strlen(omega_cacert_pem) + 1);
+        mbedtls_x509_crt_init(&ca);
+        mbedtls_ssl_config_init(&conf);
+        int rc = mbedtls_x509_crt_parse(&ca, reinterpret_cast<const unsigned char*>(omega_cacert_pem),
+                                        strlen(omega_cacert_pem) + 1);
         if (rc < 0) {
             OLOG("tls: CA bundle parse failed: %s", tls_error(rc).c_str());
             return;
@@ -160,7 +151,7 @@ struct TlsContext {
         mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT);
 #if defined(__arm__) || defined(__aarch64__)
-        // With -mfpu=crypto-neon-fp-armv8, Mbed TLS 3.6 compiles hardware AES-CE + PMULL (aesce.c) and
+        // With -mfpu=crypto-neon-fp-armv8, Mbed TLS 4.1 compiles hardware AES-CE + PMULL (aesce.c) and
         // hardware SHA-256, but NOT hardware SHA-384/512. Prefer 10-round AES-128-GCM-SHA256 ahead of
         // Mbed TLS's default 14-round AES-256-GCM-SHA384 so both AEAD and transcript hashes stay in silicon.
         static constexpr int kArmHwCryptoCiphersuites[] = {
@@ -181,7 +172,6 @@ struct TlsContext {
 #endif
         mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         mbedtls_ssl_conf_ca_chain(&conf, &ca, nullptr);
-        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
         ok = true;
     }
 };

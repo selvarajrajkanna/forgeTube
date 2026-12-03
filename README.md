@@ -114,7 +114,7 @@ Instead of letting a compressed stream hit unknown TV post-processing or dynamic
 | Layer | Technology | What It Owns |
 | --- | --- | --- |
 | **UI Shell** (`app/ForgeTube`) | C# / .NET 8 (`net8.0-tizen10.0`, API 10.0, `TieredPGO=false`, non-concurrent GC) | Native `Tizen.NUI` screens, GPU shaders, remote focus, BlueZ / IME bindings, binary FFI / `delegate* unmanaged` P/Invoke, settings, and `.tpk` packaging. |
-| **Media & DSP Core** (`core`) | C++20 (`libomegacore.so`, Cortex-A72 `-march=armv8-a+crc -mthumb -O3` + LTO + ARMv8 Crypto/CRC32/NEON) | InnerTube client (`yyjson` arena parser), Mbed TLS 3.6.8 HW AES-GCM + self-validated QuickJS-ng EJS solver, zero-copy MP4/WebM demuxers, planar NEON Opus/FAAD2 DSP pipeline, SponsorBlock, and `libesplusplayer.so` integration. |
+| **Media & DSP Core** (`core`) | C++20 (`libomegacore.so`, Cortex-A72 `-march=armv8-a+crc -mthumb -O3` + LTO + ARMv8 Crypto/CRC32/NEON) | InnerTube client (`yyjson` arena parser), Mbed TLS 4.1.2 HW AES-GCM + self-validated QuickJS-ng EJS solver, zero-copy MP4/WebM demuxers, planar NEON Opus/FAAD2 DSP pipeline, SponsorBlock, and `libesplusplayer.so` integration. |
 
 Key engineering optimizations baked across both layers:
 
@@ -206,6 +206,6 @@ For local development, run `scripts/fetch-deps.sh` once, then build the C++20 co
 **forgetube** is free software licensed under the [GNU GPL v3](LICENSE).
 
 - Originally forked from [IIyn/omegatube](https://github.com/IIyn/omegatube).
-- Built on the work of [SmartTube](https://github.com/yuliskov/SmartTube), [ytps5-sponsorblock](https://github.com/animatian112/ytps5-sponsorblock), [SponsorBlock](https://sponsor.ajay.app), [Opus](https://opus-codec.org/), [FAAD2](https://github.com/knik0/faad2), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [yyjson](https://github.com/ibireme/yyjson), [zlib](https://zlib.net/), [QuickJS-ng](https://github.com/quickjs-ng/quickjs), and [yt-dlp EJS](https://github.com/yt-dlp/ejs). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and licenses.
+- Built on the work of [SmartTube](https://github.com/yuliskov/SmartTube), [ytps5-sponsorblock](https://github.com/animatian112/ytps5-sponsorblock), [SponsorBlock](https://sponsor.ajay.app), [Opus](https://opus-codec.org/), [FAAD2](https://github.com/FreewareAdvancedAudio/faad2), [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [yyjson](https://github.com/ibireme/yyjson), [zlib](https://zlib.net/), [QuickJS-ng](https://github.com/quickjs-ng/quickjs), and [yt-dlp EJS](https://github.com/yt-dlp/ejs). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and licenses.
 
 YouTube is a trademark of Google LLC. **forgetube** is an independent project and is not affiliated with Google, YouTube, or Samsung.

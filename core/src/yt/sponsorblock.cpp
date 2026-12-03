@@ -1,6 +1,6 @@
 #include "yt/sponsorblock.h"
 
-#include <mbedtls/sha256.h>
+#include <psa/crypto.h>
 
 #include <nlohmann/json.hpp>
 
@@ -16,8 +16,14 @@ constexpr const char* kCategories =
     "%22music_offtopic%22,%22filler%22%5D";
 
 std::string sha256_hex(const std::string& s) {
-    unsigned char digest[32];
-    mbedtls_sha256(reinterpret_cast<const unsigned char*>(s.data()), s.size(), digest, 0);
+    unsigned char digest[32]{};
+    size_t digest_len = 0;
+    if (psa_crypto_init() != PSA_SUCCESS ||
+        psa_hash_compute(PSA_ALG_SHA_256, reinterpret_cast<const unsigned char*>(s.data()), s.size(), digest,
+                         sizeof(digest), &digest_len) != PSA_SUCCESS ||
+        digest_len != sizeof(digest)) {
+        return {};
+    }
     static const char* hex = "0123456789abcdef";
     std::string out;
     for (unsigned char b : digest) {

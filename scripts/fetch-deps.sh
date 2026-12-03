@@ -3,12 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MBEDTLS_VERSION=3.6.8
+MBEDTLS_VERSION=4.1.2
 JSON_VERSION=3.12.0
 QUICKJS_VERSION=0.18.0
 EJS_VERSION=0.8.0
 ZLIB_VERSION=1.4
-YYJSON_VERSION=0.11.1
+YYJSON_VERSION=0.12.0
 OPUS_VERSION=1.6.1
 FAAD2_VERSION=2.11.4
 DEPS=build/deps
@@ -84,7 +84,7 @@ extract_tar \
   "$DEPS/opus-$OPUS_VERSION"
 
 extract_tar \
-  "https://github.com/knik0/faad2/archive/refs/tags/$FAAD2_VERSION.tar.gz" \
+  "https://github.com/FreewareAdvancedAudio/faad2/archive/refs/tags/$FAAD2_VERSION.tar.gz" \
   "-xz" \
   "$DEPS/faad2-$FAAD2_VERSION"
 
