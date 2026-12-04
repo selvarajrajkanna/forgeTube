@@ -2375,7 +2375,7 @@ std::vector<std::string> parse_codec_list(const std::string& list) {
 }
 
 bool is_playable_audio(const VideoInfo& info, const Format& f) {
-    if (!f.is_audio() || f.audio_channels > 2) return false;
+    if (!f.is_audio() || f.audio_channels > 8) return false;
     if (f.mime == "audio/mp4" && f.codecs.compare(0, 4, "mp4a") == 0) return true;
     if (!info.is_live && f.mime == "audio/webm" && f.codecs == "opus") return true;
     return false;
@@ -2431,6 +2431,10 @@ std::vector<const Format*> rank_audios(const VideoInfo& info, const std::string&
         return (f->bitrate * weight) / 100;
     };
     std::stable_sort(out.begin(), out.end(), [&](const Format* a, const Format* b) {
+        // Prefer native mono/stereo over downmixed multi-channel so 2.0 streams keep native mastering & bitrate.
+        const bool a_stereo = (a->audio_channels <= 2);
+        const bool b_stereo = (b->audio_channels <= 2);
+        if (a_stereo != b_stereo) return a_stereo > b_stereo;
         int64_t ea = effective_audio_bitrate(a), eb = effective_audio_bitrate(b);
         if (ea != eb) return ea > eb;
         bool a_opus = (a->codecs == "opus");

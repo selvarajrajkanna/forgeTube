@@ -1,6 +1,7 @@
 #include "audio/dsp.h"
 
 #include <opus.h>
+#include <opus_multistream.h>
 #include <neaacdec.h>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -1468,6 +1469,121 @@ private:
     int logged_state_ = -1;
 };
 
+// ITU-R BS.775-3 float32 multi-channel -> stereo downmix (LFE omitted per Recommendation Annex 1).
+// Uses NEON vld3q+vuzpq (5.1) and vld4q+vuzpq (7.1) for 4 frames/iter with ~10-12 live Q-regs.
+void downmix_to_stereo(const float* __restrict src, size_t frames, int ch, bool vorbis_order, float* __restrict dst) {
+    constexpr float kInvSqrt2 = 0.7071067811865475f;  // -3.01 dB (Center & 5.1 surrounds)
+    constexpr float kHalf = 0.5f;                     // -6.02 dB each for 7.1 SL+RL (0.5^2 + 0.5^2 == 0.5)
+    size_t i = 0;
+
+    if (ch == 6) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t k_v = vdupq_n_f32(kInvSqrt2);
+        for (; i + 4 <= frames; i += 4) {
+            const float* s = src + i * 6;
+            const float32x4x3_t a = vld3q_f32(s);
+            const float32x4x3_t b = vld3q_f32(s + 12);
+            const float32x4x2_t p0 = vuzpq_f32(a.val[0], b.val[0]);
+            const float32x4x2_t p1 = vuzpq_f32(a.val[1], b.val[1]);
+            const float32x4x2_t p2 = vuzpq_f32(a.val[2], b.val[2]);
+            // Vorbis 5.1: (FL,C,FR,RL,RR,LFE) -> p0=(FL,RL), p1=(C,RR), p2=(FR,LFE)
+            // MPEG   5.1: (C,FL,FR,RL,RR,LFE) -> p0=(C,RL), p1=(FL,RR), p2=(FR,LFE)
+            const float32x4_t fl = vorbis_order ? p0.val[0] : p1.val[0];
+            const float32x4_t c = vorbis_order ? p1.val[0] : p0.val[0];
+            const float32x4_t fr = p2.val[0];
+            const float32x4_t rl = p0.val[1];
+            const float32x4_t rr = p1.val[1];
+            const float32x4_t c_att = vmulq_f32(c, k_v);
+            float32x4x2_t out;
+            out.val[0] = neon_fma(vaddq_f32(fl, c_att), rl, k_v);
+            out.val[1] = neon_fma(vaddq_f32(fr, c_att), rr, k_v);
+            vst2q_f32(dst + 2 * i, out);
+        }
+#endif
+        for (; i < frames; ++i) {
+            const float* s = src + i * 6;
+            const float fl = vorbis_order ? s[0] : s[1];
+            const float c = (vorbis_order ? s[1] : s[0]) * kInvSqrt2;
+            const float fr = s[2];
+            dst[2 * i] = fl + c + s[3] * kInvSqrt2;
+            dst[2 * i + 1] = fr + c + s[4] * kInvSqrt2;
+        }
+        return;
+    }
+
+    if (ch == 8) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const float32x4_t k_v = vdupq_n_f32(kInvSqrt2);
+        const float32x4_t h_v = vdupq_n_f32(kHalf);
+        for (; i + 4 <= frames; i += 4) {
+            const float* s = src + i * 8;
+            const float32x4x4_t a = vld4q_f32(s);
+            const float32x4x4_t b = vld4q_f32(s + 16);
+            const float32x4x2_t p0 = vuzpq_f32(a.val[0], b.val[0]);
+            const float32x4x2_t p1 = vuzpq_f32(a.val[1], b.val[1]);
+            const float32x4x2_t p2 = vuzpq_f32(a.val[2], b.val[2]);
+            const float32x4x2_t p3 = vuzpq_f32(a.val[3], b.val[3]);
+            // Vorbis 7.1: (FL,C,FR,SL,SR,RL,RR,LFE) -> p0=(FL,SR), p1=(C,RL), p2=(FR,RR), p3=(SL,LFE)
+            // MPEG   7.1: (C,FL,FR,SL,SR,RL,RR,LFE) -> p0=(C,SR), p1=(FL,RL), p2=(FR,RR), p3=(SL,LFE)
+            const float32x4_t fl = vorbis_order ? p0.val[0] : p1.val[0];
+            const float32x4_t c = vorbis_order ? p1.val[0] : p0.val[0];
+            const float32x4_t fr = p2.val[0];
+            const float32x4_t sl = p3.val[0];
+            const float32x4_t sr = p0.val[1];
+            const float32x4_t rl = p1.val[1];
+            const float32x4_t rr = p2.val[1];
+            const float32x4_t c_att = vmulq_f32(c, k_v);
+            float32x4x2_t out;
+            out.val[0] = neon_fma(vaddq_f32(fl, c_att), vaddq_f32(sl, rl), h_v);
+            out.val[1] = neon_fma(vaddq_f32(fr, c_att), vaddq_f32(sr, rr), h_v);
+            vst2q_f32(dst + 2 * i, out);
+        }
+#endif
+        for (; i < frames; ++i) {
+            const float* s = src + i * 8;
+            const float fl = vorbis_order ? s[0] : s[1];
+            const float c = (vorbis_order ? s[1] : s[0]) * kInvSqrt2;
+            const float fr = s[2];
+            dst[2 * i] = fl + c + (s[3] + s[5]) * kHalf;
+            dst[2 * i + 1] = fr + c + (s[4] + s[6]) * kHalf;
+        }
+        return;
+    }
+
+    const size_t stride = static_cast<size_t>(ch);
+    for (i = 0; i < frames; ++i) {
+        const float* s = src + i * stride;
+        if (ch == 3) {
+            const float fl = vorbis_order ? s[0] : s[1];
+            const float c = (vorbis_order ? s[1] : s[0]) * kInvSqrt2;
+            dst[2 * i] = fl + c;
+            dst[2 * i + 1] = s[2] + c;
+        } else if (ch == 4) {
+            if (vorbis_order) {
+                dst[2 * i] = s[0] + s[2] * kInvSqrt2;
+                dst[2 * i + 1] = s[1] + s[3] * kInvSqrt2;
+            } else {
+                const float c = s[0] * kInvSqrt2 + s[3] * kHalf;
+                dst[2 * i] = s[1] + c;
+                dst[2 * i + 1] = s[2] + c;
+            }
+        } else if (ch == 5) {
+            const float fl = vorbis_order ? s[0] : s[1];
+            const float c = (vorbis_order ? s[1] : s[0]) * kInvSqrt2;
+            dst[2 * i] = fl + c + s[3] * kInvSqrt2;
+            dst[2 * i + 1] = s[2] + c + s[4] * kInvSqrt2;
+        } else if (ch == 7) {
+            const float fl = vorbis_order ? s[0] : s[1];
+            const float c = (vorbis_order ? s[1] : s[0]) * kInvSqrt2 + s[5] * kHalf;
+            dst[2 * i] = fl + c + s[3] * kInvSqrt2;
+            dst[2 * i + 1] = s[2] + c + s[4] * kInvSqrt2;
+        } else {
+            dst[2 * i] = s[0];
+            dst[2 * i + 1] = s[1];
+        }
+    }
+}
+
 }  // namespace
 
 struct Pipeline::Impl {
@@ -1486,6 +1602,7 @@ struct Pipeline::Impl {
 
     // Decoders (at most one active)
     OpusDecoder* opus = nullptr;
+    OpusMSDecoder* opus_ms = nullptr;
     int opus_channels = 2;
     int opus_pre_skip_left = 0;
     bool opus_is_swb = false;
@@ -1535,6 +1652,10 @@ struct Pipeline::Impl {
         if (opus) {
             opus_decoder_destroy(opus);
             opus = nullptr;
+        }
+        if (opus_ms) {
+            opus_multistream_decoder_destroy(opus_ms);
+            opus_ms = nullptr;
         }
         if (aac) {
             NeAACDecClose(aac);
@@ -2076,32 +2197,76 @@ bool Pipeline::init(const media::TrackInfo& track, bool has_loudness_db, double 
         int ch = track.channels > 0 ? static_cast<int>(track.channels) : 2;
         int gain_q8 = 0;
         int opus_pre_skip = 0;
+        int mapping_family = 0;
+        int ms_streams = 0;
+        int ms_coupled = 0;
+        std::array<unsigned char, 8> ms_mapping{};
+        bool have_ms_header = false;
         if (track.codec_data.size() >= 19 && std::memcmp(track.codec_data.data(), "OpusHead", 8) == 0) {
             ch = static_cast<int>(track.codec_data[9]);
             opus_pre_skip = static_cast<int>(le16(track.codec_data.data() + 10));
             gain_q8 = static_cast<int>(sle16(track.codec_data.data() + 16));
+            mapping_family = static_cast<int>(track.codec_data[18]);
+            if (mapping_family == 1 && ch >= 1 && ch <= 8 &&
+                track.codec_data.size() >= static_cast<size_t>(21 + ch)) {
+                ms_streams = static_cast<int>(track.codec_data[19]);
+                ms_coupled = static_cast<int>(track.codec_data[20]);
+                std::memcpy(ms_mapping.data(), track.codec_data.data() + 21, static_cast<size_t>(ch));
+                have_ms_header = (ms_streams > 0 && ms_coupled >= 0 && ms_coupled <= ms_streams);
+            }
         }
-        if (ch < 1 || ch > 2) {
+        if (ch < 1 || ch > 8) {
             OLOG("audio dsp: unsupported Opus channel count (%d)", ch);
             return false;
         }
         impl_->opus_pre_skip_left = opus_pre_skip;
         impl_->opus_channels = ch;
         int err = OPUS_OK;
-        impl_->opus = opus_decoder_create(kTargetRate, ch, &err);
-        if (!impl_->opus || err != OPUS_OK) {
-            OLOG("audio dsp: opus_decoder_create failed (%d)", err);
-            return false;
-        }
-        // Disable CELT intensity-stereo 180-deg HF phase inversion so L+R remain phase-coherent
-        // when fed into TV speakers or HDMI ARC soundbar center/surround upmixers.
+        if (ch <= 2 && mapping_family == 0) {
+            impl_->opus = opus_decoder_create(kTargetRate, ch, &err);
+            if (!impl_->opus || err != OPUS_OK) {
+                OLOG("audio dsp: opus_decoder_create failed (%d)", err);
+                return false;
+            }
+            // Disable CELT intensity-stereo 180-deg HF phase inversion so L+R remain phase-coherent
+            // when fed into TV speakers or HDMI ARC soundbar center/surround upmixers.
 #ifdef OPUS_SET_PHASE_INVERSION_DISABLED
-        opus_decoder_ctl(impl_->opus, OPUS_SET_PHASE_INVERSION_DISABLED(1));
+            opus_decoder_ctl(impl_->opus, OPUS_SET_PHASE_INVERSION_DISABLED(1));
 #endif
-        if (gain_q8 != 0) {
-            opus_decoder_ctl(impl_->opus, OPUS_SET_GAIN(static_cast<opus_int32>(gain_q8)));
+            if (gain_q8 != 0) {
+                opus_decoder_ctl(impl_->opus, OPUS_SET_GAIN(static_cast<opus_int32>(gain_q8)));
+            }
+        } else {
+            if (!have_ms_header) {
+                // Default RFC 7845 Vorbis mapping if a container omitted the multistream table.
+                if (ch == 6) {
+                    ms_streams = 4;
+                    ms_coupled = 2;
+                    ms_mapping = {0, 4, 1, 2, 3, 5, 0, 0};
+                } else if (ch == 8) {
+                    ms_streams = 5;
+                    ms_coupled = 3;
+                    ms_mapping = {0, 6, 1, 2, 3, 4, 5, 7};
+                } else {
+                    OLOG("audio dsp: Opus %dch missing RFC 7845 channel mapping", ch);
+                    return false;
+                }
+            }
+            impl_->opus_ms =
+                opus_multistream_decoder_create(kTargetRate, ch, ms_streams, ms_coupled, ms_mapping.data(), &err);
+            if (!impl_->opus_ms || err != OPUS_OK) {
+                OLOG("audio dsp: opus_multistream_decoder_create (%dch) failed (%d)", ch, err);
+                return false;
+            }
+#ifdef OPUS_SET_PHASE_INVERSION_DISABLED
+            opus_multistream_decoder_ctl(impl_->opus_ms, OPUS_SET_PHASE_INVERSION_DISABLED(1));
+#endif
+            if (gain_q8 != 0) {
+                opus_multistream_decoder_ctl(impl_->opus_ms, OPUS_SET_GAIN(static_cast<opus_int32>(gain_q8)));
+            }
+            OLOG("audio dsp: Opus %dch multistream active (NEON BS.775 -> stereo)", ch);
         }
-        impl_->opus_buf.resize(static_cast<size_t>(5760) * ch);
+        impl_->opus_buf.resize(static_cast<size_t>(5760) * static_cast<size_t>(ch));
         impl_->resampler.configure(kTargetRate);
     } else if (track.codec == media::Codec::AAC) {
         if (track.codec_data.empty()) {
@@ -2155,6 +2320,10 @@ void Pipeline::reset() {
         opus_decoder_ctl(impl_->opus, OPUS_RESET_STATE);
         impl_->opus_pre_skip_left = 0;  // post-seek priming skips MDCT warmup window cleanly via pts threshold
     }
+    if (impl_->opus_ms) {
+        opus_multistream_decoder_ctl(impl_->opus_ms, OPUS_RESET_STATE);
+        impl_->opus_pre_skip_left = 0;
+    }
     if (impl_->aac) {
         NeAACDecPostSeekReset(impl_->aac, -1);
     }
@@ -2181,20 +2350,26 @@ bool Pipeline::process(const uint8_t* data, size_t size, int64_t pts_ms, bool em
     size_t decoded_frames = 0;
     int dec_ch = 2;
 
-    if (impl_->opus) {
-        const int n = opus_decode_float(impl_->opus, data, static_cast<opus_int32>(size), impl_->opus_buf.data(), 5760, 0);
+    if (impl_->opus || impl_->opus_ms) {
+        const int n =
+            impl_->opus
+                ? opus_decode_float(impl_->opus, data, static_cast<opus_int32>(size), impl_->opus_buf.data(), 5760, 0)
+                : opus_multistream_decode_float(impl_->opus_ms, data, static_cast<opus_int32>(size),
+                                                impl_->opus_buf.data(), 5760, 0);
         if (n < 0) {
             OLOG("audio dsp: opus decode error %d", n);
             return impl_->frames_decoded > 0;
         }
         opus_int32 bw = OPUS_BANDWIDTH_FULLBAND;
-        if (opus_decoder_ctl(impl_->opus, OPUS_GET_BANDWIDTH(&bw)) == OPUS_OK) {
+        const int bw_rc = impl_->opus ? opus_decoder_ctl(impl_->opus, OPUS_GET_BANDWIDTH(&bw))
+                                      : opus_multistream_decoder_ctl(impl_->opus_ms, OPUS_GET_BANDWIDTH(&bw));
+        if (bw_rc == OPUS_OK) {
             impl_->opus_is_swb = (bw == OPUS_BANDWIDTH_SUPERWIDEBAND);
         }
         int skip = std::min(n, impl_->opus_pre_skip_left);
         impl_->opus_pre_skip_left -= skip;
         decoded_frames = static_cast<size_t>(n - skip);
-        decoded_ptr = impl_->opus_buf.data() + static_cast<size_t>(skip) * impl_->opus_channels;
+        decoded_ptr = impl_->opus_buf.data() + static_cast<size_t>(skip) * static_cast<size_t>(impl_->opus_channels);
         dec_ch = impl_->opus_channels;
     } else if (impl_->aac) {
         NeAACDecFrameInfo fi{};
@@ -2261,10 +2436,8 @@ bool Pipeline::process(const uint8_t* data, size_t size, int64_t pts_ms, bool em
         stereo_ptr = impl_->work_in.data();
     } else if (dec_ch > 2) {
         impl_->work_in.resize(decoded_frames * kTargetChannels);
-        for (size_t i = 0; i < decoded_frames; ++i) {
-            impl_->work_in[2 * i] = decoded_ptr[static_cast<size_t>(dec_ch) * i];
-            impl_->work_in[2 * i + 1] = decoded_ptr[static_cast<size_t>(dec_ch) * i + 1];
-        }
+        const bool vorbis_order = (impl_->opus != nullptr || impl_->opus_ms != nullptr);
+        downmix_to_stereo(decoded_ptr, decoded_frames, dec_ch, vorbis_order, impl_->work_in.data());
         stereo_ptr = impl_->work_in.data();
     }
 
