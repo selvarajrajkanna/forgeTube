@@ -184,8 +184,9 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     // Expired URLs (403/410): ask InnerTube again and keep the same formats (and audio language).
     std::string id = info.id, audio_track = audio->audio_track_id, client_name = info.client;
     int video_itag = video->itag, audio_itag = audio->itag;
-    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_name, skipped_clients](std::string& v,
-                                                                                                std::string& a) {
+    bool used_auth = info.used_auth;
+    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_name, used_auth,
+                        skipped_clients](std::string& v, std::string& a) {
         omega::yt::Client fresh_client;
         for (const auto& name : skipped_clients) fresh_client.skip_client(name);
         omega::yt::VideoInfo fresh;
@@ -193,9 +194,9 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
         bool ok = false;
         if (!client_name.empty() &&
             std::find(skipped_clients.begin(), skipped_clients.end(), client_name) == skipped_clients.end()) {
-            ok = fresh_client.player(id, fresh, err, client_name);
+            ok = fresh_client.player(id, fresh, err, client_name, used_auth);
         }
-        if (!ok) ok = fresh_client.player(id, fresh, err);
+        if (!ok) ok = fresh_client.player(id, fresh, err, "", used_auth);
         if (!ok) {
             OLOG("refresh %s: %s", id.c_str(), err.c_str());
             return false;

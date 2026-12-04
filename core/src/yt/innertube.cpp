@@ -990,7 +990,8 @@ std::vector<json> player_clients(bool include_disabled) {
 
 }  // namespace
 
-bool Client::player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client) {
+bool Client::player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client,
+                    bool prefer_auth) {
     refusal_ = {};
     std::string visitor, web_ver, visitor_err;
     const bool have_visitor = ensure_visitor(visitor, web_ver, visitor_err);
@@ -1004,7 +1005,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     // ~1 s, would have played them. A refused VISIONOS costs ~0.2 s.
     std::vector<json> clients = player_clients(!only_client.empty());
     std::string errors;
-    bool prior_auth_needed = !have_visitor;
+    bool prior_auth_needed = !have_visitor || prefer_auth;
     for (size_t i = 0; i < clients.size(); i++) {
         if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
             error = "cancelled";
@@ -1042,7 +1043,10 @@ bool Client::try_client(const json& c, const std::string& video_id, const std::s
         token = shared_auth().access_token(token_error);
     }
     if ((auth == "always" || (auth == "retry" && prefer_auth)) && !token.empty()) {
-        if (player_with(c, video_id, visitor, out, error, token) && !out.formats.empty()) return true;
+        if (player_with(c, video_id, visitor, out, error, token) && !out.formats.empty()) {
+            OLOG("yt: %s played as the signed-in account", video_id.c_str());
+            return true;
+        }
         if (auth == "always") return false;
         error.clear();
         if (player_with(c, video_id, visitor, out, error) && !out.formats.empty()) return true;
@@ -1445,17 +1449,33 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
         if (yyjson_is_obj(t)) {
             out = Feed{};
             yyjson_val* sc = continuation.empty() ? yobj(yobj(t, "contents"), "singleColumnWatchNextResults") : nullptr;
-            if (yyjson_val* results = sc ? yyjson_obj_get(sc, "results") : nullptr) {
-                collect(results, out);
+            if (sc) {
+                // TV /next places related shelves under `pivot` (historically also `results`).
+                if (yyjson_val* pivot = yyjson_obj_get(sc, "pivot")) collect(pivot, out);
+                if (out.items.empty()) {
+                    if (yyjson_val* results = yyjson_obj_get(sc, "results")) collect(results, out);
+                }
                 if (yyjson_val* autoplay = yyjson_obj_get(sc, "autoplay")) {
-                    if (yyjson_val* we = yfind(autoplay, "watchEndpoint")) {
-                        std::string next_id = ystr(we, "videoId");
-                        if (!next_id.empty()) {
-                            auto it = std::find_if(out.items.begin(), out.items.end(),
-                                                   [&](const FeedItem& i) { return i.video_id == next_id; });
-                            if (it != out.items.end() && it != out.items.begin()) {
-                                std::rotate(out.items.begin(), it, it + 1);
+                    // Prefer the NORMAL autoplay set over LOOP_ONE / replayVideoRenderer.
+                    std::string next_id;
+                    if (yyjson_val* sets = yarr(yobj(autoplay, "autoplay"), "sets")) {
+                        yyjson_arr_iter it = yyjson_arr_iter_with(sets);
+                        while (yyjson_val* st = yyjson_arr_iter_next(&it)) {
+                            if (ysv(yyjson_obj_get(st, "mode")) == "NORMAL") {
+                                if (yyjson_val* we = yfind(yobj(st, "autoplayVideoRenderer"), "watchEndpoint"))
+                                    next_id = ystr(we, "videoId");
+                                break;
                             }
+                        }
+                    }
+                    if (next_id.empty()) {
+                        if (yyjson_val* we = yfind(autoplay, "watchEndpoint")) next_id = ystr(we, "videoId");
+                    }
+                    if (!next_id.empty()) {
+                        auto it = std::find_if(out.items.begin(), out.items.end(),
+                                               [&](const FeedItem& i) { return i.video_id == next_id; });
+                        if (it != out.items.end() && it != out.items.begin()) {
+                            std::rotate(out.items.begin(), it, it + 1);
                         }
                     }
                 }

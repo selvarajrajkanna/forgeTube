@@ -145,8 +145,9 @@ struct CommentPage {
 class Client {
 public:
     // Tries the player clients of remote-config innertube.playerClients in order, like yt-dlp's client list;
-    // only_client: that clientName alone (dev tooling).
-    bool player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client = "");
+    // only_client: that clientName alone; prefer_auth: try signed-in first when the client supports auth.
+    bool player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client = "",
+                bool prefer_auth = false);
     // Leaves that client out of the following player() calls (its streams were refused).
     void skip_client(const std::string& name) { skipped_clients_.push_back(name); }
     // HTTP headers the googlevideo stream requests must carry (same User-Agent as the player request).
