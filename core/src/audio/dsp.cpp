@@ -68,6 +68,43 @@ inline float32x4_t neon_rev4(float32x4_t v) {
     const float32x4_t r = vrev64q_f32(v);
     return vcombine_f32(vget_high_f32(r), vget_low_f32(r));
 }
+
+// Hardware ARMv8-A round-to-nearest-even float32x4 -> int32x4 (1 instruction instead of 4).
+// GCC 12's 32-bit <arm_neon.h> omits the vcvtnq_s32_f32 intrinsic even on -march=armv8-a, though
+// its backend and GAS natively support vcvtn.s32.f32 on Q-registers.
+inline int32x4_t neon_cvtn_s32(float32x4_t v) {
+#if defined(__aarch64__)
+    return vcvtnq_s32_f32(v);
+#elif defined(__arm__) && defined(__ARM_ARCH) && (__ARM_ARCH >= 8)
+    int32x4_t out;
+    __asm__("vcvtn.s32.f32\t%q0, %q1" : "=w"(out) : "w"(v));
+    return out;
+#else
+    const float32x4_t b = vbslq_f32(vcltq_f32(v, vdupq_n_f32(0.0f)), vdupq_n_f32(-0.5f), vdupq_n_f32(0.5f));
+    return vcvtq_s32_f32(vaddq_f32(v, b));
+#endif
+}
+
+// Full IEEE float32 precision (~23.8-bit, <= 1 ULP) reciprocal square root via NEON estimate + 2 NR steps.
+// Uses (x * y) * y ordering inside vrsqrtsq_f32 so normal inputs down to 1e-24 never overflow y*y.
+inline float32x4_t neon_rsqrt(float32x4_t x) {
+    float32x4_t y = vrsqrteq_f32(x);
+    y = vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
+    y = vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
+    return y;
+}
+
+// Branchless 4-wide NEON IEEE-754 log2f matching scalar fast_log2f; stays 100% inside NEON Q-registers
+// (eliminates Cortex-A72 VFP<->GPR cross-domain vmov stalls). Caller guarantees all lanes > 0.
+inline float32x4_t neon_fast_log2f(float32x4_t x) {
+    const uint32x4_t bits = vreinterpretq_u32_f32(x);
+    const int32x4_t exp_i = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(bits, 23)), vdupq_n_s32(127));
+    const uint32x4_t m_bits = vorrq_u32(vandq_u32(bits, vdupq_n_u32(0x007FFFFFu)), vdupq_n_u32(0x3F800000u));
+    const float32x4_t m = vreinterpretq_f32_u32(m_bits);
+    const float32x4_t poly =
+        neon_fma(vdupq_n_f32(-1.67487759f), m, neon_fma(vdupq_n_f32(2.02466578f), m, vdupq_n_f32(-0.34484843f)));
+    return vaddq_f32(vcvtq_f32_s32(exp_i), poly);
+}
 #endif
 
 // Branchless IEEE-754 log2f for spectral envelope / SFM / dB math (~0.008 log2 ≈ 0.025 dB max error, monotonic).
@@ -869,7 +906,56 @@ private:
         const int dst_hi = std::min(dst_lo + kNumSub * sub_w - 1, kFft / 2 - 1);
 
         if (w_harm > 1e-4f) {
-            for (int b = dst_lo; b <= dst_hi; ++b) {
+            int b = dst_lo;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            // Process 4 (even, odd) pairs = 8 consecutive harmonic bins per iteration with zero vsqrt/vdiv.
+            // harm_* has size kFft/2 + 1 (129) and is only read in [dst_lo, dst_hi], so rounding the start
+            // down to an even index keeps all loads/stores in-bounds with zero scalar prologue.
+            if (b >= 2 && (b & ~1) + 7 <= kFft / 2) {
+                b &= ~1;
+                const float32x4_t half_v = vdupq_n_f32(0.5f);
+                const float32x4_t eps_v = vdupq_n_f32(1e-24f);
+                for (; b <= dst_hi && b + 7 <= kFft / 2; b += 8) {
+                    const int sh = b >> 1;
+                    // Left channel: 4 even bins + 4 odd bins interleaved via vst2q_f32
+                    const float32x4_t alr = vld1q_f32(spec_l_re_.data() + sh);
+                    const float32x4_t ali = vld1q_f32(spec_l_im_.data() + sh);
+                    const float32x4_t blr = vld1q_f32(spec_l_re_.data() + sh + 1);
+                    const float32x4_t bli = vld1q_f32(spec_l_im_.data() + sh + 1);
+                    const float32x4_t pal = neon_fma(vmulq_f32(alr, alr), ali, ali);
+                    const float32x4_t pbl = neon_fma(vmulq_f32(blr, blr), bli, bli);
+                    const float32x4_t inv_ml = neon_rsqrt(vaddq_f32(pal, eps_v));
+                    const float32x4_t inv_dl = neon_rsqrt(neon_fma(eps_v, half_v, vaddq_f32(pal, pbl)));
+                    const float32x4_t l_prod = vmulq_f32(alr, ali);
+                    float32x4x2_t hl_re, hl_im;
+                    hl_re.val[0] = vmulq_f32(neon_fnma(vmulq_f32(alr, alr), ali, ali), inv_ml);
+                    hl_im.val[0] = vmulq_f32(vaddq_f32(l_prod, l_prod), inv_ml);
+                    hl_re.val[1] = vmulq_f32(neon_fnma(vmulq_f32(alr, blr), ali, bli), inv_dl);
+                    hl_im.val[1] = vmulq_f32(neon_fma(vmulq_f32(alr, bli), ali, blr), inv_dl);
+                    vst2q_f32(harm_l_re_.data() + b, hl_re);
+                    vst2q_f32(harm_l_im_.data() + b, hl_im);
+
+                    // Right channel: 4 even bins + 4 odd bins interleaved via vst2q_f32
+                    const float32x4_t arr = vld1q_f32(spec_r_re_.data() + sh);
+                    const float32x4_t ari = vld1q_f32(spec_r_im_.data() + sh);
+                    const float32x4_t brr = vld1q_f32(spec_r_re_.data() + sh + 1);
+                    const float32x4_t bri = vld1q_f32(spec_r_im_.data() + sh + 1);
+                    const float32x4_t par = neon_fma(vmulq_f32(arr, arr), ari, ari);
+                    const float32x4_t pbr = neon_fma(vmulq_f32(brr, brr), bri, bri);
+                    const float32x4_t inv_mr = neon_rsqrt(vaddq_f32(par, eps_v));
+                    const float32x4_t inv_dr = neon_rsqrt(neon_fma(eps_v, half_v, vaddq_f32(par, pbr)));
+                    const float32x4_t r_prod = vmulq_f32(arr, ari);
+                    float32x4x2_t hr_re, hr_im;
+                    hr_re.val[0] = vmulq_f32(neon_fnma(vmulq_f32(arr, arr), ari, ari), inv_mr);
+                    hr_im.val[0] = vmulq_f32(vaddq_f32(r_prod, r_prod), inv_mr);
+                    hr_re.val[1] = vmulq_f32(neon_fnma(vmulq_f32(arr, brr), ari, bri), inv_dr);
+                    hr_im.val[1] = vmulq_f32(neon_fma(vmulq_f32(arr, bri), ari, brr), inv_dr);
+                    vst2q_f32(harm_r_re_.data() + b, hr_re);
+                    vst2q_f32(harm_r_im_.data() + b, hr_im);
+                }
+            }
+#endif
+            for (; b <= dst_hi; ++b) {
                 const int sh = b >> 1;
                 if ((b & 1) == 0) {
                     const float lr = spec_l_re_[sh], li = spec_l_im_[sh];
@@ -1166,7 +1252,22 @@ private:
                     const int sfm_n = sfm_hi - sfm_lo + 1;
                     float log_sum = 0.0f;
                     float lin_sum = 0.0f;
-                    for (int k = sfm_lo; k <= sfm_hi; ++k) {
+                    int k = sfm_lo;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                    {
+                        const float32x4_t eps_v = vdupq_n_f32(1e-24f);
+                        float32x4_t v_log = vdupq_n_f32(0.0f);
+                        float32x4_t v_lin = vdupq_n_f32(0.0f);
+                        for (; k + 3 <= sfm_hi; k += 4) {
+                            const float32x4_t p = vaddq_f32(vld1q_f32(pwr_.data() + k), eps_v);
+                            v_log = vaddq_f32(v_log, neon_fast_log2f(p));
+                            v_lin = vaddq_f32(v_lin, p);
+                        }
+                        log_sum = neon_hsum(v_log);
+                        lin_sum = neon_hsum(v_lin);
+                    }
+#endif
+                    for (; k <= sfm_hi; ++k) {
                         const float p = pwr_[k] + 1e-24f;
                         log_sum += fast_log2f(p);
                         lin_sum += p;
@@ -1729,9 +1830,6 @@ struct Pipeline::Impl {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
             const float32x4_t limit_v = vdupq_n_f32(static_cast<float>(kGuardKnee));
             const float32x4_t scale32_v = vdupq_n_f32(2147483648.0f);
-            const float32x4_t zero_v = vdupq_n_f32(0.0f);
-            const float32x4_t pos_half_v = vdupq_n_f32(0.5f);
-            const float32x4_t neg_half_v = vdupq_n_f32(-0.5f);
             bool need_adaa_fixup = (std::max(std::abs(adaa_prev[0]), std::abs(adaa_prev[1])) > kGuardKnee);
             if (ramp_frames > 0) {
                 const float g0 = static_cast<float>(g_start);
@@ -1744,8 +1842,7 @@ struct Pipeline::Impl {
                     const float32x4_t v = vmulq_f32(vld1q_f32(stereo + i), ramp_g_v);
                     over_ramp = vorrq_u32(over_ramp, vcgtq_f32(vabsq_f32(v), limit_v));
                     const float32x4_t s = vmulq_f32(v, scale32_v);
-                    const float32x4_t b = vbslq_f32(vcltq_f32(s, zero_v), neg_half_v, pos_half_v);
-                    vst1q_u8(dst, vreinterpretq_u8_s32(vcvtq_s32_f32(vaddq_f32(s, b))));
+                    vst1q_u8(dst, vreinterpretq_u8_s32(neon_cvtn_s32(s)));
                     dst += 16;
                     ramp_g_v = vaddq_f32(ramp_g_v, ramp_step_v);
                 }
@@ -1761,23 +1858,15 @@ struct Pipeline::Impl {
                 const float32x4_t v1 = vmulq_f32(vld1q_f32(stereo + i + 4), gain_v);
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v0), limit_v));
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v1), limit_v));
-                const float32x4_t s0 = vmulq_f32(v0, scale32_v);
-                const float32x4_t s1 = vmulq_f32(v1, scale32_v);
-                const uint8x16_t out0 = vreinterpretq_u8_s32(
-                    vcvtq_s32_f32(vaddq_f32(s0, vbslq_f32(vcltq_f32(s0, zero_v), neg_half_v, pos_half_v))));
-                const uint8x16_t out1 = vreinterpretq_u8_s32(
-                    vcvtq_s32_f32(vaddq_f32(s1, vbslq_f32(vcltq_f32(s1, zero_v), neg_half_v, pos_half_v))));
+                const uint8x16_t out0 = vreinterpretq_u8_s32(neon_cvtn_s32(vmulq_f32(v0, scale32_v)));
+                const uint8x16_t out1 = vreinterpretq_u8_s32(neon_cvtn_s32(vmulq_f32(v1, scale32_v)));
 
                 const float32x4_t v2 = vmulq_f32(vld1q_f32(stereo + i + 8), gain_v);
                 const float32x4_t v3 = vmulq_f32(vld1q_f32(stereo + i + 12), gain_v);
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v2), limit_v));
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v3), limit_v));
-                const float32x4_t s2 = vmulq_f32(v2, scale32_v);
-                const float32x4_t s3 = vmulq_f32(v3, scale32_v);
-                const uint8x16_t out2 = vreinterpretq_u8_s32(
-                    vcvtq_s32_f32(vaddq_f32(s2, vbslq_f32(vcltq_f32(s2, zero_v), neg_half_v, pos_half_v))));
-                const uint8x16_t out3 = vreinterpretq_u8_s32(
-                    vcvtq_s32_f32(vaddq_f32(s3, vbslq_f32(vcltq_f32(s3, zero_v), neg_half_v, pos_half_v))));
+                const uint8x16_t out2 = vreinterpretq_u8_s32(neon_cvtn_s32(vmulq_f32(v2, scale32_v)));
+                const uint8x16_t out3 = vreinterpretq_u8_s32(neon_cvtn_s32(vmulq_f32(v3, scale32_v)));
 
                 vst1q_u8(dst, out0);
                 vst1q_u8(dst + 16, out1);
@@ -1788,9 +1877,7 @@ struct Pipeline::Impl {
             for (; i + 4 <= total; i += 4) {
                 const float32x4_t v = vmulq_f32(vld1q_f32(stereo + i), gain_v);
                 over_any = vorrq_u32(over_any, vcgtq_f32(vabsq_f32(v), limit_v));
-                const float32x4_t s = vmulq_f32(v, scale32_v);
-                const float32x4_t b = vbslq_f32(vcltq_f32(s, zero_v), neg_half_v, pos_half_v);
-                vst1q_u8(dst, vreinterpretq_u8_s32(vcvtq_s32_f32(vaddq_f32(s, b))));
+                vst1q_u8(dst, vreinterpretq_u8_s32(neon_cvtn_s32(vmulq_f32(v, scale32_v))));
                 dst += 16;
             }
             const uint32x2_t any2 = vorr_u32(vget_low_u32(over_any), vget_high_u32(over_any));
