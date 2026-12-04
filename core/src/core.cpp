@@ -221,10 +221,21 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     }
     if (omega::yt::shared_auth().signed_in() && !info.is_live) {
         omega::Player* player = &p->impl;
-        p->history = std::make_unique<omega::yt::WatchReporter>(id, info.length_s * 1000, [player] {
-            omega::PlayerStats s = player->stats();
-            return s.state == 3 ? s.position_ms : int64_t(-1);  // only while PLAYING
-        });
+        omega::yt::TrackingUrls pre_track;
+        if (info.used_auth && !info.tracking_playback.empty()) {
+            pre_track.playback = info.tracking_playback;
+            pre_track.watchtime = info.tracking_watchtime;
+            pre_track.client_name = info.client;
+            pre_track.client_version = info.client_version;
+            pre_track.user_agent = info.user_agent;
+        }
+        p->history = std::make_unique<omega::yt::WatchReporter>(
+            id, info.length_s * 1000,
+            [player] {
+                omega::PlayerStats s = player->stats();
+                return s.state == 3 ? s.position_ms : int64_t(-1);  // only while PLAYING
+            },
+            std::move(pre_track));
     }
     return p;
 }

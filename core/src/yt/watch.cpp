@@ -11,12 +11,14 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <yyjson.h>
 
 #include "net/http.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/remote_config.h"
 #include "yt/auth.h"
+#include "yt/js_solver.h"
 
 namespace omega::yt {
 namespace {
@@ -69,133 +71,133 @@ std::string account_host(const std::string& url) {
     return url.compare(0, stats.size(), stats) == 0 ? "https://www.youtube.com/" + url.substr(stats.size()) : url;
 }
 
-void add_client(Fields& f, const std::string& version) {
-    f.push_back({"c", cfg::str({"innertube", "browse", "clientName"})});
+void add_client(Fields& f, const std::string& client_name, const std::string& version) {
+    f.push_back({"c", client_name.empty() ? "TVHTML5" : client_name});
     f.push_back({"cver", version});
     f.push_back({"cplayer", "UNIPLAYER"});
     f.push_back({"cplatform", "TV"});
     f.push_back({"hl", "en_US"});
 }
 
-bool ping(const std::string& url, const std::string& token) {
+int ping(const std::string& url, const std::string& token, const std::string& user_agent) {
     net::Request req;
     req.url = account_host(url);
-    req.headers = {{"User-Agent", cfg::str({"innertube", "browse", "userAgent"})},
+    req.headers = {{"User-Agent", user_agent.empty() ? cfg::str({"innertube", "browse", "userAgent"}) : user_agent},
                    {"Authorization", "Bearer " + token}};
     net::Response res = net::fetch(req);
-    return res.error.empty() && res.status >= 200 && res.status < 300;
+    return res.error.empty() ? res.status : -1;
 }
 
-// The account's tracking URLs: the TV client's player answer with the Bearer token (a token-less
-// client's URLs are anonymous).
-bool tracking_urls(const std::string& video_id, const std::string& token, std::string& playback,
-                   std::string& watchtime) {
-    json c = cfg::obj({"innertube", "browse"});
+std::string ystr_at(yyjson_val* obj, const char* key) {
+    if (!yyjson_is_obj(obj)) return {};
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!yyjson_is_str(v)) return {};
+    return std::string(yyjson_get_str(v), yyjson_get_len(v));
+}
+
+// Fetch the account's tracking URLs with a signed-in TVHTML5 /player call.
+// Uses the TVHTML5 player client (5.x + playbackContext + signatureTimestamp) first — matching the
+// signed-in /player call in innertube.cpp — then falls back to innertube.browse if needed.
+bool tracking_urls_with(const json& c, const std::string& video_id, const std::string& token, int sts,
+                        TrackingUrls& out, std::string& playability_diag) {
     json client = c.value("context", json::object());
-    client["clientName"] = c.value("clientName", "");
-    client["clientVersion"] = c.value("clientVersion", "");
+    const std::string cname = c.value("clientName", "");
+    const std::string cver = c.value("clientVersion", "");
+    const std::string ua = c.value("userAgent", "");
+    if (cname.empty()) return false;
+    client["clientName"] = cname;
+    client["clientVersion"] = cver;
     client["hl"] = cfg::language();
     client["gl"] = cfg::region();
-    json body = {{"context", {{"client", client}}}, {"videoId", video_id}, {"contentCheckOk", true}, {"racyCheckOk", true}};
+    json cpc = {{"html5Preference", "HTML5_PREF_WANTS"}};
+    if (sts > 0) cpc["signatureTimestamp"] = sts;
+    json body = {{"context", {{"client", client}}},
+                 {"videoId", video_id},
+                 {"contentCheckOk", true},
+                 {"racyCheckOk", true},
+                 {"playbackContext",
+                  {{"contentPlaybackContext", std::move(cpc)},
+                   {"devicePlaybackCapabilities",
+                    {{"supportsAv1", true}, {"supportsVp9", true}, {"hdrCapable", true}}}}}};
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     req.headers = {{"Content-Type", "application/json"},
-                   {"User-Agent", c.value("userAgent", "")},
+                   {"User-Agent", ua},
                    {"X-YouTube-Client-Name", std::to_string(c.value("clientNameId", 7))},
-                   {"X-YouTube-Client-Version", c.value("clientVersion", "")},
+                   {"X-YouTube-Client-Version", cver},
                    {"Authorization", "Bearer " + token},
                    {"Origin", "https://www.youtube.com"}};
     req.body = body.dump();
     net::Response res = net::fetch(req);
     if (!res.ok()) {
-        OLOG("history: tracking player http %d %s", res.status, res.error.c_str());
+        playability_diag = "http " + std::to_string(res.status) + (res.error.empty() ? "" : " " + res.error);
+        OLOG("history: tracking player (%s %s) %s", cname.c_str(), cver.c_str(), playability_diag.c_str());
         return false;
     }
-    // Zero-DOM SAX scan: only extract playbackTracking.{videostatsPlaybackUrl,videostatsWatchtimeUrl}.baseUrl.
-    struct TrackingSax {
-        std::string& playback;
-        std::string& watchtime;
-        int depth = 0;
-        bool next_is_tracking = false;
-        bool in_tracking = false;
-        int next_target = 0;  // 1 = playback, 2 = watchtime
-        int target = 0;
-        bool want_base_url = false;
+    yyjson_doc* doc = yyjson_read(res.body.data(), res.body.size(), 0);
+    if (!doc) {
+        playability_diag = "invalid json";
+        return false;
+    }
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* pt = yyjson_is_obj(root) ? yyjson_obj_get(root, "playbackTracking") : nullptr;
+    if (yyjson_is_obj(pt)) {
+        out.playback = ystr_at(yyjson_obj_get(pt, "videostatsPlaybackUrl"), "baseUrl");
+        out.watchtime = ystr_at(yyjson_obj_get(pt, "videostatsWatchtimeUrl"), "baseUrl");
+    }
+    if (out.playback.empty() && yyjson_is_obj(root)) {
+        yyjson_val* ps = yyjson_obj_get(root, "playabilityStatus");
+        std::string st = ystr_at(ps, "status");
+        std::string rs = ystr_at(ps, "reason");
+        playability_diag = st.empty() ? "no playbackTracking" : (st + (rs.empty() ? "" : ": " + rs));
+    }
+    yyjson_doc_free(doc);
+    if (!out.playback.empty()) {
+        out.client_name = cname;
+        out.client_version = cver;
+        out.user_agent = ua;
+        return true;
+    }
+    OLOG("history: tracking player (%s %s) %s", cname.c_str(), cver.c_str(), playability_diag.c_str());
+    return false;
+}
 
-        bool clear_flags() {
-            if (depth == 1) next_is_tracking = false;
-            else if (depth == 2) next_target = 0;
-            else if (depth == 3) want_base_url = false;
-            return true;
-        }
-        bool null() { return clear_flags(); }
-        bool boolean(bool) { return clear_flags(); }
-        bool number_integer(json::number_integer_t) { return clear_flags(); }
-        bool number_unsigned(json::number_unsigned_t) { return clear_flags(); }
-        bool number_float(json::number_float_t, const std::string&) { return clear_flags(); }
-        bool binary(json::binary_t&) { return clear_flags(); }
-        bool string(std::string& v) {
-            if (depth == 3 && target != 0 && want_base_url) {
-                if (target == 1) playback = std::move(v);
-                else if (target == 2) watchtime = std::move(v);
-                want_base_url = false;
-                if (!playback.empty() && !watchtime.empty()) return false;  // both found: stop scanning
+bool tracking_urls(const std::string& video_id, const std::string& token, TrackingUrls& out, std::string& diag) {
+    int sts = shared_decipher().signature_timestamp();
+    if (sts <= 0) {
+        std::string err;
+        if (shared_decipher().ensure(err)) sts = shared_decipher().signature_timestamp();
+    }
+    std::vector<json> candidates;
+    // Prefer the TVHTML5 player client (same client that succeeds signed-in in innertube.cpp).
+    json all = cfg::snapshot();
+    if (all.contains("innertube") && all["innertube"].contains("playerClients") &&
+        all["innertube"]["playerClients"].is_array()) {
+        for (const auto& entry : all["innertube"]["playerClients"]) {
+            if (entry.is_object() && entry.value("enabled", true) && entry.value("clientName", "") == "TVHTML5") {
+                candidates.push_back(entry);
+                break;
             }
-            return clear_flags();
         }
-        bool start_object(std::size_t) {
-            ++depth;
-            if (depth == 2 && next_is_tracking) {
-                in_tracking = true;
-                next_is_tracking = false;
-            } else if (depth == 3 && in_tracking && next_target != 0) {
-                target = next_target;
-                next_target = 0;
-            }
-            return true;
-        }
-        bool end_object() {
-            if (depth == 3) {
-                target = 0;
-                want_base_url = false;
-            } else if (depth == 2) {
-                in_tracking = false;
-                next_target = 0;
-            }
-            --depth;
-            return true;
-        }
-        bool start_array(std::size_t) {
-            clear_flags();
-            ++depth;
-            return true;
-        }
-        bool end_array() {
-            --depth;
-            return true;
-        }
-        bool key(std::string& k) {
-            if (depth == 1) next_is_tracking = (k == "playbackTracking");
-            else if (depth == 2 && in_tracking) {
-                next_target = (k == "videostatsPlaybackUrl")    ? 1
-                              : (k == "videostatsWatchtimeUrl") ? 2
-                                                                : 0;
-            } else if (depth == 3 && target != 0) {
-                want_base_url = (k == "baseUrl");
-            }
-            return true;
-        }
-        bool parse_error(std::size_t, const std::string&, const json::exception&) { return false; }
-    };
-    TrackingSax sax{playback, watchtime};
-    json::sax_parse(res.body, &sax);
-    return !playback.empty();
+    }
+    if (candidates.empty()) {
+        json fb = cfg::obj({"innertube", "playerFallback"});
+        if (!fb.empty()) candidates.push_back(std::move(fb));
+    }
+    json br = cfg::obj({"innertube", "browse"});
+    if (!br.empty()) candidates.push_back(std::move(br));
+
+    for (const auto& c : candidates) {
+        if (tracking_urls_with(c, video_id, token, sts, out, diag)) return true;
+    }
+    return false;
 }
 
 struct FinalPing {
     std::string url;
     std::string token;
+    std::string user_agent;
     std::string video_id;
     int64_t span_start = 0;
     int64_t last = 0;
@@ -226,9 +228,10 @@ private:
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
-            bool sent = ping(job.url, job.token);
-            OLOG("history: final watchtime %s %.0f-%.0f s -> %s", job.video_id.c_str(),
-                 job.span_start / 1000.0, job.last / 1000.0, sent ? "ok" : "failed");
+            int status = ping(job.url, job.token, job.user_agent);
+            bool sent = (status >= 200 && status < 300);
+            OLOG("history: final watchtime %s %.0f-%.0f s -> %s (http %d)", job.video_id.c_str(),
+                 job.span_start / 1000.0, job.last / 1000.0, sent ? "ok" : "failed", status);
         }
     }
 
@@ -245,8 +248,11 @@ FinalPingQueue& final_ping_queue() {
 
 }  // namespace
 
-WatchReporter::WatchReporter(std::string video_id, int64_t length_ms, PositionFn position)
-    : video_id_(std::move(video_id)), length_ms_(length_ms), position_(std::move(position)) {
+WatchReporter::WatchReporter(std::string video_id, int64_t length_ms, PositionFn position, TrackingUrls initial)
+    : video_id_(std::move(video_id)),
+      length_ms_(length_ms),
+      position_(std::move(position)),
+      initial_(std::move(initial)) {
     thread_ = std::thread([this] { run(); });
 }
 
@@ -265,20 +271,28 @@ void WatchReporter::run() {
     std::string error;
     std::string token = shared_auth().access_token(error);
     if (token.empty() || stop_) return;  // signed out or stopped: nothing to report
-    std::string playback, watchtime;
-    if (!tracking_urls(video_id_, token, playback, watchtime)) {
-        OLOG("history: no tracking URLs for %s", video_id_.c_str());
-        return;
+    TrackingUrls tr = std::move(initial_);
+    if (tr.playback.empty()) {
+        std::string diag;
+        if (!tracking_urls(video_id_, token, tr, diag)) {
+            OLOG("history: no tracking URLs for %s (%s)", video_id_.c_str(),
+                 diag.empty() ? "unknown" : diag.c_str());
+            return;
+        }
     }
     if (stop_) return;
     const std::string cpn = make_cpn();
-    const std::string version = cfg::str({"innertube", "browse", "clientVersion"});
+    const std::string cname = tr.client_name.empty() ? cfg::str({"innertube", "browse", "clientName"}) : tr.client_name;
+    const std::string version =
+        tr.client_version.empty() ? cfg::str({"innertube", "browse", "clientVersion"}) : tr.client_version;
+    const std::string ua = tr.user_agent.empty() ? cfg::str({"innertube", "browse", "userAgent"}) : tr.user_agent;
     // el=detailpage: without it YouTube files the view as a Short and it never shows in the history.
     Fields pf = {{"ver", "2"}, {"cpn", cpn}, {"cmt", "0"}, {"el", "detailpage"}};
-    add_client(pf, version);
+    add_client(pf, cname, version);
     pf.insert(pf.end(), {{"rt", "0.000"}, {"fs", "0"}, {"muted", "0"}, {"volume", "100"}});
-    bool ok = ping(stats_url(playback, pf), token);
-    OLOG("history: playback ping %s -> %s", video_id_.c_str(), ok ? "ok" : "failed");
+    int pb_status = ping(stats_url(tr.playback, pf), token, ua);
+    bool ok = (pb_status >= 200 && pb_status < 300);
+    OLOG("history: playback ping %s -> %s (http %d)", video_id_.c_str(), ok ? "ok" : "failed", pb_status);
 
     const auto started = std::chrono::steady_clock::now();
     int64_t span_start = -1, last = -1;
@@ -298,7 +312,7 @@ void WatchReporter::run() {
         waited = 0;
         // Nothing new since the last report; the final one is still sent (it carries the resume point).
         if (span_start < 0 || (last <= span_start && !final_report)) continue;
-        if (watchtime.empty()) continue;
+        if (tr.watchtime.empty()) continue;
         token = shared_auth().access_token(error);
         if (token.empty()) return;
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -313,16 +327,17 @@ void WatchReporter::run() {
         // The last report of the playback (player closed): YouTube's players flag it, and it is the one
         // the account's resume point follows on other devices.
         if (final_report) wf.push_back({"final", "1"});
-        add_client(wf, version);
+        add_client(wf, cname, version);
         wf.insert(wf.end(), {{"rt", seconds_text(elapsed)}, {"muted", "0"}, {"volume", "100"}});
-        const std::string final_url = stats_url(watchtime, wf);
+        const std::string final_url = stats_url(tr.watchtime, wf);
         if (final_report) {
-            final_ping_queue().enqueue({final_url, token, video_id_, span_start, last});
+            final_ping_queue().enqueue({final_url, token, ua, video_id_, span_start, last});
             break;
         }
-        bool sent = ping(final_url, token);
-        if (!sent)
-            OLOG("history: watchtime %s %.0f-%.0f s -> failed", video_id_.c_str(), span_start / 1000.0, last / 1000.0);
+        int wt_status = ping(final_url, token, ua);
+        if (wt_status < 200 || wt_status >= 300)
+            OLOG("history: watchtime %s %.0f-%.0f s -> failed (http %d)", video_id_.c_str(), span_start / 1000.0,
+                 last / 1000.0, wt_status);
         span_start = last;
     }
 }

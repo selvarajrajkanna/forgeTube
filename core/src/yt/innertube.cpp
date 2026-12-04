@@ -1134,8 +1134,17 @@ bool Client::player_with(const json& c, const std::string& video_id, const std::
     parse_captions(yobj(r, "captions"), out);
     out.formats.clear();
     out.user_agent = def.user_agent;
+    out.client_version = def.version;
     out.used_auth = !access_token.empty();
     out.deciphered = decipher;
+    out.tracking_playback.clear();
+    out.tracking_watchtime.clear();
+    if (!access_token.empty()) {
+        if (yyjson_val* pt = yobj(r, "playbackTracking")) {
+            out.tracking_playback = ystr(yobj(pt, "videostatsPlaybackUrl"), "baseUrl");
+            out.tracking_watchtime = ystr(yobj(pt, "videostatsWatchtimeUrl"), "baseUrl");
+        }
+    }
     size_t failed = 0;
     size_t total_adaptive = 0;
     std::string first_err;

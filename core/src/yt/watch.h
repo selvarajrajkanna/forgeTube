@@ -19,11 +19,19 @@ namespace omega::yt {
 //
 // Runs on its own thread for one playback: fetches the account's tracking URLs (TV client + Bearer),
 // sends the playback ping once, then a watch-time ping every 20 s of continuous playback.
+struct TrackingUrls {
+    std::string playback;
+    std::string watchtime;
+    std::string client_name;
+    std::string client_version;
+    std::string user_agent;
+};
+
 class WatchReporter {
 public:
     using PositionFn = std::function<int64_t()>;  // current playback position in ms (-1: not playing)
 
-    WatchReporter(std::string video_id, int64_t length_ms, PositionFn position);
+    WatchReporter(std::string video_id, int64_t length_ms, PositionFn position, TrackingUrls initial = {});
     ~WatchReporter();
 
 private:
@@ -32,6 +40,7 @@ private:
     std::string video_id_;
     int64_t length_ms_;
     PositionFn position_;
+    TrackingUrls initial_;
     std::atomic<bool> stop_{false};
     net::CancelToken cancel_token_;
     std::mutex mu_;

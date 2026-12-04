@@ -92,8 +92,11 @@ struct VideoInfo {
     double audio_loudness_db = 0.0;  // playerConfig.audioConfig.loudnessDb relative to -14 LUFS target
     std::string user_agent;  // of the client that resolved the formats (stream requests must send it)
     std::string client;      // its clientName
+    std::string client_version;
     bool used_auth = false;
     bool deciphered = false;
+    std::string tracking_playback;   // populated when resolved signed-in (skips a second /player call for watch history)
+    std::string tracking_watchtime;
     std::vector<Format> formats;  // directly playable adaptive formats only
     std::vector<CaptionTrack> captions;
     // Languages a translatable caption track can be machine-translated to: (code, name).
