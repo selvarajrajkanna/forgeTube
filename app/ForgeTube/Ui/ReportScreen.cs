@@ -87,7 +87,7 @@ namespace ForgeTube.Ui
             Root.Add(close);
 
             status = Widgets.Label(T("A free GitHub account is needed to send the issue.")
-                                   + (canUpload ? "\n" + T("The full log is sent to forgetube's server and kept 90 days, after removing account data, addresses, titles and searches. Anyone with the link can read it.") : ""),
+                                   + (canUpload ? "\n" + T("The full log is sent to paste.c-net.org and kept up to 180 days, after removing account data, addresses, titles and searches. Anyone with the link can read it.") : ""),
                                    Theme.SmallSize, Theme.TextDim, TextW, 110);
             status.MultiLine = true;
             status.Ellipsis = false;
