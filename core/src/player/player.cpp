@@ -114,6 +114,15 @@ void Player::abort_track_source(Track& t) {
 // when a demux thread is still blocked on a slow socket; those sockets are aborted so they wake at once.
 void Player::stop() {
     if (stopped_.exchange(true)) return;
+    if (prepared_.load(std::memory_order_relaxed)) {
+        OLOG("player summary: %s %ux%u + %s (PCM%d) pos=%lld/%lld ms drop=%u stalls=%u err=%u",
+             media::codec_name(video_.info.codec), video_.info.width, video_.info.height,
+             media::codec_name(audio_.info.codec), dsp_bits_.load(std::memory_order_relaxed),
+             static_cast<long long>(position_ms_.load(std::memory_order_relaxed)),
+             static_cast<long long>(duration_ms_.load(std::memory_order_relaxed)),
+             dropped_frames_.load(std::memory_order_relaxed), stalls_.load(std::memory_order_relaxed),
+             errors_.load(std::memory_order_relaxed));
+    }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         running_ = false;
@@ -1025,6 +1034,7 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
 
 bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* data, size_t size, int64_t pts_ms,
                               int64_t duration_ms) {
+    if (size == 0 || !data) return true;
     esp::EsPacket pkt{};
     pkt.type = type;
     pkt.buffer = reinterpret_cast<char*>(const_cast<uint8_t*>(data));
@@ -1040,17 +1050,24 @@ bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* dat
     }
     int wait_ms = 10;
     int oom_retries = 0;
+    int transient_retries = 0;
     for (;;) {
         const uint64_t seq_before = t.buffer_wake_seq.load(std::memory_order_acquire);
         const int st = api_->submit_packet(handle_, &pkt);
         if (st == esp::SUBMIT_SUCCESS) {
+            t.submitted_ms.store(pts_ms + duration_ms, std::memory_order_relaxed);
             mark_track_fed(t);
             return true;
         }
-        if (st == esp::SUBMIT_FULL || st == esp::SUBMIT_NOT_PREPARED || st == esp::SUBMIT_OUT_OF_MEMORY) {
+        const bool transient =
+            (st != esp::SUBMIT_INVALID_PACKET && prepared_.load(std::memory_order_relaxed) && transient_retries < 5);
+        if (st == esp::SUBMIT_FULL || st == esp::SUBMIT_NOT_PREPARED || st == esp::SUBMIT_OUT_OF_MEMORY || transient) {
             if (st == esp::SUBMIT_OUT_OF_MEMORY && ++oom_retries == 10) {
                 OLOG("%s feed: ESPlayer OOM at pts=%lld size=%u, waiting for decoder headroom", stream_name(type),
                      static_cast<long long>(pts_ms), pkt.buffer_size);
+            } else if (transient && st != esp::SUBMIT_FULL && st != esp::SUBMIT_NOT_PREPARED &&
+                       st != esp::SUBMIT_OUT_OF_MEMORY) {
+                ++transient_retries;
             }
             bool woken = false;
             {
@@ -1063,8 +1080,9 @@ bool Player::submit_es_packet(Track& t, esp::StreamType type, const uint8_t* dat
             wait_ms = woken ? 10 : std::min(wait_ms * 2, 40);
             continue;
         }
-        OLOG("%s feed: submit status %d at pts=%lld size=%u", stream_name(type), st,
-             static_cast<long long>(pts_ms), pkt.buffer_size);
+        ++errors_;
+        OLOG("%s feed: submit dropped status=%d at pts=%lld size=%u (retries=%d)", stream_name(type), st,
+             static_cast<long long>(pts_ms), pkt.buffer_size, transient_retries);
         if (!prepared_.load(std::memory_order_relaxed)) {
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1090,6 +1108,7 @@ void Player::feed_loop(Track& t) {
     std::vector<audio::PcmFrame> pcm_out;
     uint64_t br_bytes = 0;
     int64_t br_dur_ms = 0;
+    int64_t prev_pts_ms = -1;
     while (running_ && t.active) {
         media::Sample s;
         {
@@ -1103,7 +1122,6 @@ void Player::feed_loop(Track& t) {
                     for (const auto& f : pcm_out) {
                         if (!running_ || !t.active) return;
                         if (!submit_es_packet(t, t.type, f.data.data(), f.data.size(), f.pts_ms, f.duration_ms)) return;
-                        t.submitted_ms.store(f.pts_ms + f.duration_ms, std::memory_order_relaxed);
                     }
                 }
                 api_->submit_eos_packet(handle_, t.type);
@@ -1134,6 +1152,12 @@ void Player::feed_loop(Track& t) {
         }
         if (!running_ || !t.active) break;
         if (s.pts_ms < 0) continue;
+        if (prev_pts_ms >= 0 && s.pts_ms - prev_pts_ms > 500) {
+            OLOG("%s feed: pts gap %lld -> %lld ms (+%lld ms)", stream_name(t.type),
+                 static_cast<long long>(prev_pts_ms), static_cast<long long>(s.pts_ms),
+                 static_cast<long long>(s.pts_ms - prev_pts_ms));
+        }
+        prev_pts_ms = s.pts_ms;
 
         if (t.type == esp::STREAM_AUDIO && audio_dsp_) {
             const int64_t from_ms = feed_from_ms_.load();
@@ -1147,7 +1171,6 @@ void Player::feed_loop(Track& t) {
             for (const auto& f : pcm_out) {
                 if (!running_ || !t.active) return;
                 if (!submit_es_packet(t, t.type, f.data.data(), f.data.size(), f.pts_ms, f.duration_ms)) return;
-                t.submitted_ms.store(f.pts_ms + f.duration_ms, std::memory_order_relaxed);
             }
             continue;
         }
@@ -1155,7 +1178,6 @@ void Player::feed_loop(Track& t) {
         // After a seek (or a live start) the audio segment starts a bit before the video keyframe.
         if (t.type == esp::STREAM_AUDIO && s.pts_ms < feed_from_ms_) continue;
         if (!submit_es_packet(t, t.type, s.data.data(), s.data.size(), s.pts_ms, s.duration_ms)) return;
-        t.submitted_ms.store(s.pts_ms + s.duration_ms, std::memory_order_relaxed);
         if (t.type == esp::STREAM_VIDEO) {
             br_bytes += s.data.size();
             br_dur_ms += std::max<int64_t>(1, s.duration_ms);
@@ -1205,9 +1227,12 @@ void Player::control_loop() {
         return;
     }
 
-    // Stall detector: the playback clock must advance with wall time while PLAYING.
+    // Stall & clock-jump detector: the playback clock must advance smoothly with wall time while PLAYING.
     uint64_t last_pos = 0;
     auto last_advance = Clock::now();
+    auto last_poll = Clock::now();
+    uint64_t prev_poll_pos = 0;
+    bool have_poll_pos = false;
     bool in_stall = false;
     while (running_) {
         sleep_ms(50);
@@ -1218,6 +1243,9 @@ void Player::control_loop() {
             if (!handle_ || !running_) break;
             api_->get_playing_time(handle_, &pos);
         }
+        const auto now = Clock::now();
+        const int64_t poll_dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_poll).count();
+        last_poll = now;
         // Until seek_done the player still reports the old position: keep the target so feeding
         // (paced on position_ms_) is not throttled against a stale clock.
         if (!seek_pending_) {
@@ -1227,6 +1255,25 @@ void Player::control_loop() {
                     if (t->waiting_clock.load(std::memory_order_seq_cst)) notify_track(*t);
                 }
             }
+            if (!paused_ && !eos_ && have_poll_pos) {
+                const double rate = std::max(1.0, playback_rate_.load(std::memory_order_relaxed));
+                const uint64_t max_expected =
+                    std::max<uint64_t>(750, static_cast<uint64_t>(std::max<int64_t>(50, poll_dt_ms) * rate * 3.0));
+                if (pos > prev_poll_pos + max_expected || pos + 250 < prev_poll_pos) {
+                    OLOG("clock jump: %llu -> %llu ms (wall=%lld ms, v_sub=%lld a_sub=%lld vq=%lld aq=%lld drop=%u)",
+                         static_cast<unsigned long long>(prev_poll_pos), static_cast<unsigned long long>(pos),
+                         static_cast<long long>(poll_dt_ms),
+                         static_cast<long long>(video_.submitted_ms.load(std::memory_order_relaxed)),
+                         static_cast<long long>(audio_.submitted_ms.load(std::memory_order_relaxed)),
+                         static_cast<long long>(video_.queued_ms.load(std::memory_order_relaxed)),
+                         static_cast<long long>(audio_.queued_ms.load(std::memory_order_relaxed)),
+                         dropped_frames_.load(std::memory_order_relaxed));
+                }
+            }
+            prev_poll_pos = pos;
+            have_poll_pos = !paused_ && !eos_;
+        } else {
+            have_poll_pos = false;
         }
         if (paused_ || eos_ || ms_since(started_at) < stall_grace_until_ms_) {
             last_advance = Clock::now();
@@ -1421,7 +1468,12 @@ void Player::on_resource_conflicted(void* self) {
 void Player::on_video_frame_dropped(uint64_t count, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    p->dropped_frames_ = static_cast<uint32_t>(std::min<uint64_t>(count, UINT32_MAX));
+    const uint32_t cur = static_cast<uint32_t>(std::min<uint64_t>(count, UINT32_MAX));
+    const uint32_t prev = p->dropped_frames_.exchange(cur, std::memory_order_relaxed);
+    if (cur > prev && (prev == 0 || (cur / 30) > (prev / 30))) {
+        OLOG("video frames dropped: total=%u at pos=%lld ms", cur,
+             static_cast<long long>(p->position_ms_.load(std::memory_order_relaxed)));
+    }
 }
 
 }  // namespace omega
