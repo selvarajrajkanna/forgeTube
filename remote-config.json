@@ -123,8 +123,8 @@
   },
   "reports": {
     "_comment": "Bug reports: the QR code opens a pre-filled issue in updates.repo. When the user attaches the full log, it is posted to `paste` as a form with the text in `field` plus `params` (or raw text/plain when `field` is empty); the service must answer with the report's https URL. Empty `paste`: no \"Attach the full log\" button.",
-    "paste": "https://dpaste.com/api/v2/",
+    "paste": "https://dpaste.org/api/",
     "field": "content",
-    "params": "expiry_days=90"
+    "params": "format=url&expires=2592000"
   }
 }
