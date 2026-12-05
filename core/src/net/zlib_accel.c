@@ -35,6 +35,25 @@ static int hw_crc32_supported(void) {
 }
 #endif
 
+#if defined(__ARM_FEATURE_CRC32) && defined(__ARM_FEATURE_CRYPTO) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+static int hw_pmull_supported(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+#if defined(__linux__)
+#if defined(__aarch64__) && defined(HWCAP_PMULL)
+    cached = (getauxval(AT_HWCAP) & HWCAP_PMULL) ? 1 : 0;
+#elif defined(__arm__) && defined(HWCAP2_PMULL)
+    cached = (getauxval(AT_HWCAP2) & HWCAP2_PMULL) ? 1 : 0;
+#else
+    cached = 0;
+#endif
+#else
+    cached = 0;
+#endif
+    return cached;
+}
+#endif
+
 uLong ZEXPORT crc32(uLong crc, const Bytef* buf, uInt len) {
     if (buf == Z_NULL) return 0UL;
 #if defined(__ARM_FEATURE_CRC32)
@@ -48,6 +67,32 @@ uLong ZEXPORT crc32(uLong crc, const Bytef* buf, uInt len) {
             c = __crc32b(c, *p++);
             --n;
         }
+#if defined(__ARM_FEATURE_CRYPTO) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+        // 3-way parallel CRC32 + PMULL fold (Gopal et al.): hides Cortex-A72's 2-cycle crc32 latency.
+        // K1 = x^(8*(1024-8)) mod P = 0xbbf2f6d6, K2 = x^(8*(2048-8)) mod P = 0x7b4aa8b7.
+        if (n >= 3072u && hw_pmull_supported()) {
+            while (n >= 3072u) {
+                uint32_t c0 = c, c1 = 0u, c2 = 0u;
+                const uint64_t* w0 = (const uint64_t*)p;
+                const uint64_t* w1 = (const uint64_t*)(p + 1024u);
+                const uint64_t* w2 = (const uint64_t*)(p + 2048u);
+                for (size_t i = 0; i < 128u; i += 2u) {
+                    c0 = __crc32d(c0, w0[i]);
+                    c1 = __crc32d(c1, w1[i]);
+                    c2 = __crc32d(c2, w2[i]);
+                    c0 = __crc32d(c0, w0[i + 1u]);
+                    c1 = __crc32d(c1, w1[i + 1u]);
+                    c2 = __crc32d(c2, w2[i + 1u]);
+                }
+                const uint64x2_t f0 = vreinterpretq_u64_p128(vmull_p64((poly64_t)c0, (poly64_t)0x7b4aa8b7u));
+                const uint64x2_t f1 = vreinterpretq_u64_p128(vmull_p64((poly64_t)c1, (poly64_t)0xbbf2f6d6u));
+                const uint64_t fold = vgetq_lane_u64(veorq_u64(f0, f1), 0);
+                c = __crc32d(0u, fold) ^ c2;
+                p += 3072u;
+                n -= 3072u;
+            }
+        }
+#endif
         while (n >= 32) {
             const uint64_t* w = (const uint64_t*)p;
             c = __crc32d(c, w[0]);
@@ -72,6 +117,32 @@ uLong ZEXPORT crc32(uLong crc, const Bytef* buf, uInt len) {
             c = __crc32b(c, *p++);
             --n;
         }
+#if defined(__ARM_FEATURE_CRYPTO) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+        // 3-way parallel CRC32 + PMULL fold (Gopal et al.): hides Cortex-A72's 2-cycle crc32w latency.
+        // K1 = x^(8*(1024-8)) mod P = 0xbbf2f6d6, K2 = x^(8*(2048-8)) mod P = 0x7b4aa8b7.
+        if (n >= 3072u && hw_pmull_supported()) {
+            while (n >= 3072u) {
+                uint32_t c0 = c, c1 = 0u, c2 = 0u;
+                const uint32_t* w0 = (const uint32_t*)p;
+                const uint32_t* w1 = (const uint32_t*)(p + 1024u);
+                const uint32_t* w2 = (const uint32_t*)(p + 2048u);
+                for (size_t i = 0; i < 256u; i += 2u) {
+                    c0 = __crc32w(c0, w0[i]);
+                    c1 = __crc32w(c1, w1[i]);
+                    c2 = __crc32w(c2, w2[i]);
+                    c0 = __crc32w(c0, w0[i + 1u]);
+                    c1 = __crc32w(c1, w1[i + 1u]);
+                    c2 = __crc32w(c2, w2[i + 1u]);
+                }
+                const uint64x2_t f0 = vreinterpretq_u64_p128(vmull_p64((poly64_t)c0, (poly64_t)0x7b4aa8b7u));
+                const uint64x2_t f1 = vreinterpretq_u64_p128(vmull_p64((poly64_t)c1, (poly64_t)0xbbf2f6d6u));
+                const uint64_t fold = vgetq_lane_u64(veorq_u64(f0, f1), 0);
+                c = __crc32w(__crc32w(0u, (uint32_t)fold), (uint32_t)(fold >> 32)) ^ c2;
+                p += 3072u;
+                n -= 3072u;
+            }
+        }
+#endif
         while (n >= 16) {
             const uint32_t* w = (const uint32_t*)p;
             c = __crc32w(c, w[0]);

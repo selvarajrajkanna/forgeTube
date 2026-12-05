@@ -557,36 +557,33 @@ public:
     static constexpr int kHop = kFft / 4;       // 64 samples = 1.333 ms hop (75% COLA overlap)
     static constexpr int kDelay = kFft - kHop;  // 192 samples = 4.000 ms exact COLA alignment
     static constexpr int kNumSub = 4;
-    static constexpr int kStageTwSize = kFft - 4;    // 4 + 8 + 16 + 32 + 64 + 128 = 252 contiguous twiddles
-    static constexpr int kNumBitRevSwaps = 120;      // (256 - 16 palindromes) / 2 disjoint swap pairs
+    static constexpr int kR4TwSize = 3 * (4 + 16 + 64);  // 252 contiguous radix-4 Stockham twiddles (m = 4, 16, 64)
 
     HfExtender() {
         for (int i = 0; i < kFft; ++i) {
             hann_[i] =
                 static_cast<float>(0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(kFft))));
         }
-        int n_swaps = 0;
-        for (int i = 0; i < kFft; ++i) {
-            int rev = 0;
-            for (int b = 0; b < kLog2Fft; ++b) {
-                if ((i >> b) & 1) rev |= (1 << (kLog2Fft - 1 - b));
-            }
-            if (i < rev) {
-                swap_a_[n_swaps] = static_cast<uint8_t>(i);
-                swap_b_[n_swaps] = static_cast<uint8_t>(rev);
-                ++n_swaps;
-            }
-        }
-        for (int half = 4; half <= kFft / 2; half <<= 1) {
-            const int offset = half - 4;
-            const double step = -kPi / static_cast<double>(half);
-            for (int k = 0; k < half; ++k) {
-                const double ang = step * static_cast<double>(k);
-                const float c = static_cast<float>(std::cos(ang));
-                const float s = static_cast<float>(std::sin(ang));
-                stage_tw_re_[offset + k] = c;
-                stage_tw_im_[offset + k] = s;
-                stage_tw_im_inv_[offset + k] = -s;
+        // Precompute radix-4 Stockham twiddles for m = 4, 16, 64 at offset (m - 4): [w1(0..m-1), w2(0..m-1), w3(0..m-1)].
+        for (int m = 4; m <= kFft / 4; m <<= 2) {
+            const int base = m - 4;
+            const double step = -2.0 * kPi / static_cast<double>(4 * m);
+            for (int k = 0; k < m; ++k) {
+                const double a1 = step * static_cast<double>(k);
+                const double a2 = 2.0 * a1;
+                const double a3 = 3.0 * a1;
+                const float c1 = static_cast<float>(std::cos(a1)), s1 = static_cast<float>(std::sin(a1));
+                const float c2 = static_cast<float>(std::cos(a2)), s2 = static_cast<float>(std::sin(a2));
+                const float c3 = static_cast<float>(std::cos(a3)), s3 = static_cast<float>(std::sin(a3));
+                r4_tw_re_[base + k] = c1;
+                r4_tw_im_[base + k] = s1;
+                r4_tw_im_inv_[base + k] = -s1;
+                r4_tw_re_[base + m + k] = c2;
+                r4_tw_im_[base + m + k] = s2;
+                r4_tw_im_inv_[base + m + k] = -s2;
+                r4_tw_re_[base + 2 * m + k] = c3;
+                r4_tw_im_[base + 2 * m + k] = s3;
+                r4_tw_im_inv_[base + 2 * m + k] = -s3;
             }
         }
         // Stationary per-bin phase dispersion angles in [-2*pi/3, +2*pi/3]: breaks vertical inter-bin
@@ -694,172 +691,215 @@ private:
     static constexpr float kLog2ToDb = 3.010299956639812f;   // 10 * log10(2)
     static constexpr float kDbToLog2 = 0.3321928094887362f;  // 1 / (10 * log10(2))
 
-    // Planar (SoA) radix-2/4 FFT operating directly on fft_re_ / fft_im_ with NEON.
-    void fft_inplace(bool inverse) {
-        // Branchless 120-pair bit-reversal permutation.
-        for (int p = 0; p < kNumBitRevSwaps; ++p) {
-            const int a = swap_a_[p];
-            const int b = swap_b_[p];
-            std::swap(fft_re_[a], fft_re_[b]);
-            std::swap(fft_im_[a], fft_im_[b]);
-        }
+    // 4-stage auto-sort Radix-4 Stockham FFT (N = 256 = 4^4): zero bit-reversal, 25% fewer multiplies on
+    // Cortex-A72's single F0 multiplier pipe, and contiguous NEON loads/stores on every pass.
+    // Note: inverse mode is unscaled (caller folds 1/N into inv_ola to save a full 512-float pass).
+    template <bool Inverse>
+    static void stockham_r4_pass(const float* __restrict sr, const float* __restrict si, float* __restrict dr,
+                                 float* __restrict di, int m, int s, const float* __restrict tw_r,
+                                 const float* __restrict tw_i) {
+        const float* __restrict w1r_tab = tw_r;
+        const float* __restrict w1i_tab = tw_i;
+        const float* __restrict w2r_tab = tw_r + m;
+        const float* __restrict w2i_tab = tw_i + m;
+        const float* __restrict w3r_tab = tw_r + 2 * m;
+        const float* __restrict w3i_tab = tw_i + 2 * m;
+        constexpr int kQuarter = kFft / 4;  // 64
+        for (int j = 0; j < s; ++j) {
+            const int in_b = j * m;
+            const int out_b = j * 4 * m;
+            const float* __restrict s0r = sr + in_b;
+            const float* __restrict s0i = si + in_b;
+            const float* __restrict s1r = s0r + kQuarter;
+            const float* __restrict s1i = s0i + kQuarter;
+            const float* __restrict s2r = s0r + 2 * kQuarter;
+            const float* __restrict s2i = s0i + 2 * kQuarter;
+            const float* __restrict s3r = s0r + 3 * kQuarter;
+            const float* __restrict s3i = s0i + 3 * kQuarter;
+            float* __restrict d0r = dr + out_b;
+            float* __restrict d0i = di + out_b;
+            float* __restrict d1r = d0r + m;
+            float* __restrict d1i = d0i + m;
+            float* __restrict d2r = d0r + 2 * m;
+            float* __restrict d2i = d0i + 2 * m;
+            float* __restrict d3r = d0r + 3 * m;
+            float* __restrict d3i = d0i + 3 * m;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-        // Fused multiply-free radix-4 pass (Stages 1 & 2, len=2 + len=4) across 4 blocks (16 pts) per iter.
-        if (!inverse) {
-            for (int s = 0; s < kFft; s += 16) {
-                const float32x4x4_t x = vld4q_f32(fft_re_.data() + s);
-                const float32x4x4_t y = vld4q_f32(fft_im_.data() + s);
-                const float32x4_t a0r = vaddq_f32(x.val[0], x.val[1]);
-                const float32x4_t a1r = vsubq_f32(x.val[0], x.val[1]);
-                const float32x4_t a2r = vaddq_f32(x.val[2], x.val[3]);
-                const float32x4_t a3r = vsubq_f32(x.val[2], x.val[3]);
-                const float32x4_t a0i = vaddq_f32(y.val[0], y.val[1]);
-                const float32x4_t a1i = vsubq_f32(y.val[0], y.val[1]);
-                const float32x4_t a2i = vaddq_f32(y.val[2], y.val[3]);
-                const float32x4_t a3i = vsubq_f32(y.val[2], y.val[3]);
-                float32x4x4_t or4, oi4;
-                or4.val[0] = vaddq_f32(a0r, a2r);
+            for (int k = 0; k < m; k += 4) {
+                const float32x4_t x1r = vld1q_f32(s1r + k);
+                const float32x4_t x1i = vld1q_f32(s1i + k);
+                const float32x4_t w1r = vld1q_f32(w1r_tab + k);
+                const float32x4_t w1i = vld1q_f32(w1i_tab + k);
+                const float32x4_t t1r = neon_fnma(vmulq_f32(w1r, x1r), w1i, x1i);
+                const float32x4_t t1i = neon_fma(vmulq_f32(w1r, x1i), w1i, x1r);
+
+                const float32x4_t x2r = vld1q_f32(s2r + k);
+                const float32x4_t x2i = vld1q_f32(s2i + k);
+                const float32x4_t w2r = vld1q_f32(w2r_tab + k);
+                const float32x4_t w2i = vld1q_f32(w2i_tab + k);
+                const float32x4_t t2r = neon_fnma(vmulq_f32(w2r, x2r), w2i, x2i);
+                const float32x4_t t2i = neon_fma(vmulq_f32(w2r, x2i), w2i, x2r);
+
+                const float32x4_t x3r = vld1q_f32(s3r + k);
+                const float32x4_t x3i = vld1q_f32(s3i + k);
+                const float32x4_t w3r = vld1q_f32(w3r_tab + k);
+                const float32x4_t w3i = vld1q_f32(w3i_tab + k);
+                const float32x4_t t3r = neon_fnma(vmulq_f32(w3r, x3r), w3i, x3i);
+                const float32x4_t t3i = neon_fma(vmulq_f32(w3r, x3i), w3i, x3r);
+
+                const float32x4_t x0r = vld1q_f32(s0r + k);
+                const float32x4_t x0i = vld1q_f32(s0i + k);
+
+                const float32x4_t a0r = vaddq_f32(x0r, t2r);
+                const float32x4_t a0i = vaddq_f32(x0i, t2i);
+                const float32x4_t a1r = vsubq_f32(x0r, t2r);
+                const float32x4_t a1i = vsubq_f32(x0i, t2i);
+                const float32x4_t a2r = vaddq_f32(t1r, t3r);
+                const float32x4_t a2i = vaddq_f32(t1i, t3i);
+                const float32x4_t a3r = vsubq_f32(t1r, t3r);
+                const float32x4_t a3i = vsubq_f32(t1i, t3i);
+
+                vst1q_f32(d0r + k, vaddq_f32(a0r, a2r));
+                vst1q_f32(d0i + k, vaddq_f32(a0i, a2i));
+                vst1q_f32(d2r + k, vsubq_f32(a0r, a2r));
+                vst1q_f32(d2i + k, vsubq_f32(a0i, a2i));
+                if constexpr (!Inverse) {
+                    vst1q_f32(d1r + k, vaddq_f32(a1r, a3i));
+                    vst1q_f32(d1i + k, vsubq_f32(a1i, a3r));
+                    vst1q_f32(d3r + k, vsubq_f32(a1r, a3i));
+                    vst1q_f32(d3i + k, vaddq_f32(a1i, a3r));
+                } else {
+                    vst1q_f32(d1r + k, vsubq_f32(a1r, a3i));
+                    vst1q_f32(d1i + k, vaddq_f32(a1i, a3r));
+                    vst1q_f32(d3r + k, vaddq_f32(a1r, a3i));
+                    vst1q_f32(d3i + k, vsubq_f32(a1i, a3r));
+                }
+            }
+#else
+            for (int k = 0; k < m; ++k) {
+                const float x0r = s0r[k], x0i = s0i[k];
+                const float x1r = s1r[k], x1i = s1i[k];
+                const float x2r = s2r[k], x2i = s2i[k];
+                const float x3r = s3r[k], x3i = s3i[k];
+
+                const float t1r = w1r_tab[k] * x1r - w1i_tab[k] * x1i;
+                const float t1i = w1r_tab[k] * x1i + w1i_tab[k] * x1r;
+                const float t2r = w2r_tab[k] * x2r - w2i_tab[k] * x2i;
+                const float t2i = w2r_tab[k] * x2i + w2i_tab[k] * x2r;
+                const float t3r = w3r_tab[k] * x3r - w3i_tab[k] * x3i;
+                const float t3i = w3r_tab[k] * x3i + w3i_tab[k] * x3r;
+
+                const float a0r = x0r + t2r, a0i = x0i + t2i;
+                const float a1r = x0r - t2r, a1i = x0i - t2i;
+                const float a2r = t1r + t3r, a2i = t1i + t3i;
+                const float a3r = t1r - t3r, a3i = t1i - t3i;
+
+                d0r[k] = a0r + a2r;
+                d0i[k] = a0i + a2i;
+                d2r[k] = a0r - a2r;
+                d2i[k] = a0i - a2i;
+                if constexpr (!Inverse) {
+                    d1r[k] = a1r + a3i;
+                    d1i[k] = a1i - a3r;
+                    d3r[k] = a1r - a3i;
+                    d3i[k] = a1i + a3r;
+                } else {
+                    d1r[k] = a1r - a3i;
+                    d1i[k] = a1i + a3r;
+                    d3r[k] = a1r + a3i;
+                    d3i[k] = a1i - a3r;
+                }
+            }
+#endif
+        }
+    }
+
+    template <bool Inverse>
+    void fft_stockham() {
+        constexpr int kQuarter = kFft / 4;  // 64
+        const float* __restrict sr = fft_re_.data();
+        const float* __restrict si = fft_im_.data();
+        float* __restrict tr = fft_tmp_re_.data();
+        float* __restrict ti = fft_tmp_im_.data();
+
+        // Pass 0 (m = 1, s = 64): multiply-free radix-4 from fft -> tmp.
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for (int j = 0; j < kQuarter; j += 4) {
+            const float32x4_t x0r = vld1q_f32(sr + j);
+            const float32x4_t x0i = vld1q_f32(si + j);
+            const float32x4_t x1r = vld1q_f32(sr + kQuarter + j);
+            const float32x4_t x1i = vld1q_f32(si + kQuarter + j);
+            const float32x4_t x2r = vld1q_f32(sr + 2 * kQuarter + j);
+            const float32x4_t x2i = vld1q_f32(si + 2 * kQuarter + j);
+            const float32x4_t x3r = vld1q_f32(sr + 3 * kQuarter + j);
+            const float32x4_t x3i = vld1q_f32(si + 3 * kQuarter + j);
+
+            const float32x4_t a0r = vaddq_f32(x0r, x2r);
+            const float32x4_t a0i = vaddq_f32(x0i, x2i);
+            const float32x4_t a1r = vsubq_f32(x0r, x2r);
+            const float32x4_t a1i = vsubq_f32(x0i, x2i);
+            const float32x4_t a2r = vaddq_f32(x1r, x3r);
+            const float32x4_t a2i = vaddq_f32(x1i, x3i);
+            const float32x4_t a3r = vsubq_f32(x1r, x3r);
+            const float32x4_t a3i = vsubq_f32(x1i, x3i);
+
+            float32x4x4_t or4, oi4;
+            or4.val[0] = vaddq_f32(a0r, a2r);
+            oi4.val[0] = vaddq_f32(a0i, a2i);
+            or4.val[2] = vsubq_f32(a0r, a2r);
+            oi4.val[2] = vsubq_f32(a0i, a2i);
+            if constexpr (!Inverse) {
                 or4.val[1] = vaddq_f32(a1r, a3i);
-                or4.val[2] = vsubq_f32(a0r, a2r);
-                or4.val[3] = vsubq_f32(a1r, a3i);
-                oi4.val[0] = vaddq_f32(a0i, a2i);
                 oi4.val[1] = vsubq_f32(a1i, a3r);
-                oi4.val[2] = vsubq_f32(a0i, a2i);
+                or4.val[3] = vsubq_f32(a1r, a3i);
                 oi4.val[3] = vaddq_f32(a1i, a3r);
-                vst4q_f32(fft_re_.data() + s, or4);
-                vst4q_f32(fft_im_.data() + s, oi4);
-            }
-        } else {
-            for (int s = 0; s < kFft; s += 16) {
-                const float32x4x4_t x = vld4q_f32(fft_re_.data() + s);
-                const float32x4x4_t y = vld4q_f32(fft_im_.data() + s);
-                const float32x4_t a0r = vaddq_f32(x.val[0], x.val[1]);
-                const float32x4_t a1r = vsubq_f32(x.val[0], x.val[1]);
-                const float32x4_t a2r = vaddq_f32(x.val[2], x.val[3]);
-                const float32x4_t a3r = vsubq_f32(x.val[2], x.val[3]);
-                const float32x4_t a0i = vaddq_f32(y.val[0], y.val[1]);
-                const float32x4_t a1i = vsubq_f32(y.val[0], y.val[1]);
-                const float32x4_t a2i = vaddq_f32(y.val[2], y.val[3]);
-                const float32x4_t a3i = vsubq_f32(y.val[2], y.val[3]);
-                float32x4x4_t or4, oi4;
-                or4.val[0] = vaddq_f32(a0r, a2r);
+            } else {
                 or4.val[1] = vsubq_f32(a1r, a3i);
-                or4.val[2] = vsubq_f32(a0r, a2r);
-                or4.val[3] = vaddq_f32(a1r, a3i);
-                oi4.val[0] = vaddq_f32(a0i, a2i);
                 oi4.val[1] = vaddq_f32(a1i, a3r);
-                oi4.val[2] = vsubq_f32(a0i, a2i);
+                or4.val[3] = vaddq_f32(a1r, a3i);
                 oi4.val[3] = vsubq_f32(a1i, a3r);
-                vst4q_f32(fft_re_.data() + s, or4);
-                vst4q_f32(fft_im_.data() + s, oi4);
             }
+            vst4q_f32(tr + 4 * j, or4);
+            vst4q_f32(ti + 4 * j, oi4);
         }
 #else
-        // Stage 1 (len = 2, half = 1): w = (1, 0) -> multiply-free.
-        for (int s = 0; s < kFft; s += 2) {
-            const float ur = fft_re_[s], ui = fft_im_[s];
-            const float vr = fft_re_[s + 1], vi = fft_im_[s + 1];
-            fft_re_[s] = ur + vr;
-            fft_im_[s] = ui + vi;
-            fft_re_[s + 1] = ur - vr;
-            fft_im_[s + 1] = ui - vi;
+        for (int j = 0; j < kQuarter; ++j) {
+            const float x0r = sr[j], x0i = si[j];
+            const float x1r = sr[kQuarter + j], x1i = si[kQuarter + j];
+            const float x2r = sr[2 * kQuarter + j], x2i = si[2 * kQuarter + j];
+            const float x3r = sr[3 * kQuarter + j], x3i = si[3 * kQuarter + j];
+            const float a0r = x0r + x2r, a0i = x0i + x2i;
+            const float a1r = x0r - x2r, a1i = x0i - x2i;
+            const float a2r = x1r + x3r, a2i = x1i + x3i;
+            const float a3r = x1r - x3r, a3i = x1i - x3i;
+            tr[4 * j] = a0r + a2r;
+            ti[4 * j] = a0i + a2i;
+            tr[4 * j + 2] = a0r - a2r;
+            ti[4 * j + 2] = a0i - a2i;
+            if constexpr (!Inverse) {
+                tr[4 * j + 1] = a1r + a3i;
+                ti[4 * j + 1] = a1i - a3r;
+                tr[4 * j + 3] = a1r - a3i;
+                ti[4 * j + 3] = a1i + a3r;
+            } else {
+                tr[4 * j + 1] = a1r - a3i;
+                ti[4 * j + 1] = a1i + a3r;
+                tr[4 * j + 3] = a1r + a3i;
+                ti[4 * j + 3] = a1i - a3r;
+            }
         }
-        // Stage 2 (len = 4, half = 2): w0 = (1, 0), w1 = (0, +/-1) -> multiply-free.
-        if (!inverse) {
-            for (int s = 0; s < kFft; s += 4) {
-                const float ur0 = fft_re_[s], ui0 = fft_im_[s];
-                const float vr0 = fft_re_[s + 2], vi0 = fft_im_[s + 2];
-                fft_re_[s] = ur0 + vr0;
-                fft_im_[s] = ui0 + vi0;
-                fft_re_[s + 2] = ur0 - vr0;
-                fft_im_[s + 2] = ui0 - vi0;
+#endif
+        const float* const tw_r = r4_tw_re_.data();
+        const float* const tw_i = Inverse ? r4_tw_im_inv_.data() : r4_tw_im_.data();
+        // Passes 1..3 (m = 4, 16, 64): tmp -> fft -> tmp -> fft (lands back in fft_re_/fft_im_).
+        stockham_r4_pass<Inverse>(tr, ti, fft_re_.data(), fft_im_.data(), 4, 16, tw_r, tw_i);
+        stockham_r4_pass<Inverse>(fft_re_.data(), fft_im_.data(), tr, ti, 16, 4, tw_r + 12, tw_i + 12);
+        stockham_r4_pass<Inverse>(tr, ti, fft_re_.data(), fft_im_.data(), 64, 1, tw_r + 60, tw_i + 60);
+    }
 
-                const float ur1 = fft_re_[s + 1], ui1 = fft_im_[s + 1];
-                const float tr1 = fft_im_[s + 3];
-                const float ti1 = -fft_re_[s + 3];
-                fft_re_[s + 1] = ur1 + tr1;
-                fft_im_[s + 1] = ui1 + ti1;
-                fft_re_[s + 3] = ur1 - tr1;
-                fft_im_[s + 3] = ui1 - ti1;
-            }
-        } else {
-            for (int s = 0; s < kFft; s += 4) {
-                const float ur0 = fft_re_[s], ui0 = fft_im_[s];
-                const float vr0 = fft_re_[s + 2], vi0 = fft_im_[s + 2];
-                fft_re_[s] = ur0 + vr0;
-                fft_im_[s] = ui0 + vi0;
-                fft_re_[s + 2] = ur0 - vr0;
-                fft_im_[s + 2] = ui0 - vi0;
-
-                const float ur1 = fft_re_[s + 1], ui1 = fft_im_[s + 1];
-                const float tr1 = -fft_im_[s + 3];
-                const float ti1 = fft_re_[s + 3];
-                fft_re_[s + 1] = ur1 + tr1;
-                fft_im_[s + 1] = ui1 + ti1;
-                fft_re_[s + 3] = ur1 - tr1;
-                fft_im_[s + 3] = ui1 - ti1;
-            }
-        }
-#endif
-        // Stages 3..8 (len = 8..256, half = 4..128): 4-wide NEON butterflies with contiguous twiddles.
-        const float* const tw_im_base = inverse ? stage_tw_im_inv_.data() : stage_tw_im_.data();
-        for (int len = 8; len <= kFft; len <<= 1) {
-            const int half = len >> 1;
-            const float* __restrict wr_tab = stage_tw_re_.data() + (half - 4);
-            const float* __restrict wi_tab = tw_im_base + (half - 4);
-            for (int start = 0; start < kFft; start += len) {
-                float* __restrict ar = fft_re_.data() + start;
-                float* __restrict ai = fft_im_.data() + start;
-                float* __restrict br = ar + half;
-                float* __restrict bi = ai + half;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-                for (int k = 0; k < half; k += 4) {
-                    const float32x4_t wr = vld1q_f32(wr_tab + k);
-                    const float32x4_t wi = vld1q_f32(wi_tab + k);
-                    const float32x4_t vr = vld1q_f32(br + k);
-                    const float32x4_t vi = vld1q_f32(bi + k);
-                    const float32x4_t tr = neon_fnma(vmulq_f32(wr, vr), wi, vi);
-                    const float32x4_t ti = neon_fma(vmulq_f32(wr, vi), wi, vr);
-                    const float32x4_t ur = vld1q_f32(ar + k);
-                    const float32x4_t ui = vld1q_f32(ai + k);
-                    vst1q_f32(ar + k, vaddq_f32(ur, tr));
-                    vst1q_f32(ai + k, vaddq_f32(ui, ti));
-                    vst1q_f32(br + k, vsubq_f32(ur, tr));
-                    vst1q_f32(bi + k, vsubq_f32(ui, ti));
-                }
-#else
-                for (int k = 0; k < half; ++k) {
-                    const float wr = wr_tab[k];
-                    const float wi = wi_tab[k];
-                    const float vr = br[k];
-                    const float vi = bi[k];
-                    const float tr = wr * vr - wi * vi;
-                    const float ti = wr * vi + wi * vr;
-                    const float ur = ar[k];
-                    const float ui = ai[k];
-                    ar[k] = ur + tr;
-                    ai[k] = ui + ti;
-                    br[k] = ur - tr;
-                    bi[k] = ui - ti;
-                }
-#endif
-            }
-        }
-        if (inverse) {
-            constexpr float inv_n = 1.0f / static_cast<float>(kFft);
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            const float32x4_t inv_v = vdupq_n_f32(inv_n);
-            for (int i = 0; i < kFft; i += 4) {
-                vst1q_f32(fft_re_.data() + i, vmulq_f32(vld1q_f32(fft_re_.data() + i), inv_v));
-                vst1q_f32(fft_im_.data() + i, vmulq_f32(vld1q_f32(fft_im_.data() + i), inv_v));
-            }
-#else
-            for (int i = 0; i < kFft; ++i) {
-                fft_re_[i] *= inv_n;
-                fft_im_[i] *= inv_n;
-            }
-#endif
-        }
+    void fft_inplace(bool inverse) {
+        if (inverse) fft_stockham<true>();
+        else fft_stockham<false>();
     }
 
     static float band_avg(const std::array<float, kFft / 2 + 1>& pwr, int lo, int hi) {
@@ -1326,7 +1366,8 @@ private:
                         }
                     }
                     fft_inplace(true);
-                    constexpr float inv_ola = 1.0f / 1.5f;
+                    // Fuses IFFT 1/kFft normalization with 75%-overlap Hann COLA 1/1.5 scaling.
+                    constexpr float inv_ola = 1.0f / (1.5f * static_cast<float>(kFft));
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
                     {
                         const float32x4_t inv_v = vdupq_n_f32(inv_ola);
@@ -1417,11 +1458,9 @@ private:
     }
 
     alignas(64) std::array<float, kFft> hann_{};
-    alignas(64) std::array<uint8_t, kNumBitRevSwaps> swap_a_{};
-    alignas(64) std::array<uint8_t, kNumBitRevSwaps> swap_b_{};
-    alignas(64) std::array<float, kStageTwSize> stage_tw_re_{};
-    alignas(64) std::array<float, kStageTwSize> stage_tw_im_{};
-    alignas(64) std::array<float, kStageTwSize> stage_tw_im_inv_{};
+    alignas(64) std::array<float, kR4TwSize> r4_tw_re_{};
+    alignas(64) std::array<float, kR4TwSize> r4_tw_im_{};
+    alignas(64) std::array<float, kR4TwSize> r4_tw_im_inv_{};
 
     // Mirrored planar input rings (2x kFft): &in_l_[ring_head_] is always a contiguous 64B-aligned 256-sample window.
     alignas(64) std::array<float, kFft * 2> in_l_{};
@@ -1430,6 +1469,8 @@ private:
     alignas(64) std::array<float, kFft> ola_r_{};
     alignas(64) std::array<float, kFft> fft_re_{};
     alignas(64) std::array<float, kFft> fft_im_{};
+    alignas(64) std::array<float, kFft> fft_tmp_re_{};
+    alignas(64) std::array<float, kFft> fft_tmp_im_{};
     alignas(64) std::array<float, kFft / 2 + 1> spec_l_re_{};
     alignas(64) std::array<float, kFft / 2 + 1> spec_l_im_{};
     alignas(64) std::array<float, kFft / 2 + 1> spec_r_re_{};
