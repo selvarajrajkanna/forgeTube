@@ -4,7 +4,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MBEDTLS_VERSION=4.1.2
-JSON_VERSION=3.12.0
 QUICKJS_VERSION=0.18.0
 EJS_VERSION=0.8.0
 ZLIB_VERSION=1.4
@@ -54,10 +53,6 @@ extract_tar \
   "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2" \
   "-xj" \
   "$DEPS/mbedtls-$MBEDTLS_VERSION"
-
-fetch_file \
-  "https://github.com/nlohmann/json/releases/download/v$JSON_VERSION/json.hpp" \
-  "$DEPS/nlohmann/json.hpp"
 
 # QuickJS-ng (MIT): runs YouTube's player JS to decipher stream URLs of the fallback client.
 extract_tar \

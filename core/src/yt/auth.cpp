@@ -1,21 +1,18 @@
 #include "yt/auth.h"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
-
-#include <nlohmann/json.hpp>
 
 #include "net/http.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/remote_config.h"
+#include "util/yjson.h"
 
 namespace omega::yt {
 namespace {
-
-using json = nlohmann::json;
 
 constexpr const char* kDeviceCodeUrl = "https://oauth2.googleapis.com/device/code";
 constexpr const char* kTokenUrl = "https://oauth2.googleapis.com/token";
@@ -41,7 +38,7 @@ std::string form_escape(const std::string& s) {
     return out;
 }
 
-json post_form(const std::string& url, const std::string& body, int& status, std::string& error) {
+yjson::ReadDoc post_form(const std::string& url, const std::string& body, int& status, std::string& error) {
     net::Request req;
     req.method = "POST";
     req.url = url;
@@ -51,17 +48,16 @@ json post_form(const std::string& url, const std::string& body, int& status, std
     status = res.status;
     if (!res.error.empty()) {
         error = res.error;
-        return json();
+        return {};
     }
-    json j = json::parse(res.body, nullptr, false);
-    return j.is_discarded() ? json() : j;
+    return yjson::ReadDoc::parse(res.body);
 }
 
-std::string oauth_error(const json& j, int status) {
-    if (j.is_object()) {
-        std::string d = j.value("error_description", "");
+std::string oauth_error(yyjson_val* j, int status) {
+    if (yyjson_is_obj(j)) {
+        std::string d = yjson::get_str(j, "error_description");
         if (!d.empty()) return d;
-        std::string e = j.value("error", "");
+        std::string e = yjson::get_str(j, "error");
         if (!e.empty()) return e;
     }
     return "http " + std::to_string(status);
@@ -126,13 +122,18 @@ std::string dir_of(const std::string& path) {
     return slash == std::string::npos ? "" : path.substr(0, slash + 1);
 }
 
-json read_json_file(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) return json();
-    std::stringstream ss;
-    ss << in.rdbuf();
-    json j = json::parse(ss.str(), nullptr, false);
-    return j.is_discarded() ? json() : j;
+yjson::ReadDoc read_json_file(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+        size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n > 0) raw.append(buf, n);
+        if (n < sizeof(buf)) break;
+    }
+    std::fclose(f);
+    return yjson::ReadDoc::parse(raw);
 }
 
 }  // namespace
@@ -159,41 +160,47 @@ Account* Auth::active_locked() {
 std::string Auth::next_id_locked() const {
     int max = 0;
     for (const auto& a : accounts_) {
-        try {
-            max = std::max(max, std::stoi(a.id));
-        } catch (...) {
+        int v = 0;
+        if (std::from_chars(a.id.data(), a.id.data() + a.id.size(), v).ec == std::errc{}) {
+            max = std::max(max, v);
         }
     }
     return std::to_string(max + 1);
 }
 
 void Auth::load_store_locked() {
-    json j = read_json_file(store_path_);
-    if (j.is_object() && j.contains("accounts") && j["accounts"].is_array()) {
-        for (const auto& a : j["accounts"]) {
-            if (!a.is_object()) continue;
+    yjson::ReadDoc doc = read_json_file(store_path_);
+    yyjson_val* j = doc.root();
+    yyjson_val* accs = yyjson_is_obj(j) ? yyjson_obj_get(j, "accounts") : nullptr;
+    if (yyjson_is_arr(accs)) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(accs);
+        while (yyjson_val* a = yyjson_arr_iter_next(&it)) {
+            if (!yyjson_is_obj(a)) continue;
             Account acc;
-            acc.id = a.value("id", "");
-            acc.refresh_token = a.value("refresh_token", "");
-            acc.client_id = a.value("client_id", "");
-            acc.client_secret = a.value("client_secret", "");
-            acc.name = a.value("name", "");
-            acc.handle = a.value("handle", "");
-            acc.photo = a.value("photo", "");
+            acc.id = yjson::get_str(a, "id");
+            acc.refresh_token = yjson::get_str(a, "refresh_token");
+            acc.client_id = yjson::get_str(a, "client_id");
+            acc.client_secret = yjson::get_str(a, "client_secret");
+            acc.name = yjson::get_str(a, "name");
+            acc.handle = yjson::get_str(a, "handle");
+            acc.photo = yjson::get_str(a, "photo");
             if (!acc.id.empty() && !acc.refresh_token.empty()) accounts_.push_back(acc);
         }
-        active_id_ = j.value("active", "");
-    } else if (j.is_object() && !j.value("refresh_token", std::string()).empty()) {
+        active_id_ = yjson::get_str(j, "active");
+    } else if (yyjson_is_obj(j) && !yjson::get_str(j, "refresh_token").empty()) {
         // Legacy single-account format stored at store_path_ itself (e.g. the host tool's file): migrate in place.
-        Account acc{"1", j.value("refresh_token", ""), j.value("client_id", ""), j.value("client_secret", ""), "", "", ""};
+        Account acc{"1", yjson::get_str(j, "refresh_token"), yjson::get_str(j, "client_id"),
+                    yjson::get_str(j, "client_secret"), "", "", ""};
         accounts_.push_back(acc);
         active_id_ = acc.id;
         save_locked();
     } else {
         // No usable store: migrate a legacy auth.json next to it (the app's old single-account file).
-        json lj = read_json_file(legacy_path_);
-        if (lj.is_object() && !lj.value("refresh_token", std::string()).empty()) {
-            Account acc{"1", lj.value("refresh_token", ""), lj.value("client_id", ""), lj.value("client_secret", ""), "", "", ""};
+        yjson::ReadDoc ldoc = read_json_file(legacy_path_);
+        yyjson_val* lj = ldoc.root();
+        if (yyjson_is_obj(lj) && !yjson::get_str(lj, "refresh_token").empty()) {
+            Account acc{"1", yjson::get_str(lj, "refresh_token"), yjson::get_str(lj, "client_id"),
+                        yjson::get_str(lj, "client_secret"), "", "", ""};
             accounts_.push_back(acc);
             active_id_ = acc.id;
             save_locked();
@@ -204,22 +211,31 @@ void Auth::load_store_locked() {
 
 void Auth::save_locked() {
     if (store_path_.empty()) return;
-    json arr = json::array();
+    yjson::MutDoc md;
+    yyjson_mut_val* root = md.obj();
+    md.set_root(root);
+    md.add_int(root, "v", 2);
+    md.add_str(root, "active", active_id_);
+    yyjson_mut_val* arr = md.arr();
     for (const auto& a : accounts_) {
-        arr.push_back({{"id", a.id},
-                       {"refresh_token", a.refresh_token},
-                       {"client_id", a.client_id},
-                       {"client_secret", a.client_secret},
-                       {"name", a.name},
-                       {"handle", a.handle},
-                       {"photo", a.photo}});
+        yyjson_mut_val* item = md.obj();
+        md.add_str(item, "id", a.id);
+        md.add_str(item, "refresh_token", a.refresh_token);
+        md.add_str(item, "client_id", a.client_id);
+        md.add_str(item, "client_secret", a.client_secret);
+        md.add_str(item, "name", a.name);
+        md.add_str(item, "handle", a.handle);
+        md.add_str(item, "photo", a.photo);
+        yyjson_mut_arr_append(arr, item);
     }
-    std::string payload = json{{"v", 2}, {"active", active_id_}, {"accounts", arr}}.dump();
+    md.add_val(root, "accounts", arr);
+    std::string payload = md.dump();
     std::string tmp = store_path_ + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out || !out.write(payload.data(), static_cast<std::streamsize>(payload.size()))) return;
-    }
+    std::FILE* out = std::fopen(tmp.c_str(), "wb");
+    if (!out) return;
+    const bool ok = (std::fwrite(payload.data(), 1, payload.size(), out) == payload.size());
+    std::fclose(out);
+    if (!ok) return;
     std::rename(tmp.c_str(), store_path_.c_str());
 }
 
@@ -282,18 +298,20 @@ bool Auth::begin(DeviceCode& out, std::string& error) {
     std::string cid, csec;
     if (!ensure_identity(cid, csec)) return false;
     int status = 0;
-    json j = post_form(kDeviceCodeUrl, "client_id=" + form_escape(cid) + "&scope=" + form_escape(cfg::str({"oauth", "scope"})), status,
-                       error);
+    yjson::ReadDoc doc = post_form(kDeviceCodeUrl,
+                                   "client_id=" + form_escape(cid) + "&scope=" + form_escape(cfg::str({"oauth", "scope"})),
+                                   status, error);
     if (!error.empty()) return false;
-    if (status != 200 || !j.is_object() || !j.contains("device_code")) {
+    yyjson_val* j = doc.root();
+    if (status != 200 || !yyjson_is_obj(j) || !yyjson_obj_get(j, "device_code")) {
         error = oauth_error(j, status);
         return false;
     }
-    out.device_code = j.value("device_code", "");
-    out.user_code = j.value("user_code", "");
-    out.verification_url = j.value("verification_url", "https://www.google.com/device");
-    out.interval_s = j.value("interval", 5);
-    out.expires_in_s = j.value("expires_in", 1800);
+    out.device_code = yjson::get_str(j, "device_code");
+    out.user_code = yjson::get_str(j, "user_code");
+    out.verification_url = yjson::get_str(j, "verification_url", "https://www.google.com/device");
+    out.interval_s = yjson::get_int(j, "interval", 5);
+    out.expires_in_s = yjson::get_int(j, "expires_in", 1800);
     OLOG("auth: device code issued");  // not the code itself: logs end up in public bug reports
     return true;
 }
@@ -302,29 +320,30 @@ PollResult Auth::poll(const DeviceCode& code, std::string& error) {
     std::string cid, csec;
     if (!ensure_identity(cid, csec)) return PollResult::Failed;
     int status = 0;
-    json j = post_form(kTokenUrl,
-                       "client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec) +
-                           "&device_code=" + form_escape(code.device_code) +
-                           "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code",
-                       status, error);
+    yjson::ReadDoc doc = post_form(kTokenUrl,
+                                   "client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec) +
+                                       "&device_code=" + form_escape(code.device_code) +
+                                       "&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code",
+                                   status, error);
     if (!error.empty()) return PollResult::Failed;
-    if (status == 200 && j.is_object() && j.contains("refresh_token")) {
+    yyjson_val* j = doc.root();
+    if (status == 200 && yyjson_is_obj(j) && yyjson_obj_get(j, "refresh_token")) {
         std::lock_guard<std::mutex> lock(mutex_);
         Account acc;
         acc.id = next_id_locked();
-        acc.refresh_token = j.value("refresh_token", "");
+        acc.refresh_token = yjson::get_str(j, "refresh_token");
         acc.client_id = cid;
         acc.client_secret = csec;
         accounts_.push_back(acc);
         active_id_ = acc.id;  // the newly added account becomes active
-        access_token_ = j.value("access_token", "");
+        access_token_ = yjson::get_str(j, "access_token");
         access_expires_at_ =
-            std::chrono::steady_clock::now() + std::chrono::seconds(std::max(60, j.value("expires_in", 3600) - 60));
+            std::chrono::steady_clock::now() + std::chrono::seconds(std::max(60, yjson::get_int(j, "expires_in", 3600) - 60));
         save_locked();
         OLOG("auth: signed in (%zu account(s))", accounts_.size());
         return PollResult::Done;
     }
-    std::string e = j.is_object() ? j.value("error", "") : "";
+    std::string e = yjson::get_str(j, "error");
     if (e == "authorization_pending") return PollResult::Pending;
     if (e == "slow_down") return PollResult::SlowDown;
     if (e == "access_denied") return PollResult::Denied;
@@ -374,24 +393,25 @@ std::string Auth::access_token(std::string& error) {
     } guard{mutex_, cv_, token_loading_};
 
     int status = 0;
-    json j;
+    yjson::ReadDoc doc;
     {
         // Shared across screens: a leaving page must not abort token refresh for a new screen.
         net::CancelScope shared_scope(nullptr);
-        j = post_form(kTokenUrl,
-                      "grant_type=refresh_token&refresh_token=" + form_escape(refresh_tok) +
-                          "&client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec),
-                      status, error);
+        doc = post_form(kTokenUrl,
+                        "grant_type=refresh_token&refresh_token=" + form_escape(refresh_tok) +
+                            "&client_id=" + form_escape(cid) + "&client_secret=" + form_escape(csec),
+                        status, error);
     }
     if (!error.empty()) return "";
 
+    yyjson_val* j = doc.root();
     std::lock_guard<std::mutex> lock(mutex_);
-    if (status == 200 && j.is_object() && j.contains("access_token")) {
-        std::string tok = j.value("access_token", "");
+    if (status == 200 && yyjson_is_obj(j) && yyjson_obj_get(j, "access_token")) {
+        std::string tok = yjson::get_str(j, "access_token");
         if (active_id_ == req_id) {
             access_token_ = tok;
-            access_expires_at_ =
-                std::chrono::steady_clock::now() + std::chrono::seconds(std::max(60, j.value("expires_in", 3600) - 60));
+            access_expires_at_ = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(std::max(60, yjson::get_int(j, "expires_in", 3600) - 60));
         }
         if (caller_ct && caller_ct->is_aborted()) {
             error = "cancelled";
@@ -400,7 +420,7 @@ std::string Auth::access_token(std::string& error) {
         return tok;
     }
     error = oauth_error(j, status);
-    const std::string err_code = j.is_object() ? j.value("error", "") : "";
+    const std::string err_code = yjson::get_str(j, "error");
     if ((status == 400 || status == 401) && err_code == "invalid_grant") {
         // invalid_grant: this account revoked access or the client rotated; drop it and fall back to the next.
         OLOG("auth: refresh rejected (%s), removing account", error.c_str());

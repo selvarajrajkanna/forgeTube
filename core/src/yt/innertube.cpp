@@ -1,6 +1,5 @@
 #include "yt/innertube.h"
 
-#include <nlohmann/json.hpp>
 #include <yyjson.h>
 
 #include <algorithm>
@@ -8,6 +7,7 @@
 #include <charconv>
 #include <condition_variable>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -16,13 +16,12 @@
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/remote_config.h"
+#include "util/yjson.h"
 #include "yt/auth.h"
 #include "yt/js_solver.h"
 
 namespace omega::yt {
 namespace {
-
-using json = nlohmann::json;
 
 // Single-flight short-lived in-memory cache for /youtubei/v1/next watch-page responses so concurrent
 // Client::related() and Client::details() on the same video share one ~1.5 MB network round-trip.
@@ -113,26 +112,46 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
 
 // One InnerTube client as described by remote-config.json ("player", "browse" or "search").
 struct ClientDef {
-    json client;  // context.client
-    std::string user_agent, version, name_id;
+    std::string name, user_agent, version, name_id, visitor, context_json;
 };
 
-ClientDef client_def_from(const json& c, const std::string& visitor, const std::string& version_override = "") {
+ClientDef client_def_from(const cfg::ClientConfig& c, const std::string& visitor,
+                          const std::string& version_override = "") {
     ClientDef d;
-    d.user_agent = c.value("userAgent", "");
-    d.version = version_override.empty() ? c.value("clientVersion", "") : version_override;
-    d.name_id = std::to_string(c.value("clientNameId", 0));
-    d.client = c.value("context", json::object());
-    d.client["clientName"] = c.value("clientName", "");
-    d.client["clientVersion"] = d.version;
-    d.client["hl"] = cfg::language();
-    d.client["gl"] = cfg::region();
-    if (!visitor.empty()) d.client["visitorData"] = visitor;
+    d.name = c.client_name;
+    d.user_agent = c.user_agent;
+    d.version = version_override.empty() ? c.client_version : version_override;
+    d.name_id = std::to_string(c.client_name_id);
+    d.visitor = visitor;
+    d.context_json = c.context_json;
     return d;
 }
 
 ClientDef client_def(const char* role, const std::string& visitor, const std::string& version_override = "") {
-    return client_def_from(cfg::obj({"innertube", role}), visitor, version_override);
+    return client_def_from(cfg::client(role), visitor, version_override);
+}
+
+yyjson_mut_val* make_context_body(yjson::MutDoc& md, const ClientDef& d) {
+    yyjson_mut_val* body = md.obj();
+    md.set_root(body);
+    yyjson_mut_val* client = md.copy_obj_from_json(d.context_json);
+    md.put_str(client, "clientName", d.name);
+    md.put_str(client, "clientVersion", d.version);
+    md.put_str(client, "hl", cfg::language());
+    md.put_str(client, "gl", cfg::region());
+    if (!d.visitor.empty()) md.put_str(client, "visitorData", d.visitor);
+    yyjson_mut_val* ctx = md.obj();
+    md.add_val(ctx, "client", client);
+    md.add_val(body, "context", ctx);
+    return body;
+}
+
+std::string dump_body(const ClientDef& d,
+                      std::initializer_list<std::pair<const char*, std::string_view>> fields = {}) {
+    yjson::MutDoc md;
+    yyjson_mut_val* body = make_context_body(md, d);
+    for (const auto& kv : fields) md.add_str(body, kv.first, kv.second);
+    return md.dump();
 }
 
 net::Headers client_headers(const ClientDef& d, const std::string& visitor) {
@@ -606,16 +625,27 @@ std::string drop_param(const std::string& url, const std::string& name) {
 }
 
 // POST to an InnerTube endpoint as the signed-in account (TV client + Bearer), as YouTube's TV app does.
-net::Response post_as_account(const std::string& endpoint, json body, const std::string& access_token) {
+template <typename FillFn>
+net::Response post_as_account_fn(const std::string& endpoint, const std::string& access_token, FillFn&& fill) {
     ClientDef def = client_def("browse", "");
-    body["context"] = {{"client", def.client}};
+    yjson::MutDoc md;
+    yyjson_mut_val* body = make_context_body(md, def);
+    fill(md, body);
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/" + endpoint + "?prettyPrint=false";
     req.headers = client_headers(def, "");
     req.headers.emplace_back("Authorization", "Bearer " + access_token);
-    req.body = body.dump();
+    req.body = md.dump();
     return net::fetch(req);
+}
+
+net::Response post_as_account(const std::string& endpoint,
+                              std::initializer_list<std::pair<const char*, std::string_view>> fields,
+                              const std::string& access_token) {
+    return post_as_account_fn(endpoint, access_token, [&](yjson::MutDoc& md, yyjson_mut_val* body) {
+        for (const auto& kv : fields) md.add_str(body, kv.first, kv.second);
+    });
 }
 
 std::string http_error(const char* what, const net::Response& res) {
@@ -961,35 +991,6 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
 
 net::Headers Client::stream_headers() const { return {{"User-Agent", cfg::str({"innertube", "player", "userAgent"})}}; }
 
-namespace {
-
-// The player clients to try, in order (remote-config innertube.playerClients, as yt-dlp's client list).
-// Older configs only have "player" (direct URLs) and "playerFallback" (TV client, deciphered, account retry).
-// include_disabled: also the entries with "enabled": false (dev tooling picking one by name).
-std::vector<json> player_clients(bool include_disabled) {
-    json all = cfg::snapshot();
-    const json* list = nullptr;
-    if (all.contains("innertube") && all["innertube"].contains("playerClients")) list = &all["innertube"]["playerClients"];
-    std::vector<json> out;
-    if (list && list->is_array()) {
-        for (const json& c : *list)
-            if (c.is_object() && !c.value("clientName", "").empty() && (include_disabled || c.value("enabled", true)))
-                out.push_back(c);
-        if (!out.empty()) return out;
-    }
-    json primary = cfg::obj({"innertube", "player"});
-    if (!primary.value("clientName", "").empty()) out.push_back(primary);
-    json fallback = cfg::obj({"innertube", "playerFallback"});
-    if (!fallback.value("clientName", "").empty()) {
-        fallback["decipher"] = true;
-        fallback["auth"] = "retry";
-        out.push_back(fallback);
-    }
-    return out;
-}
-
-}  // namespace
-
 bool Client::player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client,
                     bool prefer_auth) {
     refusal_ = {};
@@ -1003,7 +1004,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     // Always in the config's order, not the last client that worked first: after one video only TVHTML5 could
     // play, every video went through it (player JS + googlevideo refusing its URLs for ~5 s) while VISIONOS,
     // ~1 s, would have played them. A refused VISIONOS costs ~0.2 s.
-    std::vector<json> clients = player_clients(!only_client.empty());
+    std::vector<cfg::ClientConfig> clients = cfg::player_clients(!only_client.empty());
     std::string errors;
     bool prior_auth_needed = !have_visitor || prefer_auth;
     for (size_t i = 0; i < clients.size(); i++) {
@@ -1011,11 +1012,11 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
             error = "cancelled";
             return false;
         }
-        const json& c = clients[i];
-        std::string name = c.value("clientName", "");
+        const cfg::ClientConfig& c = clients[i];
+        const std::string& name = c.client_name;
         if (!only_client.empty() && name != only_client) continue;
         if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
-        if (!have_visitor && c.value("auth", "never") == "never") continue;
+        if (!have_visitor && c.auth == "never") continue;
         std::string err;
         if (try_client(c, video_id, visitor, out, err, prior_auth_needed)) {
             out.client = name;
@@ -1032,11 +1033,11 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
 
 // One client: deciphering when its URLs need the player JS, and (auth "retry") once more as the signed-in
 // account when YouTube wants a login (bot check, age); auth "always" sends the account right away.
-bool Client::try_client(const json& c, const std::string& video_id, const std::string& visitor, VideoInfo& out,
-                        std::string& error, bool prefer_auth) {
-    bool decipher = c.value("decipher", false);
+bool Client::try_client(const cfg::ClientConfig& c, const std::string& video_id, const std::string& visitor,
+                        VideoInfo& out, std::string& error, bool prefer_auth) {
+    const bool decipher = c.decipher;
     if (decipher && !shared_decipher().ensure(error)) return false;
-    std::string auth = c.value("auth", "never");
+    const std::string& auth = c.auth;
     std::string token;
     if (auth != "never" && shared_auth().signed_in()) {
         std::string token_error;
@@ -1066,36 +1067,34 @@ bool Client::try_client(const json& c, const std::string& video_id, const std::s
     return false;
 }
 
-bool Client::player_with(const json& c, const std::string& video_id, const std::string& visitor, VideoInfo& out,
-                         std::string& error, const std::string& access_token) {
-    bool decipher = c.value("decipher", false);
+bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id, const std::string& visitor,
+                         VideoInfo& out, std::string& error, const std::string& access_token) {
+    const bool decipher = c.decipher;
     const std::string empty_visitor;
     const std::string& eff_visitor = access_token.empty() ? visitor : empty_visitor;
     ClientDef def = client_def_from(c, eff_visitor);
-    json body = {
-        {"context", {{"client", def.client}}},
-        {"videoId", video_id},
-        {"contentCheckOk", true},
-        {"racyCheckOk", true},
-    };
-    json playback_context = json::object();
-    json cpc = {{"html5Preference", "HTML5_PREF_WANTS"}};
-    if (decipher) {
-        cpc["signatureTimestamp"] = shared_decipher().signature_timestamp();
-    }
-    playback_context["contentPlaybackContext"] = std::move(cpc);
-    playback_context["devicePlaybackCapabilities"] = {
-        {"supportsAv1", true},
-        {"supportsVp9", true},
-        {"hdrCapable", true}
-    };
-    body["playbackContext"] = std::move(playback_context);
+    yjson::MutDoc md;
+    yyjson_mut_val* body = make_context_body(md, def);
+    md.add_str(body, "videoId", video_id);
+    md.add_bool(body, "contentCheckOk", true);
+    md.add_bool(body, "racyCheckOk", true);
+    yyjson_mut_val* cpc = md.obj();
+    md.add_str(cpc, "html5Preference", "HTML5_PREF_WANTS");
+    if (decipher) md.add_int(cpc, "signatureTimestamp", shared_decipher().signature_timestamp());
+    yyjson_mut_val* caps = md.obj();
+    md.add_bool(caps, "supportsAv1", true);
+    md.add_bool(caps, "supportsVp9", true);
+    md.add_bool(caps, "hdrCapable", true);
+    yyjson_mut_val* pctx = md.obj();
+    md.add_val(pctx, "contentPlaybackContext", cpc);
+    md.add_val(pctx, "devicePlaybackCapabilities", caps);
+    md.add_val(body, "playbackContext", pctx);
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     req.headers = client_headers(def, eff_visitor);
     if (!access_token.empty()) req.headers.emplace_back("Authorization", "Bearer " + access_token);
-    req.body = body.dump();
+    req.body = md.dump();
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "player: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
@@ -1298,7 +1297,7 @@ bool Client::player_with(const json& c, const std::string& video_id, const std::
         }
     }
     OLOG("yt: '%s' by %s, %llds, %zu formats (%s client%s)", out.title.c_str(), out.author.c_str(),
-         static_cast<long long>(out.length_s), out.formats.size(), def.client.value("clientName", "").c_str(),
+         static_cast<long long>(out.length_s), out.formats.size(), def.name.c_str(),
          failed ? (", " + std::to_string(failed) + " not deciphered").c_str() : "");
     if (out.formats.empty()) {
         if (total_adaptive == 0) {
@@ -1316,17 +1315,11 @@ bool Client::search(const std::string& query, const std::string& continuation, F
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}};
-    if (continuation.empty()) {
-        body["query"] = query;
-    } else {
-        body["continuation"] = continuation;
-    }
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = continuation.empty() ? dump_body(def, {{"query", query}}) : dump_body(def, {{"continuation", continuation}});
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "search: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
@@ -1349,12 +1342,11 @@ bool Client::playlist(const std::string& video_id, const std::string& playlist_i
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}, {"videoId", video_id}, {"playlistId", playlist_id}};
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = dump_body(def, {{"videoId", video_id}, {"playlistId", playlist_id}});
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "playlist: "+ (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
@@ -1405,14 +1397,12 @@ bool Client::playlist_page(const std::string& playlist_id, const std::string& co
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}};
-    if (continuation.empty()) body["browseId"] = "VL" + playlist_id;
-    else body["continuation"] = continuation;
+    std::string vl = "VL" + playlist_id;
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = continuation.empty() ? dump_body(def, {{"browseId", vl}}) : dump_body(def, {{"continuation", continuation}});
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = http_error("playlist", res);
@@ -1439,11 +1429,13 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     // Read singleColumnWatchNextResults.results in order (not the whole JSON tree), and promote
     // YouTube's organic autoplay pick to index 0 for Up Next.
     if (!access_token.empty()) {
-        json tv_params = continuation.empty() ? json{{"videoId", video_id}} : json{{"continuation", continuation}};
+        auto fetch_tv = [&] {
+            return continuation.empty() ? post_as_account("next", {{"videoId", video_id}}, access_token)
+                                        : post_as_account("next", {{"continuation", continuation}}, access_token);
+        };
         net::Response tv = continuation.empty()
-                               ? fetch_watch_next_cached("tv:" + video_id + ":" + access_token,
-                                                         [&] { return post_as_account("next", tv_params, access_token); })
-                               : post_as_account("next", tv_params, access_token);
+                               ? fetch_watch_next_cached("tv:" + video_id + ":" + access_token, fetch_tv)
+                               : fetch_tv();
         YDoc tdoc = tv.ok() ? yparse(tv.body) : YDoc();
         yyjson_val* t = tdoc.root();
         if (yyjson_is_obj(t)) {
@@ -1497,17 +1489,11 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}};
-    if (continuation.empty()) {
-        body["videoId"] = video_id;
-    } else {
-        body["continuation"] = continuation;
-    }
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = continuation.empty() ? dump_body(def, {{"videoId", video_id}}) : dump_body(def, {{"continuation", continuation}});
     net::Response res = continuation.empty()
                             ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
                             : net::fetch(req);
@@ -1754,12 +1740,11 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}, {"videoId", video_id}};
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = dump_body(def, {{"videoId", video_id}});
 
     // Fetch the account's subscription state (TV "next") concurrently with the WEB "next" page.
     net::Response tv;
@@ -1857,18 +1842,13 @@ bool Client::channel(const std::string& channel_id, const std::string& continuat
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    json body = {{"context", {{"client", def.client}}}};
-    if (continuation.empty()) {
-        body["browseId"] = channel_id;
-        body["params"] = "EgZ2aWRlb3PyBgQKAjoA";  // "Vidéos" tab
-    } else {
-        body["continuation"] = continuation;
-    }
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
     req.headers = client_headers(def, visitor);
-    req.body = body.dump();
+    req.body = continuation.empty()
+                   ? dump_body(def, {{"browseId", channel_id}, {"params", "EgZ2aWRlb3PyBgQKAjoA"}})  // "Vidéos" tab
+                   : dump_body(def, {{"continuation", continuation}});
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = http_error("channel", res);
@@ -2145,13 +2125,12 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
-    auto next = [&](json body, YDoc& doc) {
-        body["context"] = {{"client", def.client}};
+    auto next = [&](std::initializer_list<std::pair<const char*, std::string_view>> fields, YDoc& doc) {
         net::Request req;
         req.method = "POST";
         req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
         req.headers = client_headers(def, visitor);
-        req.body = body.dump();
+        req.body = dump_body(def, fields);
         net::Response res = net::fetch(req);
         if (!res.ok()) {
             error = http_error("comments", res);
@@ -2239,15 +2218,12 @@ bool Client::warm_visitor(std::string& error) {
 bool Client::browse(const std::string& browse_id, const std::string& continuation, const std::string& access_token,
                     Feed& out, std::string& error) {
     ClientDef def = client_def("browse", "");
-    json body = {{"context", {{"client", def.client}}}};
-    if (continuation.empty()) body["browseId"] = browse_id;
-    else body["continuation"] = continuation;
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
     req.headers = client_headers(def, "");
     req.headers.emplace_back("Authorization", "Bearer " + access_token);
-    req.body = body.dump();
+    req.body = continuation.empty() ? dump_body(def, {{"browseId", browse_id}}) : dump_body(def, {{"continuation", continuation}});
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "browse " + browse_id + ": " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
@@ -2542,7 +2518,11 @@ bool fetch_captions(const std::string& url, const std::string& translate_to, std
 
 bool set_subscribed(const std::string& channel_id, bool subscribe, const std::string& access_token, std::string& error) {
     std::string endpoint = subscribe ? "subscription/subscribe" : "subscription/unsubscribe";
-    net::Response res = post_as_account(endpoint, {{"channelIds", json::array({channel_id})}}, access_token);
+    net::Response res = post_as_account_fn(endpoint, access_token, [&](yjson::MutDoc& md, yyjson_mut_val* body) {
+        yyjson_mut_val* ids = md.arr();
+        yyjson_mut_arr_append(ids, md.str_val(channel_id));
+        md.add_val(body, "channelIds", ids);
+    });
     if (!res.ok()) {
         error = http_error(endpoint.c_str(), res);
         return false;
@@ -2554,9 +2534,10 @@ bool set_subscribed(const std::string& channel_id, bool subscribe, const std::st
 namespace {
 
 // A comment or reply creation: only a succeeded status or the new comment itself counts (a 200 can be a refusal).
-bool create_comment_request(const char* endpoint, const json& body, const std::string& access_token, Comment& out,
-                            std::string& error) {
-    net::Response res = post_as_account(endpoint, body, access_token);
+bool create_comment_request(const char* endpoint,
+                            std::initializer_list<std::pair<const char*, std::string_view>> fields,
+                            const std::string& access_token, Comment& out, std::string& error) {
+    net::Response res = post_as_account(endpoint, fields, access_token);
     if (!res.ok()) {
         error = http_error(endpoint, res);
         OLOG("yt: %s %s", error.c_str(), res.body.substr(0, 300).c_str());
@@ -2604,8 +2585,13 @@ bool comment_action(const std::string& video_id, const std::string& comment_id, 
         error = "comment action '" + action + "' not supported";
         return false;
     }
-    json body = {{"actions", json::array({comment_action_params(type, undo, video_id, comment_id)})}};
-    net::Response res = post_as_account("comment/perform_comment_action", body, access_token);
+    std::string act = comment_action_params(type, undo, video_id, comment_id);
+    net::Response res =
+        post_as_account_fn("comment/perform_comment_action", access_token, [&](yjson::MutDoc& md, yyjson_mut_val* body) {
+            yyjson_mut_val* actions = md.arr();
+            yyjson_mut_arr_append(actions, md.str_val(act));
+            md.add_val(body, "actions", actions);
+        });
     if (!res.ok()) {
         error = http_error("comment action", res);
         OLOG("yt: %s %s", error.c_str(), res.body.substr(0, 300).c_str());
@@ -2630,13 +2616,12 @@ bool comment_action(const std::string& video_id, const std::string& comment_id, 
 
 bool account_info(const std::string& access_token, AccountInfo& out, std::string& error) {
     ClientDef def = client_def("browse", "");
-    json body = {{"context", {{"client", def.client}}}};
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false";
     req.headers = client_headers(def, "");
     req.headers.emplace_back("Authorization", "Bearer " + access_token);
-    req.body = body.dump();
+    req.body = dump_body(def);
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         error = "accounts_list: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);

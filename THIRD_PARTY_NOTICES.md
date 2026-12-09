@@ -8,7 +8,7 @@ ForgeTube reuses the following work. Thanks to their authors.
 | [SmartTube](https://github.com/yuliskov/SmartTube) (C) 2020-present yuliskov: interface the UI follows, and the icons | `app/ForgeTube/res/icons/` (see `LICENSE-SmartTube.txt` there) | MIT |
 | [Material Icons](https://github.com/google/material-design-icons) (C) Google: player and settings icons added for 1.0 (subtitles, audio_track, repeat, info, info_outline, check, logout, person, shield, view_list, language, thumb_up, thumb_down) | `app/ForgeTube/res/icons/` | Apache-2.0 |
 | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 4.1 LTS | fetched by `scripts/fetch-deps.sh`, linked into the core | Apache-2.0 |
-| [nlohmann/json](https://github.com/nlohmann/json) 3.12 | fetched by `scripts/fetch-deps.sh` | MIT |
+| [yyjson](https://github.com/ibireme/yyjson) 0.12 | fetched by `scripts/fetch-deps.sh`, linked into the core | MIT |
 | [QR Code generator](https://github.com/nayuki/QR-Code-generator) by Project Nayuki | fetched by `scripts/fetch-deps.sh` | MIT |
 | [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 0.18 (C) Fabrice Bellard, Charlie Gordon and the quickjs-ng contributors | fetched by `scripts/fetch-deps.sh`, linked into the core (fallback client deciphering) | MIT |
 | [Opus](https://opus-codec.org) 1.6.1 (C) Xiph.Org Foundation and contributors | fetched by `scripts/fetch-deps.sh`, linked into the core (floating-point Opus decoding) | BSD-3-Clause |

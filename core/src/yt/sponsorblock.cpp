@@ -2,11 +2,10 @@
 
 #include <psa/crypto.h>
 
-#include <nlohmann/json.hpp>
-
 #include "net/http.h"
 #include "util/log.h"
 #include "util/remote_config.h"
+#include "util/yjson.h"
 
 namespace omega::yt {
 namespace {
@@ -47,17 +46,26 @@ bool sponsor_segments(const std::string& video_id, std::vector<SkipSegment>& out
         error = "sponsorblock: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
         return false;
     }
-    nlohmann::json r = nlohmann::json::parse(res.body, nullptr, false);
-    if (!r.is_array()) {
+    yjson::ReadDoc doc = yjson::ReadDoc::parse(res.body);
+    yyjson_val* root = doc.root();
+    if (!yyjson_is_arr(root)) {
         error = "sponsorblock: invalid json";
         return false;
     }
-    for (const auto& video : r) {
-        if (video.value("videoID", "") != video_id) continue;
-        for (const auto& seg : video.value("segments", nlohmann::json::array())) {
-            const auto& range = seg.value("segment", nlohmann::json::array());
-            if (range.size() != 2 || !range[0].is_number() || !range[1].is_number()) continue;
-            out.push_back({seg.value("category", ""), range[0].get<double>(), range[1].get<double>()});
+    yyjson_arr_iter vit = yyjson_arr_iter_with(root);
+    while (yyjson_val* video = yyjson_arr_iter_next(&vit)) {
+        if (!yyjson_is_obj(video) || yjson::get_str(video, "videoID") != video_id) continue;
+        yyjson_val* segs = yyjson_obj_get(video, "segments");
+        if (!yyjson_is_arr(segs)) continue;
+        yyjson_arr_iter sit = yyjson_arr_iter_with(segs);
+        while (yyjson_val* seg = yyjson_arr_iter_next(&sit)) {
+            if (!yyjson_is_obj(seg)) continue;
+            yyjson_val* range = yyjson_obj_get(seg, "segment");
+            if (!yyjson_is_arr(range) || yyjson_arr_size(range) != 2) continue;
+            yyjson_val* r0 = yyjson_arr_get(range, 0);
+            yyjson_val* r1 = yyjson_arr_get(range, 1);
+            if (!yyjson_is_num(r0) || !yyjson_is_num(r1)) continue;
+            out.push_back({yjson::get_str(seg, "category"), yyjson_get_num(r0), yyjson_get_num(r1)});
         }
     }
     OLOG("sponsorblock %s: %zu segments", video_id.c_str(), out.size());

@@ -151,7 +151,7 @@ add_library(omegacore SHARED
     src/player/player.cpp
 )
 target_include_directories(omegacore PUBLIC include PRIVATE src ${OMEGA_DEPS})
-target_compile_options(omegacore PRIVATE -Wall -Wextra -O3 $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>)
+target_compile_options(omegacore PRIVATE -Wall -Wextra -O3 $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions> $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>)
 set_target_properties(omegacore PROPERTIES CXX_VISIBILITY_PRESET hidden)
 # Safe hardware math flags & 16B A72 fetch-block alignment for audio DSP (ARMv8 vfma & vsqrt without -ffast-math hazards).
 set_source_files_properties(src/audio/dsp.cpp PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-ffp-contract=fast;-falign-loops=16;-falign-functions=16;-falign-jumps=16")
@@ -171,11 +171,13 @@ endforeach()
 if(OMEGA_HOST_TOOLS)
     add_executable(mp4dump tools/mp4dump.cpp src/media/demuxer.cpp src/media/mp4.cpp src/media/webm.cpp)
     target_include_directories(mp4dump PRIVATE src)
+    target_compile_options(mp4dump PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions>)
     # Fetches a YouTube video's formats and downloads ranges with the same code the TV runs.
     add_executable(ytcheck tools/ytcheck.cpp src/media/demuxer.cpp src/media/mp4.cpp src/media/webm.cpp src/yt/innertube.cpp src/yt/js_solver.cpp ${CMAKE_CURRENT_BINARY_DIR}/ejs.cpp src/yt/auth.cpp src/yt/sponsorblock.cpp src/net/http.cpp src/util/log.cpp
                    src/util/remote_config.cpp ${CMAKE_CURRENT_BINARY_DIR}/cacert.cpp
                    ${CMAKE_CURRENT_BINARY_DIR}/remote_config_default.cpp)
     target_include_directories(ytcheck PRIVATE src ${OMEGA_DEPS})
+    target_compile_options(ytcheck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions>)
     target_link_libraries(ytcheck PRIVATE mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson Threads::Threads)
 endif()
 

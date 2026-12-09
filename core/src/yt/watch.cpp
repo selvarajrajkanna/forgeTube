@@ -10,20 +10,17 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-#include <yyjson.h>
-
 #include "net/http.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/remote_config.h"
+#include "util/yjson.h"
 #include "yt/auth.h"
 #include "yt/js_solver.h"
 
 namespace omega::yt {
 namespace {
 
-using json = nlohmann::json;
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
 std::string make_cpn() {
@@ -98,49 +95,60 @@ std::string ystr_at(yyjson_val* obj, const char* key) {
 // Fetch the account's tracking URLs with a signed-in TVHTML5 /player call.
 // Uses the TVHTML5 player client (5.x + playbackContext + signatureTimestamp) first — matching the
 // signed-in /player call in innertube.cpp — then falls back to innertube.browse if needed.
-bool tracking_urls_with(const json& c, const std::string& video_id, const std::string& token, int sts,
+bool tracking_urls_with(const cfg::ClientConfig& c, const std::string& video_id, const std::string& token, int sts,
                         TrackingUrls& out, std::string& playability_diag) {
-    json client = c.value("context", json::object());
-    const std::string cname = c.value("clientName", "");
-    const std::string cver = c.value("clientVersion", "");
-    const std::string ua = c.value("userAgent", "");
+    const std::string& cname = c.client_name;
+    const std::string& cver = c.client_version;
+    const std::string& ua = c.user_agent;
     if (cname.empty()) return false;
-    client["clientName"] = cname;
-    client["clientVersion"] = cver;
-    client["hl"] = cfg::language();
-    client["gl"] = cfg::region();
-    json cpc = {{"html5Preference", "HTML5_PREF_WANTS"}};
-    if (sts > 0) cpc["signatureTimestamp"] = sts;
-    json body = {{"context", {{"client", client}}},
-                 {"videoId", video_id},
-                 {"contentCheckOk", true},
-                 {"racyCheckOk", true},
-                 {"playbackContext",
-                  {{"contentPlaybackContext", std::move(cpc)},
-                   {"devicePlaybackCapabilities",
-                    {{"supportsAv1", true}, {"supportsVp9", true}, {"hdrCapable", true}}}}}};
+    yjson::MutDoc md;
+    yyjson_mut_val* body = md.obj();
+    md.set_root(body);
+    yyjson_mut_val* client = md.copy_obj_from_json(c.context_json);
+    md.put_str(client, "clientName", cname);
+    md.put_str(client, "clientVersion", cver);
+    md.put_str(client, "hl", cfg::language());
+    md.put_str(client, "gl", cfg::region());
+    yyjson_mut_val* ctx = md.obj();
+    md.add_val(ctx, "client", client);
+    md.add_val(body, "context", ctx);
+    md.add_str(body, "videoId", video_id);
+    md.add_bool(body, "contentCheckOk", true);
+    md.add_bool(body, "racyCheckOk", true);
+    yyjson_mut_val* cpc = md.obj();
+    md.add_str(cpc, "html5Preference", "HTML5_PREF_WANTS");
+    if (sts > 0) md.add_int(cpc, "signatureTimestamp", sts);
+    yyjson_mut_val* caps = md.obj();
+    md.add_bool(caps, "supportsAv1", true);
+    md.add_bool(caps, "supportsVp9", true);
+    md.add_bool(caps, "hdrCapable", true);
+    yyjson_mut_val* pctx = md.obj();
+    md.add_val(pctx, "contentPlaybackContext", cpc);
+    md.add_val(pctx, "devicePlaybackCapabilities", caps);
+    md.add_val(body, "playbackContext", pctx);
+
     net::Request req;
     req.method = "POST";
     req.url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     req.headers = {{"Content-Type", "application/json"},
                    {"User-Agent", ua},
-                   {"X-YouTube-Client-Name", std::to_string(c.value("clientNameId", 7))},
+                   {"X-YouTube-Client-Name", std::to_string(c.client_name_id > 0 ? c.client_name_id : 7)},
                    {"X-YouTube-Client-Version", cver},
                    {"Authorization", "Bearer " + token},
                    {"Origin", "https://www.youtube.com"}};
-    req.body = body.dump();
+    req.body = md.dump();
     net::Response res = net::fetch(req);
     if (!res.ok()) {
         playability_diag = "http " + std::to_string(res.status) + (res.error.empty() ? "" : " " + res.error);
         OLOG("history: tracking player (%s %s) %s", cname.c_str(), cver.c_str(), playability_diag.c_str());
         return false;
     }
-    yyjson_doc* doc = yyjson_read(res.body.data(), res.body.size(), 0);
+    yjson::ReadDoc doc = yjson::ReadDoc::parse(res.body);
     if (!doc) {
         playability_diag = "invalid json";
         return false;
     }
-    yyjson_val* root = yyjson_doc_get_root(doc);
+    yyjson_val* root = doc.root();
     yyjson_val* pt = yyjson_is_obj(root) ? yyjson_obj_get(root, "playbackTracking") : nullptr;
     if (yyjson_is_obj(pt)) {
         out.playback = ystr_at(yyjson_obj_get(pt, "videostatsPlaybackUrl"), "baseUrl");
@@ -152,7 +160,6 @@ bool tracking_urls_with(const json& c, const std::string& video_id, const std::s
         std::string rs = ystr_at(ps, "reason");
         playability_diag = st.empty() ? "no playbackTracking" : (st + (rs.empty() ? "" : ": " + rs));
     }
-    yyjson_doc_free(doc);
     if (!out.playback.empty()) {
         out.client_name = cname;
         out.client_version = cver;
@@ -169,24 +176,20 @@ bool tracking_urls(const std::string& video_id, const std::string& token, Tracki
         std::string err;
         if (shared_decipher().ensure(err)) sts = shared_decipher().signature_timestamp();
     }
-    std::vector<json> candidates;
+    std::vector<cfg::ClientConfig> candidates;
     // Prefer the TVHTML5 player client (same client that succeeds signed-in in innertube.cpp).
-    json all = cfg::snapshot();
-    if (all.contains("innertube") && all["innertube"].contains("playerClients") &&
-        all["innertube"]["playerClients"].is_array()) {
-        for (const auto& entry : all["innertube"]["playerClients"]) {
-            if (entry.is_object() && entry.value("enabled", true) && entry.value("clientName", "") == "TVHTML5") {
-                candidates.push_back(entry);
-                break;
-            }
+    for (const auto& entry : cfg::player_clients(false)) {
+        if (entry.client_name == "TVHTML5") {
+            candidates.push_back(entry);
+            break;
         }
     }
     if (candidates.empty()) {
-        json fb = cfg::obj({"innertube", "playerFallback"});
-        if (!fb.empty()) candidates.push_back(std::move(fb));
+        cfg::ClientConfig fb = cfg::client("playerFallback");
+        if (!fb.client_name.empty()) candidates.push_back(std::move(fb));
     }
-    json br = cfg::obj({"innertube", "browse"});
-    if (!br.empty()) candidates.push_back(std::move(br));
+    cfg::ClientConfig br = cfg::client("browse");
+    if (!br.client_name.empty()) candidates.push_back(std::move(br));
 
     for (const auto& c : candidates) {
         if (tracking_urls_with(c, video_id, token, sts, out, diag)) return true;

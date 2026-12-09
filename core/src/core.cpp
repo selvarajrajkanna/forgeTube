@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -22,13 +21,12 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "net/http.h"
 #include "player/player.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/remote_config.h"
+#include "util/yjson.h"
 #include "yt/auth.h"
 #include "yt/innertube.h"
 #include "yt/js_solver.h"
@@ -248,7 +246,7 @@ namespace {
 // Why the last omega_player_create_youtube failed (omega_player_last_error).
 struct PlayErrorState {
     std::mutex mutex;
-    nlohmann::json err = nlohmann::json::object();
+    std::string err_json = "{}";
 };
 
 PlayErrorState& play_error_state() {
@@ -258,13 +256,18 @@ PlayErrorState& play_error_state() {
 
 void set_play_error(const std::string& kind, const std::string& status, const std::string& reason,
                     const std::string& detail) {
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.set_root(r);
+    md.add_str(r, "kind", kind);
+    md.add_str(r, "status", status);
+    md.add_str(r, "reason", reason);
+    md.add_str(r, "detail", detail);
+    md.add_bool(r, "signedIn", omega::yt::shared_auth().signed_in());
+    std::string serialized = md.dump();
     PlayErrorState& st = play_error_state();
     std::lock_guard<std::mutex> lock(st.mutex);
-    st.err = {{"kind", kind},
-              {"status", status},
-              {"reason", reason},
-              {"detail", detail},
-              {"signedIn", omega::yt::shared_auth().signed_in()}};
+    st.err_json = std::move(serialized);
 }
 
 // YouTube's playabilityStatus (or HTTP refusal) -> the app's error kinds.
@@ -281,7 +284,7 @@ std::string refusal_kind(const std::string& status) {
 }
 
 // Audio languages of a multi-track video, original track first, then remaining tracks in YouTube's order.
-nlohmann::json audio_tracks_json(const omega::yt::VideoInfo& info) {
+yyjson_mut_val* audio_tracks_json(omega::yjson::MutDoc& md, const omega::yt::VideoInfo& info) {
     struct TrackEntry {
         std::string id;
         std::string name;
@@ -305,14 +308,16 @@ nlohmann::json audio_tracks_json(const omega::yt::VideoInfo& info) {
         }
     }
     std::stable_partition(entries.begin(), entries.end(), [](const TrackEntry& e) { return e.original; });
-    nlohmann::json tracks = nlohmann::json::array();
+    yyjson_mut_val* tracks = md.arr();
     for (const auto& t : entries) {
-        tracks.push_back({{"id", t.id},
-                          {"name", t.name},
-                          {"default", t.original},
-                          {"original", t.original},
-                          {"autoDubbed", t.auto_dubbed},
-                          {"descriptive", t.descriptive}});
+        yyjson_mut_val* item = md.obj();
+        md.add_str(item, "id", t.id);
+        md.add_str(item, "name", t.name);
+        md.add_bool(item, "default", t.original);
+        md.add_bool(item, "original", t.original);
+        md.add_bool(item, "autoDubbed", t.auto_dubbed);
+        md.add_bool(item, "descriptive", t.descriptive);
+        yyjson_mut_arr_append(tracks, item);
     }
     return tracks;
 }
@@ -360,7 +365,7 @@ void omega_yt_preload(const char* video_id) {
         st.entry.in_flight = vid;
     }
     bool ok = false;
-    try {
+    {
         omega::yt::Client client;
         for (const auto& name : recent_refused_clients()) client.skip_client(name);
         omega::yt::VideoInfo info;
@@ -377,17 +382,13 @@ void omega_yt_preload(const char* video_id) {
                 OLOG("youtube %s: preloaded (%zu formats)", vid.c_str(), st.entry.info.formats.size());
             }
         }
-    } catch (const std::exception& e) {
-        OLOG("youtube %s: preload exception: %s", vid.c_str(), e.what());
-        std::lock_guard<std::mutex> lock(st.mutex);
-        if (st.entry.in_flight == vid) st.entry.in_flight.clear();
     }
     st.cv.notify_all();
 }
 
 omega_player* omega_player_create_youtube(void* window, int width, int height, const char* video_id,
                                           int max_height, const char* codecs, int64_t start_ms,
-                                          const char* audio_track) try {
+                                          const char* audio_track) {
     const uint64_t create_gen = g_player_create_gen.load(std::memory_order_acquire);
     auto cancel_tok = std::make_shared<omega::net::CancelToken>();
     {
@@ -515,52 +516,76 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             }
             if (p) {
                 // What the quality panel offers: the format each height cap would pick (codecs the TV refused aside).
-                auto entry = [](const omega::yt::Format* f) {
-                    return nlohmann::json{
-                        {"width", f->width},
-                        {"height", f->height},
-                        {"fps", f->fps},
-                        {"codec", f->video_codec()},
-                        {"bitrate", f->bitrate},
-                        {"hdr", f->hdr_mode != omega::yt::HdrMode::None},
-                        {"hdr_mode", f->hdr_mode == omega::yt::HdrMode::HDR10 ? "HDR10" : (f->hdr_mode == omega::yt::HdrMode::HLG ? "HLG" : "None")}};
+                omega::yjson::MutDoc md;
+                yyjson_mut_val* formats = md.obj();
+                md.set_root(formats);
+                auto entry = [&](const omega::yt::Format* f) {
+                    yyjson_mut_val* o = md.obj();
+                    md.add_int(o, "width", f->width);
+                    md.add_int(o, "height", f->height);
+                    md.add_int(o, "fps", f->fps);
+                    md.add_str(o, "codec", f->video_codec());
+                    md.add_int(o, "bitrate", f->bitrate);
+                    md.add_bool(o, "hdr", f->hdr_mode != omega::yt::HdrMode::None);
+                    md.add_str(o, "hdr_mode",
+                               f->hdr_mode == omega::yt::HdrMode::HDR10
+                                   ? "HDR10"
+                                   : (f->hdr_mode == omega::yt::HdrMode::HLG ? "HLG" : "None"));
+                    return o;
                 };
-                nlohmann::json available = nlohmann::json::array();
+                yyjson_mut_val* available = md.arr();
                 int last_height = -1;
                 for (const omega::yt::Format* f : omega::yt::rank_videos(info, kPanelMaxHeight, prefs)) {
                     if (f->height == last_height ||
                         std::find(refused.begin(), refused.end(), f->video_codec()) != refused.end())
                         continue;
                     last_height = f->height;
-                    available.push_back(entry(f));
+                    yyjson_mut_arr_append(available, entry(f));
                 }
                 const auto& vi = p->impl.video_info();
-                nlohmann::json current_entry = entry(video);
+                yyjson_mut_val* current_entry = entry(video);
                 if (vi.fps_num > 0 && vi.fps_den > 0) {
-                    current_entry["fpsNum"] = vi.fps_num;
-                    current_entry["fpsDen"] = vi.fps_den;
+                    md.add_uint(current_entry, "fpsNum", vi.fps_num);
+                    md.add_uint(current_entry, "fpsDen", vi.fps_den);
                 }
-                nlohmann::json formats = {{"current", current_entry},  {"available", available}, {"live", info.is_live},
-                                          {"client", info.client},
-                                          {"container", vi.container == omega::media::Container::WebM ? "webm" : "mp4"},
-                                          {"colorPrimaries", vi.color_primaries},
-                                          {"colorTransfer", vi.transfer_characteristics},
-                                          {"colorBits", vi.bits_per_channel},
-                                          {"colorRange", vi.color_range},
-                                          {"containerHdr", vi.has_hdr},
-                                          {"title", info.title}, {"description", info.description},
-                                          {"views", info.views}, {"channelId", info.channel_id}, {"audioTrack", audio->audio_track_id},
-                                          {"audioCodec", audio ? audio->codecs : ""},
-                                          {"audioBitrate", audio ? audio->bitrate : 0}};
-                formats["audioTracks"] = audio_tracks_json(info);
-                nlohmann::json captions = nlohmann::json::array(), translations = nlohmann::json::array();
-                for (const auto& c : info.captions)
-                    captions.push_back({{"url", c.url}, {"lang", c.lang}, {"name", c.name}, {"auto", c.automatic},
-                                        {"translatable", c.translatable}});
-                for (const auto& t : info.translations) translations.push_back({{"code", t.first}, {"name", t.second}});
-                formats["captions"] = std::move(captions);
-                formats["translations"] = std::move(translations);
-                p->formats_json = formats.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                md.add_val(formats, "current", current_entry);
+                md.add_val(formats, "available", available);
+                md.add_bool(formats, "live", info.is_live);
+                md.add_str(formats, "client", info.client);
+                md.add_str(formats, "container", vi.container == omega::media::Container::WebM ? "webm" : "mp4");
+                md.add_uint(formats, "colorPrimaries", vi.color_primaries);
+                md.add_uint(formats, "colorTransfer", vi.transfer_characteristics);
+                md.add_uint(formats, "colorBits", vi.bits_per_channel);
+                md.add_uint(formats, "colorRange", vi.color_range);
+                md.add_bool(formats, "containerHdr", vi.has_hdr);
+                md.add_str(formats, "title", info.title);
+                md.add_str(formats, "description", info.description);
+                md.add_str(formats, "views", info.views);
+                md.add_str(formats, "channelId", info.channel_id);
+                md.add_str(formats, "audioTrack", audio->audio_track_id);
+                md.add_str(formats, "audioCodec", audio ? audio->codecs : "");
+                md.add_int(formats, "audioBitrate", audio ? audio->bitrate : 0);
+                md.add_val(formats, "audioTracks", audio_tracks_json(md, info));
+                yyjson_mut_val* captions = md.arr();
+                for (const auto& c : info.captions) {
+                    yyjson_mut_val* co = md.obj();
+                    md.add_str(co, "url", c.url);
+                    md.add_str(co, "lang", c.lang);
+                    md.add_str(co, "name", c.name);
+                    md.add_bool(co, "auto", c.automatic);
+                    md.add_bool(co, "translatable", c.translatable);
+                    yyjson_mut_arr_append(captions, co);
+                }
+                yyjson_mut_val* translations = md.arr();
+                for (const auto& t : info.translations) {
+                    yyjson_mut_val* to = md.obj();
+                    md.add_str(to, "code", t.first);
+                    md.add_str(to, "name", t.second);
+                    yyjson_mut_arr_append(translations, to);
+                }
+                md.add_val(formats, "captions", captions);
+                md.add_val(formats, "translations", translations);
+                p->formats_json = md.dump();
                 return p;
             }
             if (stream_refused) break;  // not the codec: the other formats of this client would be refused too
@@ -590,10 +615,6 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
         }
         remember_refused_client(refused_client);
     }
-} catch (const std::exception& e) {
-    OLOG("youtube %s: exception: %s", video_id ? video_id : "-", e.what());
-    set_play_error("player", "", "", e.what());
-    return nullptr;
 }
 
 void omega_player_toggle_pause(omega_player* p) {
@@ -625,30 +646,22 @@ void omega_player_cancel_pending(void) {
 }
 
 void omega_yt_prewarm_decipher(void) {
-    try {
-        // Yield while any video open is actively resolving/preparing so prewarm doesn't compete for CPU/TLS.
-        {
-            PendingCreatesState& pc = pending_creates();
-            std::unique_lock<std::mutex> lock(pc.mutex);
-            pc.cv.wait_for(lock, std::chrono::seconds(15), [&] { return pc.tokens.empty(); });
-            if (!pc.tokens.empty()) return;
-        }
-        std::string error;
-        omega::yt::shared_decipher().ensure(error);
-        if (!error.empty()) OLOG("decipher prewarm: %s", error.c_str());
-    } catch (const std::exception& e) {
-        OLOG("decipher prewarm exception: %s", e.what());
+    // Yield while any video open is actively resolving/preparing so prewarm doesn't compete for CPU/TLS.
+    {
+        PendingCreatesState& pc = pending_creates();
+        std::unique_lock<std::mutex> lock(pc.mutex);
+        pc.cv.wait_for(lock, std::chrono::seconds(15), [&] { return pc.tokens.empty(); });
+        if (!pc.tokens.empty()) return;
     }
+    std::string error;
+    omega::yt::shared_decipher().ensure(error);
+    if (!error.empty()) OLOG("decipher prewarm: %s", error.c_str());
 }
 
 void omega_yt_prewarm_visitor(void) {
-    try {
-        std::string error;
-        omega::yt::Client client;
-        client.warm_visitor(error);
-    } catch (const std::exception& e) {
-        OLOG("visitor prewarm exception: %s", e.what());
-    }
+    std::string error;
+    omega::yt::Client client;
+    client.warm_visitor(error);
 }
 
 namespace {
@@ -712,46 +725,36 @@ void omega_player_stop(omega_player* p) {
 void omega_player_destroy(omega_player* p) { delete p; }
 
 namespace {
-char* to_c_json(const nlohmann::json& j);
-char* to_c_string(const std::string& s) {
+char* to_c_string(std::string_view s) {
     char* out = static_cast<char*>(malloc(s.size() + 1));
-    memcpy(out, s.c_str(), s.size() + 1);
+    if (!out) return nullptr;
+    if (!s.empty()) memcpy(out, s.data(), s.size());
+    out[s.size()] = '\0';
     return out;
 }
+
+char* json_ok() { return to_c_string("{\"ok\":true}"); }
+
+char* json_error(std::string_view msg) {
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "error", msg);
+    return md.dump_malloc(r);
 }
+}  // namespace
 
 char* omega_player_last_error(void) {
     PlayErrorState& st = play_error_state();
     std::lock_guard<std::mutex> lock(st.mutex);
-    return to_c_json(st.err);
+    return to_c_string(st.err_json);
 }
 
 char* omega_player_formats(omega_player* p) {
-    static const std::string kEmpty = "{\"available\":[]}";
-    return to_c_string(p ? p->formats_json : kEmpty);
+    static constexpr std::string_view kEmpty = "{\"available\":[]}";
+    return to_c_string(p ? std::string_view(p->formats_json) : kEmpty);
 }
 
 namespace {
-
-char* to_c_json(const nlohmann::json& j) {
-    std::string s = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    char* out = static_cast<char*>(malloc(s.size() + 1));
-    memcpy(out, s.c_str(), s.size() + 1);
-    return out;
-}
-
-template <typename Fn>
-char* c_api_json_guard(const char* name, Fn fn) {
-    try {
-        return fn();
-    } catch (const std::exception& e) {
-        OLOG("%s: exception: %s", name, e.what());
-        return to_c_json({{"error", e.what()}});
-    } catch (...) {
-        OLOG("%s: unknown exception", name);
-        return to_c_json({{"error", "internal error"}});
-    }
-}
 
 // Single-allocation little-endian binary writer backed directly by malloc/realloc so
 // release() hands ownership to the caller (released via omega_free) with zero extra copies.
@@ -762,10 +765,14 @@ public:
     BinWriter(const BinWriter&) = delete;
     BinWriter& operator=(const BinWriter&) = delete;
 
-    void reserve(size_t extra) {
-        if (extra > std::numeric_limits<size_t>::max() - len_) throw std::bad_alloc();
+    bool reserve(size_t extra) {
+        if (failed_) return false;
+        if (extra > std::numeric_limits<size_t>::max() - len_) {
+            failed_ = true;
+            return false;
+        }
         size_t need = len_ + extra;
-        if (need <= cap_) return;
+        if (need <= cap_) return true;
         size_t next = cap_ ? cap_ : 256;
         while (next < need) {
             if (next > std::numeric_limits<size_t>::max() / 2) {
@@ -775,18 +782,22 @@ public:
             next *= 2;
         }
         auto* p = static_cast<uint8_t*>(std::realloc(buf_, next));
-        if (!p) throw std::bad_alloc();
+        if (!p) {
+            failed_ = true;
+            return false;
+        }
         buf_ = p;
         cap_ = next;
+        return true;
     }
 
     void u8(uint8_t v) {
-        reserve(1);
+        if (!reserve(1)) return;
         buf_[len_++] = v;
     }
 
     void u32(uint32_t v) {
-        reserve(4);
+        if (!reserve(4)) return;
         buf_[len_++] = static_cast<uint8_t>(v & 0xFFu);
         buf_[len_++] = static_cast<uint8_t>((v >> 8) & 0xFFu);
         buf_[len_++] = static_cast<uint8_t>((v >> 16) & 0xFFu);
@@ -797,13 +808,13 @@ public:
 
     void i64(int64_t v) {
         uint64_t u = static_cast<uint64_t>(v);
-        reserve(8);
+        if (!reserve(8)) return;
         for (int i = 0; i < 8; ++i) buf_[len_++] = static_cast<uint8_t>((u >> (i * 8)) & 0xFFu);
     }
 
     void str(std::string_view s) {
         uint32_t n = static_cast<uint32_t>(s.size());
-        reserve(4 + static_cast<size_t>(n));
+        if (!reserve(4 + static_cast<size_t>(n))) return;
         buf_[len_++] = static_cast<uint8_t>(n & 0xFFu);
         buf_[len_++] = static_cast<uint8_t>((n >> 8) & 0xFFu);
         buf_[len_++] = static_cast<uint8_t>((n >> 16) & 0xFFu);
@@ -815,6 +826,13 @@ public:
     }
 
     uint8_t* release(uint32_t* out_len) {
+        if (failed_) {
+            std::free(buf_);
+            buf_ = nullptr;
+            len_ = cap_ = 0;
+            if (out_len) *out_len = 0;
+            return nullptr;
+        }
         if (out_len) *out_len = static_cast<uint32_t>(len_);
         uint8_t* out = buf_;
         buf_ = nullptr;
@@ -826,33 +844,15 @@ private:
     uint8_t* buf_ = nullptr;
     size_t len_ = 0;
     size_t cap_ = 0;
+    bool failed_ = false;
 };
 
 uint8_t* bin_error(std::string_view msg, uint32_t* out_len) noexcept {
-    try {
-        BinWriter w;
-        w.reserve(5 + msg.size());
-        w.u8(0);
-        w.str(msg);
-        return w.release(out_len);
-    } catch (...) {
-        if (out_len) *out_len = 0;
-        return nullptr;
-    }
-}
-
-template <typename Fn>
-uint8_t* c_api_bin_guard(const char* name, uint32_t* out_len, Fn fn) noexcept {
-    if (out_len) *out_len = 0;
-    try {
-        return fn();
-    } catch (const std::exception& e) {
-        OLOG("%s: exception: %s", name, e.what());
-        return bin_error(e.what(), out_len);
-    } catch (...) {
-        OLOG("%s: unknown exception", name);
-        return bin_error("internal error", out_len);
-    }
+    BinWriter w;
+    w.reserve(5 + msg.size());
+    w.u8(0);
+    w.str(msg);
+    return w.release(out_len);
 }
 
 void write_feed_items(BinWriter& w, const std::vector<omega::yt::FeedItem>& list) {
@@ -897,229 +897,248 @@ uint8_t* feed_to_bin(const omega::yt::Feed& feed, std::string_view title, std::s
 }  // namespace
 
 uint8_t* omega_yt_search(const char* query, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_search", out_len, [&] {
-        omega::yt::Feed feed;
-        std::string error;
-        if (!omega::yt::shared_client().search(query ? query : "", continuation ? continuation : "", feed, error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, "", "", "", out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::Feed feed;
+    std::string error;
+    if (!omega::yt::shared_client().search(query ? query : "", continuation ? continuation : "", feed, error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, "", "", "", out_len);
 }
 
 uint8_t* omega_yt_browse(const char* browse_id, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_browse", out_len, [&] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return bin_error(error.empty() ? "signed out" : error, out_len);
-        omega::yt::Feed feed;
-        if (!omega::yt::shared_client().browse(browse_id ? browse_id : "", continuation ? continuation : "", token, feed,
-                                               error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, "", "", "", out_len);
-    });
+    if (out_len) *out_len = 0;
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return bin_error(error.empty() ? "signed out" : error, out_len);
+    omega::yt::Feed feed;
+    if (!omega::yt::shared_client().browse(browse_id ? browse_id : "", continuation ? continuation : "", token, feed,
+                                           error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, "", "", "", out_len);
 }
 
 uint8_t* omega_yt_playlist(const char* video_id, const char* playlist_id, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_playlist", out_len, [&] {
-        omega::yt::Feed feed;
-        std::string title, error;
-        if (!omega::yt::shared_client().playlist(video_id ? video_id : "", playlist_id ? playlist_id : "", feed, title,
-                                                 error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, title, "", "", out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::Feed feed;
+    std::string title, error;
+    if (!omega::yt::shared_client().playlist(video_id ? video_id : "", playlist_id ? playlist_id : "", feed, title,
+                                             error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, title, "", "", out_len);
 }
 
 uint8_t* omega_yt_playlist_page(const char* playlist_id, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_playlist_page", out_len, [&] {
-        omega::yt::Feed feed;
-        std::string title, error;
-        if (!omega::yt::shared_client().playlist_page(playlist_id ? playlist_id : "", continuation ? continuation : "",
-                                                      feed, title, error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, title, "", "", out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::Feed feed;
+    std::string title, error;
+    if (!omega::yt::shared_client().playlist_page(playlist_id ? playlist_id : "", continuation ? continuation : "",
+                                                  feed, title, error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, title, "", "", out_len);
 }
 
 uint8_t* omega_yt_related(const char* video_id, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_related", out_len, [&] {
-        omega::yt::Feed feed;
-        std::string error;
-        std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
-        error.clear();
-        if (!omega::yt::shared_client().related(video_id ? video_id : "", continuation ? continuation : "", token, feed, error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, "", "", "", out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::Feed feed;
+    std::string error;
+    std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
+    error.clear();
+    if (!omega::yt::shared_client().related(video_id ? video_id : "", continuation ? continuation : "", token, feed, error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, "", "", "", out_len);
 }
 
 char* omega_yt_details(const char* video_id) {
-    return c_api_json_guard("omega_yt_details", [&] {
-        std::string id = video_id ? video_id : "", error;
-        std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
-        omega::yt::VideoDetails d;
-        if (!omega::yt::shared_client().details(id, token, d, error)) return to_c_json({{"error", error}});
-        nlohmann::json chapters = nlohmann::json::array();
-        for (const auto& c : d.chapters) {
-            chapters.push_back({{"startMs", c.start_ms}, {"title", c.title}});
-        }
-        return to_c_json({{"channelId", d.channel_id},
-                          {"channel", d.channel},
-                          {"channelAvatar", d.channel_avatar},
-                          {"subscribers", d.subscribers},
-                          {"date", d.date},
-                          {"likeCount", d.like_count},
-                          {"subscribed", d.subscribed},
-                          {"chapters", std::move(chapters)}});
-    });
+    std::string id = video_id ? video_id : "", error;
+    std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
+    omega::yt::VideoDetails d;
+    if (!omega::yt::shared_client().details(id, token, d, error)) return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "channelId", d.channel_id);
+    md.add_str(r, "channel", d.channel);
+    md.add_str(r, "channelAvatar", d.channel_avatar);
+    md.add_str(r, "subscribers", d.subscribers);
+    md.add_str(r, "date", d.date);
+    md.add_str(r, "likeCount", d.like_count);
+    md.add_bool(r, "subscribed", d.subscribed);
+    yyjson_mut_val* chapters = md.arr();
+    for (const auto& c : d.chapters) {
+        yyjson_mut_val* co = md.obj();
+        md.add_int(co, "startMs", c.start_ms);
+        md.add_str(co, "title", c.title);
+        md.arr_append(chapters, co);
+    }
+    md.add_val(r, "chapters", chapters);
+    return md.dump_malloc(r);
 }
 
 namespace {
 
 // Runs an account action with a fresh access token: {"ok":true} or {"error"}.
 template <typename Fn>
-char* account_action(const char* name, Fn action) {
-    return c_api_json_guard(name, [&] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return to_c_json({{"error", error.empty() ? "signed out" : error}});
-        if (!action(token, error)) return to_c_json({{"error", error}});
-        return to_c_json({{"ok", true}});
-    });
+char* account_action(Fn action) {
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return json_error(error.empty() ? "signed out" : error);
+    if (!action(token, error)) return json_error(error);
+    return json_ok();
 }
 
 }  // namespace
 
 char* omega_yt_subscribe(const char* channel_id, int subscribe) {
     std::string id = channel_id ? channel_id : "";
-    return account_action("omega_yt_subscribe", [&](const std::string& token, std::string& error) {
+    return account_action([&](const std::string& token, std::string& error) {
         return omega::yt::set_subscribed(id, subscribe != 0, token, error);
     });
 }
 
 uint8_t* omega_yt_channel(const char* channel_id, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_channel", out_len, [&] {
-        omega::yt::Feed feed;
-        omega::yt::ChannelInfo header;
-        std::string error;
-        if (!omega::yt::shared_client().channel(channel_id ? channel_id : "", continuation ? continuation : "", feed, header,
-                                                error))
-            return bin_error(error, out_len);
-        return feed_to_bin(feed, header.title, header.avatar, header.subscribers, out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::Feed feed;
+    omega::yt::ChannelInfo header;
+    std::string error;
+    if (!omega::yt::shared_client().channel(channel_id ? channel_id : "", continuation ? continuation : "", feed, header,
+                                            error))
+        return bin_error(error, out_len);
+    return feed_to_bin(feed, header.title, header.avatar, header.subscribers, out_len);
 }
 
 namespace {
 
-nlohmann::json comment_json(const omega::yt::Comment& c) {
-    return {{"id", c.id},           {"author", c.author}, {"avatar", c.avatar},   {"text", c.text},
-            {"published", c.published}, {"likes", c.likes}, {"replies", c.replies}, {"pinned", c.pinned},
-            {"creator", c.creator}, {"replyToken", c.reply_token},
-            {"liked", c.liked}, {"disliked", c.disliked}};
+yyjson_mut_val* comment_json(omega::yjson::MutDoc& md, const omega::yt::Comment& c) {
+    yyjson_mut_val* o = md.obj();
+    md.add_str(o, "id", c.id);
+    md.add_str(o, "author", c.author);
+    md.add_str(o, "avatar", c.avatar);
+    md.add_str(o, "text", c.text);
+    md.add_str(o, "published", c.published);
+    md.add_str(o, "likes", c.likes);
+    md.add_str(o, "replies", c.replies);
+    md.add_bool(o, "pinned", c.pinned);
+    md.add_bool(o, "creator", c.creator);
+    md.add_str(o, "replyToken", c.reply_token);
+    md.add_bool(o, "liked", c.liked);
+    md.add_bool(o, "disliked", c.disliked);
+    return o;
 }
 
 }  // namespace
 
 uint8_t* omega_yt_comments(const char* video_id, const char* continuation, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_comments", out_len, [&] {
-        omega::yt::CommentPage page;
-        std::string error;
-        std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
-        error.clear();  // no token: the comments still load, without the account's votes
-        if (!omega::yt::shared_client().comments(video_id ? video_id : "", continuation ? continuation : "", token, page, error))
-            return bin_error(error, out_len);
-        BinWriter w;
-        w.reserve(256 + page.items.size() * 256);
-        w.u8(1);
-        w.str(page.continuation);
-        w.str(page.count);
-        w.str(page.sort_top);
-        w.str(page.sort_newest);
-        w.str(page.create_params);
-        w.u8(page.disabled ? 1 : 0);
-        w.u32(static_cast<uint32_t>(page.items.size()));
-        for (const auto& c : page.items) {
-            w.str(c.id);
-            w.str(c.author);
-            w.str(c.avatar);
-            w.str(c.text);
-            w.str(c.published);
-            w.str(c.likes);
-            w.str(c.replies);
-            w.str(c.reply_token);
-            uint8_t flags = static_cast<uint8_t>((c.pinned ? 1u : 0u) | (c.creator ? 2u : 0u) |
-                                                 (c.liked ? 4u : 0u) | (c.disliked ? 8u : 0u));
-            w.u8(flags);
-        }
-        return w.release(out_len);
-    });
+    if (out_len) *out_len = 0;
+    omega::yt::CommentPage page;
+    std::string error;
+    std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
+    error.clear();  // no token: the comments still load, without the account's votes
+    if (!omega::yt::shared_client().comments(video_id ? video_id : "", continuation ? continuation : "", token, page, error))
+        return bin_error(error, out_len);
+    BinWriter w;
+    w.reserve(256 + page.items.size() * 256);
+    w.u8(1);
+    w.str(page.continuation);
+    w.str(page.count);
+    w.str(page.sort_top);
+    w.str(page.sort_newest);
+    w.str(page.create_params);
+    w.u8(page.disabled ? 1 : 0);
+    w.u32(static_cast<uint32_t>(page.items.size()));
+    for (const auto& c : page.items) {
+        w.str(c.id);
+        w.str(c.author);
+        w.str(c.avatar);
+        w.str(c.text);
+        w.str(c.published);
+        w.str(c.likes);
+        w.str(c.replies);
+        w.str(c.reply_token);
+        uint8_t flags = static_cast<uint8_t>((c.pinned ? 1u : 0u) | (c.creator ? 2u : 0u) |
+                                             (c.liked ? 4u : 0u) | (c.disliked ? 8u : 0u));
+        w.u8(flags);
+    }
+    return w.release(out_len);
 }
 
 char* omega_yt_post_comment(const char* create_params, const char* text) {
-    return c_api_json_guard("omega_yt_post_comment", [&] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return to_c_json({{"error", error.empty() ? "signed out" : error}});
-        omega::yt::Comment c;
-        if (!omega::yt::post_comment(create_params ? create_params : "", text ? text : "", token, c, error))
-            return to_c_json({{"error", error}});
-        nlohmann::json comment = c.id.empty() && c.text.empty() ? nlohmann::json() : comment_json(c);
-        return to_c_json({{"ok", true}, {"comment", comment}});
-    });
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return json_error(error.empty() ? "signed out" : error);
+    omega::yt::Comment c;
+    if (!omega::yt::post_comment(create_params ? create_params : "", text ? text : "", token, c, error))
+        return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_bool(r, "ok", true);
+    if (c.id.empty() && c.text.empty()) {
+        md.add_null(r, "comment");
+    } else {
+        md.add_val(r, "comment", comment_json(md, c));
+    }
+    return md.dump_malloc(r);
 }
 
 char* omega_yt_post_reply(const char* video_id, const char* comment_id, const char* text) {
-    return c_api_json_guard("omega_yt_post_reply", [&] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return to_c_json({{"error", error.empty() ? "signed out" : error}});
-        omega::yt::Comment c;
-        if (!omega::yt::post_reply(video_id ? video_id : "", comment_id ? comment_id : "", text ? text : "", token, c, error))
-            return to_c_json({{"error", error}});
-        nlohmann::json comment = c.id.empty() && c.text.empty() ? nlohmann::json() : comment_json(c);
-        return to_c_json({{"ok", true}, {"comment", comment}});
-    });
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return json_error(error.empty() ? "signed out" : error);
+    omega::yt::Comment c;
+    if (!omega::yt::post_reply(video_id ? video_id : "", comment_id ? comment_id : "", text ? text : "", token, c, error))
+        return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_bool(r, "ok", true);
+    if (c.id.empty() && c.text.empty()) {
+        md.add_null(r, "comment");
+    } else {
+        md.add_val(r, "comment", comment_json(md, c));
+    }
+    return md.dump_malloc(r);
 }
 
 char* omega_yt_comment_action(const char* video_id, const char* comment_id, const char* action) {
-    return c_api_json_guard("omega_yt_comment_action", [&] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return to_c_json({{"error", error.empty() ? "signed out" : error}});
-        if (!omega::yt::comment_action(video_id ? video_id : "", comment_id ? comment_id : "", action ? action : "", token, error))
-            return to_c_json({{"error", error}});
-        return to_c_json({{"ok", true}});
-    });
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return json_error(error.empty() ? "signed out" : error);
+    if (!omega::yt::comment_action(video_id ? video_id : "", comment_id ? comment_id : "", action ? action : "", token, error))
+        return json_error(error);
+    return json_ok();
 }
 
 uint8_t* omega_yt_captions(const char* url, const char* translate_to, uint32_t* out_len) {
-    return c_api_bin_guard("omega_yt_captions", out_len, [&] {
-        std::vector<omega::yt::CaptionCue> cues;
-        std::string error;
-        if (!omega::yt::fetch_captions(url ? url : "", translate_to ? translate_to : "", cues, error))
-            return bin_error(error, out_len);
-        BinWriter w;
-        w.reserve(16 + cues.size() * 48);
-        w.u8(1);
-        w.u32(static_cast<uint32_t>(cues.size()));
-        for (const auto& c : cues) {
-            w.i64(c.start_ms);
-            w.i64(c.end_ms);
-            w.str(c.text);
-        }
-        return w.release(out_len);
-    });
+    if (out_len) *out_len = 0;
+    std::vector<omega::yt::CaptionCue> cues;
+    std::string error;
+    if (!omega::yt::fetch_captions(url ? url : "", translate_to ? translate_to : "", cues, error))
+        return bin_error(error, out_len);
+    BinWriter w;
+    w.reserve(16 + cues.size() * 48);
+    w.u8(1);
+    w.u32(static_cast<uint32_t>(cues.size()));
+    for (const auto& c : cues) {
+        w.i64(c.start_ms);
+        w.i64(c.end_ms);
+        w.str(c.text);
+    }
+    return w.release(out_len);
 }
 
 char* omega_sb_segments(const char* video_id) {
-    return c_api_json_guard("omega_sb_segments", [&] {
-        std::vector<omega::yt::SkipSegment> segments;
-        std::string error;
-        if (!omega::yt::sponsor_segments(video_id ? video_id : "", segments, error)) return to_c_json({{"error", error}});
-        nlohmann::json list = nlohmann::json::array();
-        for (const auto& s : segments) list.push_back({{"category", s.category}, {"start", s.start_s}, {"end", s.end_s}});
-        return to_c_json({{"segments", list}});
-    });
+    std::vector<omega::yt::SkipSegment> segments;
+    std::string error;
+    if (!omega::yt::sponsor_segments(video_id ? video_id : "", segments, error)) return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    yyjson_mut_val* list = md.arr();
+    for (const auto& s : segments) {
+        yyjson_mut_val* so = md.obj();
+        md.add_str(so, "category", s.category);
+        md.add_real(so, "start", s.start_s);
+        md.add_real(so, "end", s.end_s);
+        md.arr_append(list, so);
+    }
+    md.add_val(r, "segments", list);
+    return md.dump_malloc(r);
 }
 
 void omega_init(const char* data_dir) {
@@ -1154,11 +1173,9 @@ void omega_init(const char* data_dir) {
 }
 
 char* omega_config_refresh(void) {
-    return c_api_json_guard("omega_config_refresh", [] {
-        std::string error;
-        if (!omega::cfg::refresh(error)) return to_c_json({{"error", error}});
-        return to_c_json({{"ok", true}});
-    });
+    std::string error;
+    if (!omega::cfg::refresh(error)) return json_error(error);
+    return json_ok();
 }
 
 void omega_set_locale(const char* language, const char* region) {
@@ -1187,73 +1204,79 @@ int omega_report_available(void) { return omega::cfg::str({"reports", "paste"}).
 // empty: the text is the raw body; otherwise a form with the text in that field plus reports.params.
 // Either way the service must answer with the paste's https URL.
 char* omega_report_upload(const char* text) {
-    return c_api_json_guard("omega_report_upload", [&] {
-        omega::net::Request req;
-        req.method = "POST";
-        req.url = omega::cfg::str({"reports", "paste"});
-        if (req.url.empty()) return to_c_json({{"error", "no log service configured"}});
-        std::string field = omega::cfg::str({"reports", "field"});
-        if (field.empty()) {
-            req.headers = {{"User-Agent", "forgetube"}, {"Content-Type", "text/plain; charset=utf-8"}};
-            req.body = text ? text : "";
-        } else {
-            req.headers = {{"User-Agent", "forgetube"}, {"Content-Type", "application/x-www-form-urlencoded"}};
-            req.body = field + "=" + form_escape(text ? text : "");
-            std::string params = omega::cfg::str({"reports", "params"});
-            if (!params.empty()) req.body += "&" + params;
-        }
-        omega::net::Response res = omega::net::fetch(req);
-        if (!res.ok()) {
-            OLOG("report upload: HTTP %d %s", res.status, res.error.c_str());
-            return to_c_json({{"error", res.error.empty() ? "HTTP " + std::to_string(res.status) : res.error}});
-        }
-        std::string url = res.body;
-        while (!url.empty() && isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
-        if (url.rfind("https://", 0) != 0) return to_c_json({{"error", "unexpected answer"}});
-        // 206: some services (paste.rs) keep only the beginning of a text over their size limit.
-        return to_c_json({{"url", url}, {"partial", res.status == 206}});
-    });
+    omega::net::Request req;
+    req.method = "POST";
+    req.url = omega::cfg::str({"reports", "paste"});
+    if (req.url.empty()) return json_error("no log service configured");
+    std::string field = omega::cfg::str({"reports", "field"});
+    if (field.empty()) {
+        req.headers = {{"User-Agent", "forgetube"}, {"Content-Type", "text/plain; charset=utf-8"}};
+        req.body = text ? text : "";
+    } else {
+        req.headers = {{"User-Agent", "forgetube"}, {"Content-Type", "application/x-www-form-urlencoded"}};
+        req.body = field + "=" + form_escape(text ? text : "");
+        std::string params = omega::cfg::str({"reports", "params"});
+        if (!params.empty()) req.body += "&" + params;
+    }
+    omega::net::Response res = omega::net::fetch(req);
+    if (!res.ok()) {
+        OLOG("report upload: HTTP %d %s", res.status, res.error.c_str());
+        return json_error(res.error.empty() ? "HTTP " + std::to_string(res.status) : res.error);
+    }
+    std::string url = res.body;
+    while (!url.empty() && isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
+    if (url.rfind("https://", 0) != 0) return json_error("unexpected answer");
+    // 206: some services (paste.rs) keep only the beginning of a text over their size limit.
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "url", url);
+    md.add_bool(r, "partial", res.status == 206);
+    return md.dump_malloc(r);
 }
 
 char* omega_auth_status(void) {
-    return c_api_json_guard("omega_auth_status", [] {
-        return to_c_json({{"signedIn", omega::yt::shared_auth().signed_in()}});
-    });
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_bool(r, "signedIn", omega::yt::shared_auth().signed_in());
+    return md.dump_malloc(r);
 }
 
 char* omega_auth_begin(void) {
-    return c_api_json_guard("omega_auth_begin", [] {
-        omega::yt::DeviceCode code;
-        std::string error;
-        if (!omega::yt::shared_auth().begin(code, error)) return to_c_json({{"error", error}});
-        return to_c_json({{"deviceCode", code.device_code},
-                          {"userCode", code.user_code},
-                          {"verificationUrl", code.verification_url},
-                          {"qrUrl", omega::yt::prefilled_verification_url(code.verification_url, code.user_code)},
-                          {"interval", code.interval_s},
-                          {"expiresIn", code.expires_in_s}});
-    });
+    omega::yt::DeviceCode code;
+    std::string error;
+    if (!omega::yt::shared_auth().begin(code, error)) return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "deviceCode", code.device_code);
+    md.add_str(r, "userCode", code.user_code);
+    md.add_str(r, "verificationUrl", code.verification_url);
+    md.add_str(r, "qrUrl", omega::yt::prefilled_verification_url(code.verification_url, code.user_code));
+    md.add_int(r, "interval", code.interval_s);
+    md.add_int(r, "expiresIn", code.expires_in_s);
+    return md.dump_malloc(r);
 }
 
 char* omega_auth_poll(const char* device_code) {
-    return c_api_json_guard("omega_auth_poll", [&] {
-        omega::yt::DeviceCode code;
-        code.device_code = device_code ? device_code : "";
-        std::string error;
-        static const char* names[] = {"pending", "slow_down", "done", "denied", "expired", "failed"};
-        omega::yt::PollResult r = omega::yt::shared_auth().poll(code, error);
-        if (r == omega::yt::PollResult::Done) {
-            g_auth_gen.fetch_add(1, std::memory_order_acq_rel);
-            clear_preload();
-            // Cache the new account's profile so the picker can show its name/avatar without another round-trip.
-            std::string e;
-            std::string token = omega::yt::shared_auth().access_token(e);
-            omega::yt::AccountInfo info;
-            if (!token.empty() && omega::yt::account_info(token, info, e))
-                omega::yt::shared_auth().cache_profile(omega::yt::shared_auth().active_id(), info.name, info.handle, info.photo);
-        }
-        return to_c_json({{"status", names[static_cast<int>(r)]}, {"error", error}});
-    });
+    omega::yt::DeviceCode code;
+    code.device_code = device_code ? device_code : "";
+    std::string error;
+    static const char* names[] = {"pending", "slow_down", "done", "denied", "expired", "failed"};
+    omega::yt::PollResult r = omega::yt::shared_auth().poll(code, error);
+    if (r == omega::yt::PollResult::Done) {
+        g_auth_gen.fetch_add(1, std::memory_order_acq_rel);
+        clear_preload();
+        // Cache the new account's profile so the picker can show its name/avatar without another round-trip.
+        std::string e;
+        std::string token = omega::yt::shared_auth().access_token(e);
+        omega::yt::AccountInfo info;
+        if (!token.empty() && omega::yt::account_info(token, info, e))
+            omega::yt::shared_auth().cache_profile(omega::yt::shared_auth().active_id(), info.name, info.handle, info.photo);
+    }
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* obj = md.obj();
+    md.add_str(obj, "status", names[static_cast<int>(r)]);
+    md.add_str(obj, "error", error);
+    return md.dump_malloc(obj);
 }
 
 void omega_auth_sign_out(void) {
@@ -1263,45 +1286,57 @@ void omega_auth_sign_out(void) {
 }
 
 char* omega_auth_account(void) {
-    return c_api_json_guard("omega_auth_account", [] {
-        std::string error;
-        std::string token = omega::yt::shared_auth().access_token(error);
-        if (token.empty()) return to_c_json({{"error", error.empty() ? "signed out" : error}});
-        omega::yt::AccountInfo account;
-        if (!omega::yt::account_info(token, account, error)) return to_c_json({{"error", error}});
-        omega::yt::shared_auth().cache_profile(omega::yt::shared_auth().active_id(), account.name, account.handle, account.photo);
-        return to_c_json({{"name", account.name}, {"handle", account.handle}, {"photo", account.photo}});
-    });
+    std::string error;
+    std::string token = omega::yt::shared_auth().access_token(error);
+    if (token.empty()) return json_error(error.empty() ? "signed out" : error);
+    omega::yt::AccountInfo account;
+    if (!omega::yt::account_info(token, account, error)) return json_error(error);
+    omega::yt::shared_auth().cache_profile(omega::yt::shared_auth().active_id(), account.name, account.handle, account.photo);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "name", account.name);
+    md.add_str(r, "handle", account.handle);
+    md.add_str(r, "photo", account.photo);
+    return md.dump_malloc(r);
 }
 
 // All signed-in accounts for the picker: {"accounts":[{"id","name","handle","photo","active"}]}.
 char* omega_auth_accounts(void) {
-    return c_api_json_guard("omega_auth_accounts", [] {
-        nlohmann::json arr = nlohmann::json::array();
-        std::string active = omega::yt::shared_auth().active_id();
-        for (const auto& a : omega::yt::shared_auth().accounts())
-            arr.push_back({{"id", a.id}, {"name", a.name}, {"handle", a.handle}, {"photo", a.photo}, {"active", a.id == active}});
-        return to_c_json({{"accounts", arr}});
-    });
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    yyjson_mut_val* arr = md.arr();
+    std::string active = omega::yt::shared_auth().active_id();
+    for (const auto& a : omega::yt::shared_auth().accounts()) {
+        yyjson_mut_val* ao = md.obj();
+        md.add_str(ao, "id", a.id);
+        md.add_str(ao, "name", a.name);
+        md.add_str(ao, "handle", a.handle);
+        md.add_str(ao, "photo", a.photo);
+        md.add_bool(ao, "active", a.id == active);
+        md.arr_append(arr, ao);
+    }
+    md.add_val(r, "accounts", arr);
+    return md.dump_malloc(r);
 }
 
 // Makes the account with this id active. {"ok":true} or {"error"}.
 char* omega_auth_switch(const char* id) {
-    return c_api_json_guard("omega_auth_switch", [&] {
-        if (!omega::yt::shared_auth().switch_to(id ? id : "")) return to_c_json({{"error", "no such account"}});
-        g_auth_gen.fetch_add(1, std::memory_order_acq_rel);
-        clear_preload();
-        return to_c_json({{"ok", true}});
-    });
+    if (!omega::yt::shared_auth().switch_to(id ? id : "")) return json_error("no such account");
+    g_auth_gen.fetch_add(1, std::memory_order_acq_rel);
+    clear_preload();
+    return json_ok();
 }
 
 char* omega_yt_suggest(const char* query) {
-    return c_api_json_guard("omega_yt_suggest", [&] {
-        std::vector<std::string> list;
-        std::string error;
-        if (!omega::yt::suggest(query ? query : "", list, error)) return to_c_json({{"error", error}});
-        return to_c_json({{"suggestions", list}});
-    });
+    std::vector<std::string> list;
+    std::string error;
+    if (!omega::yt::suggest(query ? query : "", list, error)) return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    yyjson_mut_val* arr = md.arr();
+    for (const auto& s : list) md.arr_append_str(arr, s);
+    md.add_val(r, "suggestions", arr);
+    return md.dump_malloc(r);
 }
 
 void omega_free(void* p) { free(p); }
