@@ -113,6 +113,7 @@ private:
     Headers headers_;
     int64_t content_length_ = -1;
     bool chunked_ = false;
+    bool chunk_first_ = true;
     int64_t remaining_ = -1;  // bytes left in body (or current chunk when chunked)
     bool body_done_ = true;
     std::string error_;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -128,6 +129,14 @@ public:
     // Single-producer bump allocation (called from demux_thread); slabs recycle from any thread (feed_thread).
     std::pair<std::shared_ptr<Slab>, size_t> alloc(size_t n) {
         if (n == 0) return {{}, 0};
+        // Guard against 32-bit size_t wrap-around before 64-byte alignment rounding.
+        if (n > slab_bytes_ || n > std::numeric_limits<size_t>::max() - 63u) {
+            auto slab = std::make_shared<Slab>();
+            slab->mem = alloc_aligned(n);
+            slab->cap = n;
+            slab->used = n;
+            return {std::move(slab), 0};
+        }
         // 64-byte alignment matches Cortex-A72 L1D cache lines, preventing cross-core false sharing
         // between demux_thread (writing frame N+1) and feed_thread (reading/freeing frame N).
         const size_t aligned = (n + 63u) & ~size_t{63};

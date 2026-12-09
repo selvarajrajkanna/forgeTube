@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
+
+#include "media/byte_reader.h"
 
 namespace omega::media {
 namespace {
@@ -58,58 +61,49 @@ constexpr uint32_t kBlockGroup = 0xA0;
 constexpr uint32_t kBlock = 0xA1;
 constexpr uint32_t kReferenceBlock = 0xFB;
 
-// Bounds-checked cursor over an element payload.
-struct Cursor {
-    const uint8_t* p;
-    const uint8_t* end;
-
-    size_t left() const { return static_cast<size_t>(end - p); }
-
-    // EBML variable-length integer; IDs keep their marker bits, sizes do not.
-    bool vint(uint64_t& v, bool keep_marker, bool* unknown = nullptr) {
-        if (p >= end || *p == 0) return false;
-        int len = std::countl_zero(static_cast<uint8_t>(*p)) + 1;
-        if (left() < static_cast<size_t>(len)) return false;
-        v = keep_marker ? *p : (*p & (0xFF >> len));
-        for (int i = 1; i < len; ++i) v = v << 8 | p[i];
-        if (unknown) *unknown = !keep_marker && v == (1ull << (7 * len)) - 1;  // all value bits set
-        p += len;
-        return true;
-    }
-};
-
-uint64_t to_uint(Cursor c) {
+uint64_t to_uint(ByteReader c) {
+    std::span<const uint8_t> rem = c.remaining();
     uint64_t v = 0;
-    for (size_t i = 0; i < c.left() && i < 8; ++i) v = v << 8 | c.p[i];
+    for (size_t i = 0; i < rem.size() && i < 8; ++i) v = (v << 8) | rem[i];
     return v;
 }
 
-double to_float(Cursor c) {
+double to_float(ByteReader c) {
     if (c.left() == 4) return std::bit_cast<float>(static_cast<uint32_t>(to_uint(c)));
     if (c.left() == 8) return std::bit_cast<double>(to_uint(c));
-    return 0;
+    return 0.0;
 }
 
-// Iterates the child elements of a master element payload.
+// Iterates the child elements of a master element payload via bounds-checked std::span slices.
 template <typename Fn>
-void for_each_element(Cursor c, Fn&& fn) {
-    while (c.left() >= 2) {
-        uint64_t id, size;
+void for_each_element(ByteReader c, Fn&& fn) {
+    while (c.has(2)) {
+        uint64_t id = 0, size = 0;
         bool unknown = false;
-        if (!c.vint(id, true) || !c.vint(size, false, &unknown) || unknown || size > c.left()) return;
-        fn(static_cast<uint32_t>(id), Cursor{c.p, c.p + size});
-        c.p += size;
+        if (!c.read_ebml_vint(id, true) || !c.read_ebml_vint(size, false, &unknown) || unknown || size > c.left())
+            return;
+        std::span<const uint8_t> payload;
+        if (!c.subspan(static_cast<size_t>(size), payload)) return;
+        fn(static_cast<uint32_t>(id), ByteReader(payload));
     }
 }
 
 constexpr uint64_t kMaxElemBytes = 128ULL << 20;
+constexpr uint64_t kMaxMetaElemBytes = 16ULL << 20;
+constexpr size_t kReadExactChunk = 64 * 1024;
 
 // Fast-path for YouTube's standard 1 ms WebM TimecodeScale (avoids 64-bit soft division per frame on AArch32).
 inline int64_t ticks_to_ms(int64_t ticks, uint64_t scale) {
-    if (ticks <= 0) return 0;
+    if (ticks <= 0 || scale == 0) return 0;
     if (scale == 1000000ull) return ticks;
-    const uint64_t ns = static_cast<uint64_t>(ticks) * scale;
-    return static_cast<int64_t>((ns + 500000ull) / 1000000ull);
+    const uint64_t u = static_cast<uint64_t>(ticks);
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (u <= (std::numeric_limits<uint64_t>::max() - 500000ull) / scale) {
+        const uint64_t ms = (u * scale + 500000ull) / 1000000ull;
+        return static_cast<int64_t>(std::min<uint64_t>(ms, kMaxI64));
+    }
+    const uint64_t ms = mul_div_u64(u, scale, 1000000ull);
+    return static_cast<int64_t>(std::min<uint64_t>(ms, kMaxI64));
 }
 
 }  // namespace
@@ -130,8 +124,8 @@ bool WebmReader::read_vint(uint64_t& value, bool keep_marker, bool& unknown) {
         size_t got = read_bytes(b + 1, static_cast<size_t>(len - 1));
         if (got != static_cast<size_t>(len - 1)) return false;
     }
-    Cursor c{b, b + len};
-    return c.vint(value, keep_marker, keep_marker ? nullptr : &unknown);
+    ByteReader c(b, static_cast<size_t>(len));
+    return c.read_ebml_vint(value, keep_marker, keep_marker ? nullptr : &unknown);
 }
 
 bool WebmReader::read_element_header(uint32_t& id, uint64_t& size, bool& unknown) {
@@ -147,9 +141,27 @@ bool WebmReader::read_exact(std::vector<uint8_t>& buf, uint64_t n) {
         error_ = "element too large";
         return false;
     }
-    buf.resize(static_cast<size_t>(n));
-    size_t got = n ? read_bytes(buf.data(), buf.size()) : 0;
-    return got == n;
+    const size_t target = static_cast<size_t>(n);
+    if (target == 0) {
+        buf.clear();
+        return true;
+    }
+    // Grow incrementally so a truncated stream with a corrupt multi-MB element header never allocates tens of MB up front.
+    size_t got_total = 0;
+    buf.resize(std::min<size_t>(target, kReadExactChunk));
+    while (got_total < target) {
+        if (got_total == buf.size()) {
+            buf.resize(std::min<size_t>(target, buf.size() * 2));
+        }
+        const size_t want = buf.size() - got_total;
+        const size_t got = read_bytes(buf.data() + got_total, want);
+        got_total += got;
+        if (got != want) {
+            buf.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 bool WebmReader::skip(uint64_t n) { return skip_bytes(n); }
@@ -185,8 +197,8 @@ bool WebmReader::read_header() {
             return false;
         }
         if (id == kInfo || id == kTracks || id == kCues) {
-            if (!read_exact(buf, size)) {
-                error_ = "truncated element";
+            if (size > kMaxMetaElemBytes || !read_exact(buf, size)) {
+                error_ = size > kMaxMetaElemBytes ? "element too large" : "truncated element";
                 return false;
             }
             if (id == kInfo && !parse_info(buf)) return false;
@@ -208,7 +220,7 @@ bool WebmReader::read_header() {
 }
 
 bool WebmReader::parse_info(std::span<const uint8_t> info) {
-    for_each_element(Cursor{info.data(), info.data() + info.size()}, [&](uint32_t id, Cursor c) {
+    for_each_element(ByteReader(info), [&](uint32_t id, ByteReader c) {
         if (id == kTimecodeScale) timecode_scale_ = to_uint(c);
     });
     if (timecode_scale_ == 0) {
@@ -220,24 +232,28 @@ bool WebmReader::parse_info(std::span<const uint8_t> info) {
 }
 
 bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
-    for_each_element(Cursor{tracks.data(), tracks.data() + tracks.size()}, [&](uint32_t id, Cursor entry) {
+    for_each_element(ByteReader(tracks), [&](uint32_t id, ByteReader entry) {
         if (id != kTrackEntry || track_.track_number) return;  // keep the first video/audio track
         uint64_t number = 0, type = 0, default_duration_ns = 0;
         std::string codec_id;
         TrackInfo t = track_;
-        for_each_element(entry, [&](uint32_t eid, Cursor c) {
+        for_each_element(entry, [&](uint32_t eid, ByteReader c) {
             if (eid == kTrackNumber) number = to_uint(c);
             else if (eid == kTrackType) type = to_uint(c);
-            else if (eid == kCodecId) codec_id.assign(reinterpret_cast<const char*>(c.p), c.left());
-            else if (eid == kCodecPrivate) t.codec_data.assign(c.p, c.end);
-            else if (eid == kDefaultDuration) default_duration_ns = to_uint(c);
+            else if (eid == kCodecId) {
+                std::span<const uint8_t> rem = c.remaining();
+                codec_id.assign(reinterpret_cast<const char*>(rem.data()), rem.size());
+            } else if (eid == kCodecPrivate) {
+                std::span<const uint8_t> rem = c.remaining();
+                t.codec_data.assign(rem.begin(), rem.end());
+            } else if (eid == kDefaultDuration) default_duration_ns = to_uint(c);
             else if (eid == kVideo) {
-                for_each_element(c, [&](uint32_t vid, Cursor v) {
+                for_each_element(c, [&](uint32_t vid, ByteReader v) {
                     if (vid == kPixelWidth) t.width = static_cast<uint32_t>(to_uint(v));
                     else if (vid == kPixelHeight) t.height = static_cast<uint32_t>(to_uint(v));
                     else if (vid == kColour) {
                         t.has_color = true;
-                        for_each_element(v, [&](uint32_t cid, Cursor col) {
+                        for_each_element(v, [&](uint32_t cid, ByteReader col) {
                             if (cid == kMatrixCoefficients) t.matrix_coefficients = static_cast<uint16_t>(to_uint(col));
                             else if (cid == kBitsPerChannel) t.bits_per_channel = static_cast<uint32_t>(to_uint(col));
                             else if (cid == kChromaSitingHorz) t.chroma_siting_horz = static_cast<uint8_t>(to_uint(col));
@@ -249,17 +265,17 @@ bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
                             else if (cid == kMaxFALL) { t.has_clli = true; t.max_fall = static_cast<uint16_t>(to_uint(col)); }
                             else if (cid == kMasteringMetadata) {
                                 t.has_mdcv = true;
-                                for_each_element(col, [&](uint32_t mid, Cursor m) {
-                                    if (mid == kPrimaryRChromaticityX) t.display_primaries_x[2] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kPrimaryRChromaticityY) t.display_primaries_y[2] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kPrimaryGChromaticityX) t.display_primaries_x[0] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kPrimaryGChromaticityY) t.display_primaries_y[0] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kPrimaryBChromaticityX) t.display_primaries_x[1] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kPrimaryBChromaticityY) t.display_primaries_y[1] = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kWhitePointChromaticityX) t.white_point_x = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kWhitePointChromaticityY) t.white_point_y = static_cast<uint16_t>(to_float(m) * 50000.0 + 0.5);
-                                    else if (mid == kLuminanceMax) t.max_luminance = static_cast<uint32_t>(to_float(m) * 10000.0 + 0.5);
-                                    else if (mid == kLuminanceMin) t.min_luminance = static_cast<uint32_t>(to_float(m) * 10000.0 + 0.5);
+                                for_each_element(col, [&](uint32_t mid, ByteReader m) {
+                                    if (mid == kPrimaryRChromaticityX) t.display_primaries_x[2] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kPrimaryRChromaticityY) t.display_primaries_y[2] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kPrimaryGChromaticityX) t.display_primaries_x[0] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kPrimaryGChromaticityY) t.display_primaries_y[0] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kPrimaryBChromaticityX) t.display_primaries_x[1] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kPrimaryBChromaticityY) t.display_primaries_y[1] = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kWhitePointChromaticityX) t.white_point_x = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kWhitePointChromaticityY) t.white_point_y = safe_float_to_u16(to_float(m) * 50000.0 + 0.5);
+                                    else if (mid == kLuminanceMax) t.max_luminance = safe_float_to_u32(to_float(m) * 10000.0 + 0.5);
+                                    else if (mid == kLuminanceMin) t.min_luminance = safe_float_to_u32(to_float(m) * 10000.0 + 0.5);
                                 });
                             }
                         });
@@ -267,8 +283,8 @@ bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
                     }
                 });
             } else if (eid == kAudio) {
-                for_each_element(c, [&](uint32_t aid, Cursor a) {
-                    if (aid == kSamplingFrequency) t.sample_rate = static_cast<uint32_t>(to_float(a));
+                for_each_element(c, [&](uint32_t aid, ByteReader a) {
+                    if (aid == kSamplingFrequency) t.sample_rate = safe_float_to_u32(to_float(a));
                     else if (aid == kChannels) t.channels = static_cast<uint32_t>(to_uint(a));
                 });
             }
@@ -280,7 +296,10 @@ bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
         else if (codec_id == "V_MPEG4/ISO/AVC") t.codec = Codec::H264;
         else if (codec_id == "A_AAC") t.codec = Codec::AAC;
         else if (codec_id == "A_OPUS") t.codec = Codec::Opus;
-        t.default_duration = static_cast<uint32_t>((default_duration_ns + 500000) / 1000000);
+        const uint64_t def_ms = (default_duration_ns <= std::numeric_limits<uint64_t>::max() - 500000ull)
+                                    ? (default_duration_ns + 500000ull) / 1000000ull
+                                    : default_duration_ns / 1000000ull;
+        t.default_duration = static_cast<uint32_t>(std::min<uint64_t>(def_ms, UINT32_MAX));
         if (type == 1 && default_duration_ns > 0) {
             set_track_fps(t, 1000000000ULL, default_duration_ns);
         }
@@ -315,17 +334,17 @@ bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
 
 void WebmReader::parse_cues(std::span<const uint8_t> cues) {
     segments_.clear();
-    for_each_element(Cursor{cues.data(), cues.data() + cues.size()}, [&](uint32_t id, Cursor point) {
+    for_each_element(ByteReader(cues), [&](uint32_t id, ByteReader point) {
         if (id != kCuePoint) return;
         uint64_t time = 0, position = 0;
         bool have_position = false;
-        for_each_element(point, [&](uint32_t pid, Cursor c) {
+        for_each_element(point, [&](uint32_t pid, ByteReader c) {
             if (pid == kCueTime) {
                 time = to_uint(c);
             } else if (pid == kCueTrackPositions && !have_position) {
                 uint64_t tnum = 0, pos = 0;
                 bool got_pos = false;
-                for_each_element(c, [&](uint32_t tid, Cursor t) {
+                for_each_element(c, [&](uint32_t tid, ByteReader t) {
                     if (tid == kCueTrack) tnum = to_uint(t);
                     else if (tid == kCueClusterPosition) { pos = to_uint(t); got_pos = true; }
                 });
@@ -336,30 +355,39 @@ void WebmReader::parse_cues(std::span<const uint8_t> cues) {
             }
         });
         if (!have_position) return;
-        int64_t ms = ticks_to_ms(static_cast<int64_t>(time), timecode_scale_);
-        segments_.push_back({segment_data_ + position, ms, 0});
+        uint64_t seg_offset = 0;
+        if (!checked_add_u64(segment_data_, position, seg_offset)) return;
+        constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        int64_t time_i64 = time > kMaxI64 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(time);
+        int64_t ms = ticks_to_ms(time_i64, timecode_scale_);
+        segments_.push_back({seg_offset, ms, 0});
     });
 }
 
 bool WebmReader::parse_block(const uint8_t* p, size_t n, bool has_reference,
                              std::deque<Sample>& out) {
-    Cursor c{p, p + n};
-    uint64_t track;
-    if (!c.vint(track, false) || c.left() < 3) {
+    ByteReader c(p, n);
+    uint64_t track = 0;
+    if (!c.read_ebml_vint(track, false) || !c.has(3)) {
         error_ = "bad block header";
         return false;
     }
     if (track != track_.track_number) return true;
-    int16_t rel = static_cast<int16_t>(c.p[0] << 8 | c.p[1]);
-    uint8_t flags = c.p[2];
-    c.p += 3;
-    if (flags & 0x06) {
+    uint16_t rel_u = 0;
+    uint8_t flags = 0;
+    if (!c.read_u16(rel_u) || !c.read_u8(flags)) {
+        error_ = "bad block header";
+        return false;
+    }
+    int16_t rel = static_cast<int16_t>(rel_u);
+    if (flags & 0x06u) {
         error_ = "laced blocks are not supported";
         return false;
     }
+    std::span<const uint8_t> payload = c.remaining();
     Sample s;
-    s.data.assign(c.p, c.end, pool_.get());
-    s.pts_ms = ticks_to_ms(cluster_time_ + rel, timecode_scale_);
+    s.data.assign(payload.data(), payload.data() + payload.size(), pool_.get());
+    s.pts_ms = ticks_to_ms(saturating_add_i64(cluster_time_, rel), timecode_scale_);
     s.key = !has_reference;
     out.push_back(std::move(s));
     return true;
@@ -438,12 +466,12 @@ bool WebmReader::read_fragment(std::deque<Sample>& out) {
             return false;
         }
         if (id == kSimpleBlock) {
-            if (size > kMaxElemBytes) {
+            uint64_t elem_end = 0;
+            if (size > kMaxElemBytes || !checked_add_u64(offset_, size, elem_end)) {
                 rollback_if_unflushed();
                 error_ = "element too large";
                 return false;
             }
-            const uint64_t elem_end = offset_ + size;
             uint64_t track = 0;
             bool ignored = false;
             if (!read_vint(track, false, ignored) || offset_ > elem_end || elem_end - offset_ < 3) {
@@ -466,9 +494,9 @@ bool WebmReader::read_fragment(std::deque<Sample>& out) {
                 }
                 continue;
             }
-            const int16_t rel = static_cast<int16_t>(hdr[0] << 8 | hdr[1]);
+            const int16_t rel = static_cast<int16_t>(static_cast<uint16_t>(hdr[0]) << 8 | hdr[1]);
             const uint8_t flags = hdr[2];
-            if (flags & 0x06) {
+            if (flags & 0x06u) {
                 rollback_if_unflushed();
                 error_ = "laced blocks are not supported";
                 return false;
@@ -482,31 +510,37 @@ bool WebmReader::read_fragment(std::deque<Sample>& out) {
                     return false;
                 }
             }
-            s.pts_ms = ticks_to_ms(cluster_time_ + rel, timecode_scale_);
-            s.key = (flags & 0x80) != 0;
+            s.pts_ms = ticks_to_ms(saturating_add_i64(cluster_time_, rel), timecode_scale_);
+            s.key = (flags & 0x80u) != 0;
             out.push_back(std::move(s));
             if (!flush_ready_batch()) return false;
         } else if (id == kTimecode || id == kBlockGroup) {
-            if (!read_exact(buf, size)) {
+            if (size > kMaxMetaElemBytes || !read_exact(buf, size)) {
                 rollback_if_unflushed();
-                error_ = "truncated element";
+                error_ = size > kMaxMetaElemBytes ? "element too large" : "truncated element";
                 return false;
             }
             if (id == kTimecode) {
-                cluster_time_ = static_cast<int64_t>(to_uint(Cursor{buf.data(), buf.data() + buf.size()}));
+                const uint64_t raw_tc = to_uint(ByteReader(buf));
+                constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+                cluster_time_ = raw_tc > kMaxI64 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(raw_tc);
             } else {
-                const uint8_t* block = nullptr;
-                size_t block_size = 0;
+                std::span<const uint8_t> block;
+                bool has_block = false;
                 bool has_reference = false;
-                for_each_element(Cursor{buf.data(), buf.data() + buf.size()}, [&](uint32_t gid, Cursor c) {
-                    if (gid == kBlock) block = c.p, block_size = c.left();
-                    else if (gid == kReferenceBlock) has_reference = true;
+                for_each_element(ByteReader(buf), [&](uint32_t gid, ByteReader c) {
+                    if (gid == kBlock) {
+                        block = c.remaining();
+                        has_block = true;
+                    } else if (gid == kReferenceBlock) {
+                        has_reference = true;
+                    }
                 });
-                if (block && !parse_block(block, block_size, has_reference, out)) {
+                if (has_block && !parse_block(block.data(), block.size(), has_reference, out)) {
                     rollback_if_unflushed();
                     return false;
                 }
-                if (block && !flush_ready_batch()) return false;
+                if (has_block && !flush_ready_batch()) return false;
             }
         } else if (!skip(size)) {  // Cues / Tags / Void / CRC-32 ...
             rollback_if_unflushed();

@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+
+#include "media/byte_reader.h"
 
 namespace omega::media {
 namespace {
@@ -11,79 +14,63 @@ constexpr uint32_t fourcc(const char (&s)[5]) {
            uint32_t(uint8_t(s[3]));
 }
 
-// Bounds-checked big-endian cursor over a box payload.
-struct Cursor {
-    const uint8_t* p;
-    const uint8_t* end;
-
-    size_t left() const { return static_cast<size_t>(end - p); }
-    bool has(size_t n) const { return left() >= n; }
-    void skip(size_t n) { p += std::min(n, left()); }
-    uint8_t u8() { return has(1) ? *p++ : 0; }
-    uint16_t u16() {
-        if (!has(2)) return static_cast<uint16_t>(u8() << 8);
-        uint16_t raw;
-        std::memcpy(&raw, p, 2);
-        p += 2;
-        return __builtin_bswap16(raw);
-    }
-    uint32_t u32() {
-        if (!has(4)) { uint32_t v = 0; while (has(1)) v = (v << 8) | *p++; return v; }
-        uint32_t raw;
-        std::memcpy(&raw, p, 4);
-        p += 4;
-        return __builtin_bswap32(raw);
-    }
-    uint64_t u64() { uint64_t hi = u32(); return hi << 32 | u32(); }
-};
-
-// Iterates child boxes of a container payload.
+// Iterates child boxes of a container payload via bounds-checked std::span slices.
 template <typename Fn>
-void for_each_box(Cursor c, Fn&& fn) {
+void for_each_box(ByteReader c, Fn&& fn) {
     while (c.has(8)) {
-        const uint8_t* start = c.p;
-        uint64_t size = c.u32();
-        uint32_t type = c.u32();
-        size_t header = 8;
+        const size_t box_left = c.left();
+        uint32_t sz32 = 0, type = 0;
+        if (!c.read_u32(sz32) || !c.read_u32(type)) return;
+        uint64_t size = sz32;
+        uint64_t header = 8;
         if (size == 1) {
-            size = c.u64();
+            if (!c.read_u64(size)) return;
             header = 16;
         } else if (size == 0) {
-            size = static_cast<uint64_t>(c.end - start);
+            size = static_cast<uint64_t>(box_left);
         }
-        if (size < header || size > static_cast<uint64_t>(c.end - start)) return;
-        fn(type, Cursor{start + header, start + size});
-        c.p = start + size;
+        if (size < header || size > static_cast<uint64_t>(box_left)) return;
+        std::span<const uint8_t> payload;
+        if (!c.subspan(static_cast<size_t>(size - header), payload)) return;
+        fn(type, ByteReader(payload));
     }
 }
 
 // MPEG-4 descriptor length (1-4 bytes, 7 bits each).
-uint32_t descriptor_len(Cursor& c) {
+uint32_t descriptor_len(ByteReader& c) {
     uint32_t len = 0;
     for (int i = 0; i < 4; ++i) {
-        uint8_t b = c.u8();
-        len = len << 7 | (b & 0x7f);
-        if (!(b & 0x80)) break;
+        uint8_t b = 0;
+        if (!c.read_u8(b)) break;
+        len = (len << 7) | (b & 0x7fu);
+        if (!(b & 0x80u)) break;
     }
     return len;
 }
 
-std::vector<uint8_t> parse_esds_asc(Cursor c) {
-    c.skip(4);  // version + flags
+std::vector<uint8_t> parse_esds_asc(ByteReader c) {
+    if (!c.skip(4)) return {};  // version + flags
     while (c.has(2)) {
         uint8_t tag = c.u8();
         uint32_t len = descriptor_len(c);
         if (tag == 0x03) {  // ES_Descriptor
-            c.skip(2);
-            uint8_t flags = c.u8();
-            if (flags & 0x80) c.skip(2);
-            if (flags & 0x40) c.skip(c.u8());
-            if (flags & 0x20) c.skip(2);
+            if (!c.skip(2)) break;
+            uint8_t flags = 0;
+            if (!c.read_u8(flags)) break;
+            if (flags & 0x80u) c.skip(2);
+            if (flags & 0x40u) {
+                uint8_t url_len = 0;
+                if (!c.read_u8(url_len)) break;
+                c.skip(url_len);
+            }
+            if (flags & 0x20u) c.skip(2);
         } else if (tag == 0x04) {  // DecoderConfigDescriptor
             c.skip(13);
         } else if (tag == 0x05) {  // DecoderSpecificInfo = AudioSpecificConfig
-            len = std::min<uint32_t>(len, static_cast<uint32_t>(c.left()));
-            return {c.p, c.p + len};
+            const size_t take = std::min<size_t>(len, c.left());
+            std::span<const uint8_t> asc;
+            if (!c.subspan(take, asc)) return {};
+            return {asc.begin(), asc.end()};
         } else {
             c.skip(len);
         }
@@ -91,40 +78,46 @@ std::vector<uint8_t> parse_esds_asc(Cursor c) {
     return {};
 }
 
+constexpr uint32_t kMaxMoofSamples = 65536;
+
 // Inspects a buffered moof payload without mutating reader state to extract total sample count and duration.
 void peek_moof_timing(std::span<const uint8_t> moof, uint32_t default_dur, uint64_t& out_samples,
                       uint64_t& out_duration) {
     out_samples = 0;
     out_duration = 0;
-    Cursor root{moof.data(), moof.data() + moof.size()};
-    for_each_box(root, [&](uint32_t type, Cursor traf) {
+    for_each_box(ByteReader(moof), [&](uint32_t type, ByteReader traf) {
         if (type != fourcc("traf")) return;
         uint32_t def_duration = default_dur;
-        for_each_box(traf, [&](uint32_t t, Cursor c) {
+        for_each_box(traf, [&](uint32_t t, ByteReader c) {
             if (t == fourcc("tfhd")) {
-                uint32_t flags = c.u32() & 0xffffff;
-                c.skip(4);  // track_ID
-                if (flags & 0x1) c.skip(8);
-                if (flags & 0x2) c.skip(4);
-                if (flags & 0x8) def_duration = c.u32();
+                uint32_t vf = 0, track_id = 0;
+                if (!c.read_u32(vf) || !c.read_u32(track_id)) return;
+                uint32_t flags = vf & 0xffffffu;
+                if ((flags & 0x1u) && !c.skip(8)) return;
+                if ((flags & 0x2u) && !c.skip(4)) return;
+                if (flags & 0x8u) c.read_u32(def_duration);
             } else if (t == fourcc("trun")) {
-                uint32_t vf = c.u32();
-                uint32_t flags = vf & 0xffffff;
-                uint32_t count = c.u32();
-                if (flags & 0x1) c.skip(4);
-                if (flags & 0x4) c.skip(4);
-                size_t entry_bytes = ((flags & 0x100) ? 4 : 0) + ((flags & 0x200) ? 4 : 0) +
-                                     ((flags & 0x400) ? 4 : 0) + ((flags & 0x800) ? 4 : 0);
-                uint32_t max_count = entry_bytes ? static_cast<uint32_t>(c.left() / entry_bytes) : std::min<uint32_t>(count, 65536);
+                uint32_t vf = 0, count = 0;
+                if (!c.read_u32(vf) || !c.read_u32(count)) return;
+                uint32_t flags = vf & 0xffffffu;
+                if ((flags & 0x1u) && !c.skip(4)) return;
+                if ((flags & 0x4u) && !c.skip(4)) return;
+                size_t entry_bytes = ((flags & 0x100u) ? 4 : 0) + ((flags & 0x200u) ? 4 : 0) +
+                                     ((flags & 0x400u) ? 4 : 0) + ((flags & 0x800u) ? 4 : 0);
+                uint32_t budget = out_samples < kMaxMoofSamples ? static_cast<uint32_t>(kMaxMoofSamples - out_samples) : 0;
+                uint32_t max_count = entry_bytes ? static_cast<uint32_t>(std::min<size_t>(c.left() / entry_bytes, budget))
+                                                 : std::min<uint32_t>(count, budget);
                 count = std::min(count, max_count);
                 for (uint32_t i = 0; i < count; ++i) {
-                    uint32_t d = (flags & 0x100) ? c.u32() : def_duration;
-                    if (flags & 0x200) c.skip(4);
-                    if (flags & 0x400) c.skip(4);
-                    if (flags & 0x800) c.skip(4);
+                    uint32_t d = (flags & 0x100u) ? c.u32() : def_duration;
+                    if (flags & 0x200u) c.skip(4);
+                    if (flags & 0x400u) c.skip(4);
+                    if (flags & 0x800u) c.skip(4);
                     if (d > 0) {
+                        uint64_t next_dur = 0;
+                        if (!checked_add_u64(out_duration, d, next_dur)) return;
                         ++out_samples;
-                        out_duration += d;
+                        out_duration = next_dur;
                     }
                 }
             }
@@ -133,22 +126,8 @@ void peek_moof_timing(std::span<const uint8_t> moof, uint32_t default_dur, uint6
 }
 
 constexpr uint64_t kMaxBoxBytes = 128ULL << 20;
-
-// Overflow-safe (a * b) / c for 64-bit timestamps without relying on __int128 (unavailable on 32-bit ARM).
-uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
-    if (c == 0) return 0;
-    if (b == c) return a;
-    return (a / c) * b + ((a % c) * b) / c;
-}
-
-int64_t mul_div_i64(int64_t a, uint64_t b, uint64_t c) {
-    if (c == 0) return 0;
-    if (b == c) return a;
-    bool neg = a < 0;
-    uint64_t mag = neg ? (static_cast<uint64_t>(-(a + 1)) + 1ULL) : static_cast<uint64_t>(a);
-    uint64_t res = mul_div_u64(mag, b, c);
-    return neg ? -static_cast<int64_t>(res) : static_cast<int64_t>(res);
-}
+constexpr uint64_t kMaxMetaBoxBytes = 16ULL << 20;
+constexpr size_t kReadExactChunk = 64 * 1024;
 
 // Integer (ticks * 1000 + timescale/2) / timescale: uses 32-bit hardware UDIV on AArch32 when in range,
 // avoiding __aeabi_l2d / __aeabi_d2lz soft-float conversions per sample.
@@ -161,9 +140,17 @@ inline int64_t scale_ticks_to_ms(int64_t ticks, uint32_t timescale) {
         return static_cast<int64_t>((static_cast<uint32_t>(u) * 1000u + half) / timescale);
     }
     if (u <= (UINT64_MAX - half) / 1000u) {
-        return static_cast<int64_t>((u * 1000ull + half) / timescale);
+        const uint64_t ms = (u * 1000ull + half) / timescale;
+        return static_cast<int64_t>(std::min<uint64_t>(ms, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
     }
-    return static_cast<int64_t>(mul_div_u64(u, 1000ull, timescale));
+    const uint64_t ms = mul_div_u64(u, 1000ull, timescale);
+    return static_cast<int64_t>(std::min<uint64_t>(ms, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+}
+
+inline int64_t compute_sample_pts(uint64_t dts, int32_t cto, int64_t media_time) {
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    const int64_t dts_i64 = dts > kMaxI64 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(dts);
+    return saturating_sub_i64(saturating_add_i64(dts_i64, static_cast<int64_t>(cto)), media_time);
 }
 
 }  // namespace
@@ -173,9 +160,27 @@ bool Fmp4Reader::read_exact(std::vector<uint8_t>& buf, uint64_t n) {
         error_ = "box too large";
         return false;
     }
-    buf.resize(static_cast<size_t>(n));
-    size_t got = n ? read_bytes(buf.data(), buf.size()) : 0;
-    return got == n;
+    const size_t target = static_cast<size_t>(n);
+    if (target == 0) {
+        buf.clear();
+        return true;
+    }
+    // Grow incrementally so a truncated stream with a corrupt multi-MB box header never allocates tens of MB up front.
+    size_t got_total = 0;
+    buf.resize(std::min<size_t>(target, kReadExactChunk));
+    while (got_total < target) {
+        if (got_total == buf.size()) {
+            buf.resize(std::min<size_t>(target, buf.size() * 2));
+        }
+        const size_t want = buf.size() - got_total;
+        const size_t got = read_bytes(buf.data() + got_total, want);
+        got_total += got;
+        if (got != want) {
+            buf.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Fmp4Reader::skip(uint64_t n) { return skip_bytes(n); }
@@ -209,13 +214,17 @@ bool Fmp4Reader::read_header() {
             if (error_.empty()) error_ = "eof before moov";
             return false;
         }
-        if (!read_exact(buf, payload)) {
-            error_ = "truncated box";
-            return false;
-        }
         if (type == fourcc("moov")) {
+            if (payload > kMaxMetaBoxBytes || !read_exact(buf, payload)) {
+                error_ = payload > kMaxMetaBoxBytes ? "box too large" : "truncated box";
+                return false;
+            }
             if (!parse_moov(buf)) return false;
             break;
+        }
+        if (!skip(payload)) {
+            error_ = "truncated box";
+            return false;
         }
     }
     const bool is_video =
@@ -229,7 +238,7 @@ bool Fmp4Reader::read_header() {
     uint64_t payload;
     if (!read_box_header(type, payload)) return true;  // header-only file
     uint64_t payload_start = offset_;
-    if (!read_exact(buf, payload)) return true;
+    if (payload > kMaxMetaBoxBytes || !read_exact(buf, payload)) return true;
     if (type == fourcc("sidx")) {
         parse_sidx(buf, offset_);
         // If trex had no default duration, peek the first moof once (kept in pending_ for read_fragment).
@@ -239,7 +248,7 @@ bool Fmp4Reader::read_header() {
             uint64_t next_payload = 0;
             if (read_box_header(next_type, next_payload)) {
                 uint64_t next_payload_start = offset_;
-                if (read_exact(buf, next_payload)) {
+                if (next_payload <= kMaxMetaBoxBytes && read_exact(buf, next_payload)) {
                     has_pending_ = true;
                     pending_type_ = next_type;
                     pending_start_ = next_start;
@@ -258,7 +267,8 @@ bool Fmp4Reader::read_header() {
     if (is_video && track_.fps_num == 0 && has_pending_ && pending_type_ == fourcc("moof")) {
         uint64_t samples = 0, total_dur = 0;
         peek_moof_timing(pending_, track_.default_duration, samples, total_dur);
-        if (samples > 0 && total_dur > 0) {
+        if (samples > 0 && total_dur > 0 &&
+            samples <= std::numeric_limits<uint64_t>::max() / std::max<uint64_t>(1, track_.timescale)) {
             set_track_fps(track_, static_cast<uint64_t>(track_.timescale) * samples, total_dur);
         }
     }
@@ -266,62 +276,79 @@ bool Fmp4Reader::read_header() {
 }
 
 void Fmp4Reader::parse_sidx(std::span<const uint8_t> sidx, uint64_t sidx_end) {
-    Cursor c{sidx.data(), sidx.data() + sidx.size()};
-    uint8_t version = c.u8();
-    c.skip(3 + 4);  // flags, reference_ID
-    uint32_t timescale = c.u32();
-    uint64_t earliest = version == 0 ? c.u32() : c.u64();
-    uint64_t first_offset = version == 0 ? c.u32() : c.u64();
-    c.skip(2);
-    uint16_t count = c.u16();
-    if (timescale == 0) return;
-    segments_.reserve(segments_.size() + count);
-    uint64_t offset = sidx_end + first_offset;
+    ByteReader c(sidx);
+    uint8_t version = 0;
+    if (!c.read_u8(version) || !c.skip(3 + 4)) return;  // flags, reference_ID
+    uint32_t timescale = 0;
+    if (!c.read_u32(timescale) || timescale == 0) return;
+    uint64_t earliest = 0, first_offset = 0;
+    if (version == 0) {
+        uint32_t e32 = 0, f32 = 0;
+        if (!c.read_u32(e32) || !c.read_u32(f32)) return;
+        earliest = e32;
+        first_offset = f32;
+    } else {
+        if (!c.read_u64(earliest) || !c.read_u64(first_offset)) return;
+    }
+    uint16_t count = 0;
+    if (!c.skip(2) || !c.read_u16(count)) return;
+    const size_t max_entries = c.left() / 12;
+    const size_t n = std::min<size_t>(count, max_entries);
+    if (n == 0) return;
+    segments_.reserve(segments_.size() + n);
+    uint64_t offset = 0;
+    if (!checked_add_u64(sidx_end, first_offset, offset)) return;
     uint64_t time = earliest;
-    for (uint16_t i = 0; i < count && c.has(12); ++i) {
-        uint32_t size = c.u32() & 0x7fffffff;
-        uint32_t duration = c.u32();
-        c.skip(4);  // SAP info
+    constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t ref = 0, duration = 0;
+        if (!c.read_u32(ref) || !c.read_u32(duration) || !c.skip(4)) break;  // SAP info
+        uint32_t size = ref & 0x7fffffffu;
         int64_t media_shift = mul_div_i64(track_.media_time, timescale, track_.timescale);
-        int64_t start_ticks = static_cast<int64_t>(time) - media_shift;
+        int64_t time_i64 = time > kMaxI64 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(time);
+        int64_t start_ticks = saturating_sub_i64(time_i64, media_shift);
         uint64_t dts = mul_div_u64(time, track_.timescale, timescale);
-        int64_t start_ms = static_cast<int64_t>(mul_div_u64(static_cast<uint64_t>(std::max<int64_t>(start_ticks, 0)),
-                                                            1000ULL, timescale));
+        uint64_t start_ms_u =
+            mul_div_u64(static_cast<uint64_t>(std::max<int64_t>(start_ticks, 0)), 1000ULL, timescale);
+        int64_t start_ms =
+            start_ms_u > kMaxI64 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(start_ms_u);
         segments_.push_back({offset, start_ms, dts});
-        offset += size;
-        time += duration;
+        if (!checked_add_u64(offset, size, offset) || !checked_add_u64(time, duration, time)) break;
     }
 }
 
 bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
-    Cursor root{moov.data(), moov.data() + moov.size()};
-    for_each_box(root, [&](uint32_t type, Cursor c) {
+    for_each_box(ByteReader(moov), [&](uint32_t type, ByteReader c) {
         if (type == fourcc("mvex")) {
-            for_each_box(c, [&](uint32_t t, Cursor e) {
+            for_each_box(c, [&](uint32_t t, ByteReader e) {
                 if (t != fourcc("trex")) return;
-                e.skip(4 + 4 + 4);  // version/flags, track_ID, default_sample_description_index
-                track_.default_duration = e.u32();
-                track_.default_size = e.u32();
-                track_.default_flags = e.u32();
+                if (!e.skip(4 + 4 + 4)) return;  // version/flags, track_ID, default_sample_description_index
+                e.read_u32(track_.default_duration);
+                e.read_u32(track_.default_size);
+                e.read_u32(track_.default_flags);
             });
         } else if (type == fourcc("trak")) {
-            for_each_box(c, [&](uint32_t t, Cursor trak) {
+            for_each_box(c, [&](uint32_t t, ByteReader trak) {
                 if (t == fourcc("edts")) {
-                    for_each_box(trak, [&](uint32_t et, Cursor e) {
+                    for_each_box(trak, [&](uint32_t et, ByteReader e) {
                         if (et != fourcc("elst")) return;
-                        uint8_t version = e.u8();
-                        e.skip(3);
-                        uint32_t count = e.u32();
-                        for (uint32_t i = 0; i < count; ++i) {
-                            int64_t media_time;
+                        uint8_t version = 0;
+                        uint32_t count = 0;
+                        if (!e.read_u8(version) || !e.skip(3) || !e.read_u32(count)) return;
+                        const size_t entry_size = (version == 1) ? 20u : 12u;
+                        const size_t n = std::min<size_t>(count, e.left() / entry_size);
+                        for (size_t i = 0; i < n; ++i) {
+                            int64_t media_time = -1;
                             if (version == 1) {
-                                e.skip(8);
-                                media_time = static_cast<int64_t>(e.u64());
+                                uint64_t mt = 0;
+                                if (!e.skip(8) || !e.read_u64(mt)) break;
+                                media_time = static_cast<int64_t>(mt);
                             } else {
-                                e.skip(4);
-                                media_time = static_cast<int32_t>(e.u32());
+                                uint32_t mt = 0;
+                                if (!e.skip(4) || !e.read_u32(mt)) break;
+                                media_time = static_cast<int32_t>(mt);
                             }
-                            e.skip(4);
+                            if (!e.skip(4)) break;
                             if (media_time >= 0) {
                                 track_.media_time = media_time;
                                 break;
@@ -329,18 +356,18 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                         }
                     });
                 } else if (t == fourcc("mdia")) {
-                    for_each_box(trak, [&](uint32_t mt, Cursor mdia) {
+                    for_each_box(trak, [&](uint32_t mt, ByteReader mdia) {
                         if (mt == fourcc("mdhd")) {
-                            uint8_t version = mdia.u8();
-                            mdia.skip(3 + (version == 1 ? 16 : 8));
-                            track_.timescale = mdia.u32();
+                            uint8_t version = 0;
+                            if (!mdia.read_u8(version) || !mdia.skip(3 + (version == 1 ? 16 : 8))) return;
+                            mdia.read_u32(track_.timescale);
                         } else if (mt == fourcc("minf")) {
-                            for_each_box(mdia, [&](uint32_t it, Cursor minf) {
+                            for_each_box(mdia, [&](uint32_t it, ByteReader minf) {
                                 if (it != fourcc("stbl")) return;
-                                for_each_box(minf, [&](uint32_t st, Cursor stbl) {
+                                for_each_box(minf, [&](uint32_t st, ByteReader stbl) {
                                     if (st != fourcc("stsd")) return;
-                                    stbl.skip(8);  // version/flags + entry_count
-                                    for_each_box(stbl, [&](uint32_t entry, Cursor se) {
+                                    if (!stbl.skip(8)) return;  // version/flags + entry_count
+                                    for_each_box(stbl, [&](uint32_t entry, ByteReader se) {
                                         uint32_t config = 0;  // codec configuration box of a video entry
                                         if (entry == fourcc("avc1") || entry == fourcc("avc3")) {
                                             track_.codec = Codec::H264;
@@ -353,18 +380,20 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                             config = fourcc("vpcC");
                                         }
                                         if (config) {
-                                            se.skip(24);
-                                            track_.width = se.u16();
-                                            track_.height = se.u16();
-                                            se.skip(50);
-                                            for_each_box(se, [&](uint32_t ct, Cursor cc) {
+                                            uint16_t w = 0, h = 0;
+                                            if (!se.skip(24) || !se.read_u16(w) || !se.read_u16(h) || !se.skip(50))
+                                                return;
+                                            track_.width = w;
+                                            track_.height = h;
+                                            for_each_box(se, [&](uint32_t ct, ByteReader cc) {
                                                 if (ct == config) {
                                                     if (config == fourcc("av1C")) {
-                                                        if (cc.left() >= 4) {
-                                                            uint8_t flags = cc.p[2];
-                                                            if (flags & 0x40) track_.bits_per_channel = 10;
-                                                            if (flags & 0x20) track_.bits_per_channel = 12;
-                                                            uint8_t csp = flags & 0x03;  // chroma_sample_position: 1=vertical (left,half), 2=colocated (left,top)
+                                                        std::span<const uint8_t> rem = cc.remaining();
+                                                        if (rem.size() >= 4) {
+                                                            uint8_t flags = rem[2];
+                                                            if (flags & 0x40u) track_.bits_per_channel = 10;
+                                                            if (flags & 0x20u) track_.bits_per_channel = 12;
+                                                            uint8_t csp = flags & 0x03u;  // chroma_sample_position: 1=vertical (left,half), 2=colocated (left,top)
                                                             if (csp == 1) {
                                                                 track_.chroma_siting_horz = 1;
                                                                 track_.chroma_siting_vert = 2;
@@ -374,13 +403,15 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                                             }
                                                             cc.skip(4);
                                                         }
-                                                        track_.codec_data.assign(cc.p, cc.end);
+                                                        std::span<const uint8_t> tail = cc.remaining();
+                                                        track_.codec_data.assign(tail.begin(), tail.end());
                                                     } else if (config == fourcc("vpcC")) {
                                                         // ISO/IEC 14496-15 VPCodecConfigurationBox (FullBox v1: 4B version/flags + 8B record).
-                                                        if (cc.left() >= 12 && cc.p[0] == 1) {
-                                                            uint8_t depth = cc.p[6] >> 4;
+                                                        std::span<const uint8_t> rem = cc.remaining();
+                                                        if (rem.size() >= 12 && rem[0] == 1) {
+                                                            uint8_t depth = rem[6] >> 4;
                                                             if (depth == 8 || depth == 10 || depth == 12) track_.bits_per_channel = depth;
-                                                            uint8_t sub = (cc.p[6] >> 1) & 0x07;  // 0=4:2:0 vertical (left,half), 1=4:2:0 colocated (left,top)
+                                                            uint8_t sub = (rem[6] >> 1) & 0x07u;  // 0=4:2:0 vertical (left,half), 1=4:2:0 colocated (left,top)
                                                             if (sub == 0) {
                                                                 track_.chroma_siting_horz = 1;
                                                                 track_.chroma_siting_vert = 2;
@@ -389,23 +420,24 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                                                 track_.chroma_siting_vert = 1;
                                                             }
                                                             if (!track_.has_color) {
-                                                                uint8_t prim = cc.p[7], tc = cc.p[8], mat = cc.p[9];
+                                                                uint8_t prim = rem[7], tc = rem[8], mat = rem[9];
                                                                 if (prim != 2 || tc != 2) {
                                                                     track_.has_color = true;
                                                                     track_.color_primaries = prim;
                                                                     track_.transfer_characteristics = tc;
                                                                     track_.matrix_coefficients = mat;
-                                                                    track_.color_range = (cc.p[6] & 0x01) ? 2 : 1;
+                                                                    track_.color_range = (rem[6] & 0x01u) ? 2 : 1;
                                                                 }
                                                             }
                                                         }
                                                     } else {
-                                                        track_.codec_data.assign(cc.p, cc.end);
+                                                        std::span<const uint8_t> tail = cc.remaining();
+                                                        track_.codec_data.assign(tail.begin(), tail.end());
                                                     }
                                                 } else if (ct == fourcc("colr")) {
-                                                    if (cc.left() >= 11) {
-                                                        uint32_t type = cc.u32();
-                                                        if (type == fourcc("nclx")) {
+                                                    if (cc.has(11)) {
+                                                        uint32_t colr_type = cc.u32();
+                                                        if (colr_type == fourcc("nclx")) {
                                                             track_.has_color = true;
                                                             track_.color_primaries = cc.u16();
                                                             track_.transfer_characteristics = cc.u16();
@@ -415,7 +447,7 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                                         }
                                                     }
                                                 } else if (ct == fourcc("mdcv")) {
-                                                    if (cc.left() >= 24) {
+                                                    if (cc.has(24)) {
                                                         track_.has_mdcv = true;
                                                         for (int i = 0; i < 3; ++i) {
                                                             track_.display_primaries_x[i] = cc.u16();
@@ -427,7 +459,7 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                                         track_.min_luminance = cc.u32();
                                                     }
                                                 } else if (ct == fourcc("clli")) {
-                                                    if (cc.left() >= 4) {
+                                                    if (cc.has(4)) {
                                                         track_.has_clli = true;
                                                         track_.max_cll = cc.u16();
                                                         track_.max_fall = cc.u16();
@@ -436,12 +468,14 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                             });
                                             update_hdr_flag(track_);
                                         } else if (entry == fourcc("mp4a")) {
+                                            uint16_t ch = 0;
+                                            uint32_t sr = 0;
+                                            if (!se.skip(16) || !se.read_u16(ch) || !se.skip(6) || !se.read_u32(sr))
+                                                return;
                                             track_.codec = Codec::AAC;
-                                            se.skip(16);
-                                            track_.channels = se.u16();
-                                            se.skip(6);
-                                            track_.sample_rate = se.u32() >> 16;
-                                            for_each_box(se, [&](uint32_t ct, Cursor cc) {
+                                            track_.channels = ch;
+                                            track_.sample_rate = sr >> 16;
+                                            for_each_box(se, [&](uint32_t ct, ByteReader cc) {
                                                 if (ct == fourcc("esds")) track_.codec_data = parse_esds_asc(cc);
                                             });
                                         }
@@ -465,61 +499,83 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
 
 bool Fmp4Reader::parse_moof(std::span<const uint8_t> moof, uint64_t moof_start) {
     active_runs_ = 0;
-    Cursor root{moof.data(), moof.data() + moof.size()};
-    for_each_box(root, [&](uint32_t type, Cursor traf) {
+    uint32_t total_samples = 0;
+    for_each_box(ByteReader(moof), [&](uint32_t type, ByteReader traf) {
         if (type != fourcc("traf")) return;
         uint64_t base = moof_start;
         uint64_t next_data_pos = moof_start;
         bool has_prev_run = false;
         uint32_t def_duration = track_.default_duration, def_size = track_.default_size, def_flags = track_.default_flags;
-        for_each_box(traf, [&](uint32_t t, Cursor c) {
+        for_each_box(traf, [&](uint32_t t, ByteReader c) {
             if (t == fourcc("tfhd")) {
-                uint32_t flags = c.u32() & 0xffffff;
-                c.skip(4);  // track_ID
-                if (flags & 0x1) {
-                    base = c.u64();
+                uint32_t vf = 0, track_id = 0;
+                if (!c.read_u32(vf) || !c.read_u32(track_id)) return;
+                uint32_t flags = vf & 0xffffffu;
+                if (flags & 0x1u) {
+                    if (!c.read_u64(base)) return;
                     next_data_pos = base;
                 }
-                if (flags & 0x2) c.skip(4);
-                if (flags & 0x8) def_duration = c.u32();
-                if (flags & 0x10) def_size = c.u32();
-                if (flags & 0x20) def_flags = c.u32();
+                if ((flags & 0x2u) && !c.skip(4)) return;
+                if ((flags & 0x8u) && !c.read_u32(def_duration)) return;
+                if ((flags & 0x10u) && !c.read_u32(def_size)) return;
+                if (flags & 0x20u) c.read_u32(def_flags);
             } else if (t == fourcc("tfdt")) {
-                uint8_t version = c.u8();
-                c.skip(3);
-                next_dts_ = version == 1 ? c.u64() : c.u32();
+                uint8_t version = 0;
+                if (!c.read_u8(version) || !c.skip(3)) return;
+                if (version == 1) {
+                    uint64_t dts = 0;
+                    if (c.read_u64(dts)) next_dts_ = dts;
+                } else {
+                    uint32_t dts = 0;
+                    if (c.read_u32(dts)) next_dts_ = dts;
+                }
             } else if (t == fourcc("trun")) {
-                uint32_t vf = c.u32();
+                if (total_samples >= kMaxMoofSamples) return;
+                uint32_t vf = 0, count = 0;
+                if (!c.read_u32(vf) || !c.read_u32(count)) return;
                 uint8_t version = uint8_t(vf >> 24);
-                uint32_t flags = vf & 0xffffff;
-                uint32_t count = c.u32();
+                uint32_t flags = vf & 0xffffffu;
+                uint64_t data_start = has_prev_run ? next_data_pos : base;
+                if (flags & 0x1u) {
+                    uint32_t off_raw = 0;
+                    if (!c.read_u32(off_raw)) return;
+                    int64_t data_offset = static_cast<int64_t>(static_cast<int32_t>(off_raw));
+                    if (data_offset < 0) {
+                        uint64_t neg = static_cast<uint64_t>(-data_offset);
+                        if (neg > base) return;  // invalid negative offset before file start
+                        data_start = base - neg;
+                    } else if (!checked_add_u64(base, static_cast<uint64_t>(data_offset), data_start)) {
+                        return;
+                    }
+                }
+                uint32_t first_flags = def_flags;
+                if ((flags & 0x4u) && !c.read_u32(first_flags)) return;
+                size_t entry_bytes = ((flags & 0x100u) ? 4 : 0) + ((flags & 0x200u) ? 4 : 0) +
+                                     ((flags & 0x400u) ? 4 : 0) + ((flags & 0x800u) ? 4 : 0);
+                uint32_t budget = kMaxMoofSamples - total_samples;
+                uint32_t max_count = entry_bytes ? static_cast<uint32_t>(std::min<size_t>(c.left() / entry_bytes, budget))
+                                                 : std::min<uint32_t>(count, budget);
+                count = std::min(count, max_count);
                 if (active_runs_ == runs_.size()) runs_.emplace_back();
                 Run& run = runs_[active_runs_++];
-                if (flags & 0x1) {
-                    int32_t data_offset = static_cast<int32_t>(c.u32());
-                    run.data_start = base + static_cast<uint64_t>(static_cast<int64_t>(data_offset));
-                } else {
-                    run.data_start = has_prev_run ? next_data_pos : base;
-                }
-                uint32_t first_flags = (flags & 0x4) ? c.u32() : def_flags;
-                size_t entry_bytes = ((flags & 0x100) ? 4 : 0) + ((flags & 0x200) ? 4 : 0) +
-                                     ((flags & 0x400) ? 4 : 0) + ((flags & 0x800) ? 4 : 0);
-                uint32_t max_count = entry_bytes ? static_cast<uint32_t>(c.left() / entry_bytes) : std::min<uint32_t>(count, 65536);
-                count = std::min(count, max_count);
+                run.data_start = data_start;
                 run.samples.clear();
                 run.samples.reserve(count);
                 uint64_t run_bytes = 0;
                 for (uint32_t i = 0; i < count; ++i) {
-                    const uint32_t dur = (flags & 0x100) ? c.u32() : def_duration;
-                    const uint32_t sz = (flags & 0x200) ? c.u32() : def_size;
-                    run_bytes += sz;
-                    const uint32_t sf = (flags & 0x400) ? c.u32() : (i == 0 && (flags & 0x4) ? first_flags : def_flags);
-                    const uint32_t cto_raw = (flags & 0x800) ? c.u32() : 0;
+                    const uint32_t dur = (flags & 0x100u) ? c.u32() : def_duration;
+                    const uint32_t sz = (flags & 0x200u) ? c.u32() : def_size;
+                    if (!checked_add_u64(run_bytes, sz, run_bytes)) break;
+                    const uint32_t sf = (flags & 0x400u) ? c.u32() : (i == 0 && (flags & 0x4u) ? first_flags : def_flags);
+                    const uint32_t cto_raw = (flags & 0x800u) ? c.u32() : 0;
                     const int32_t cto = version == 0 ? static_cast<int32_t>(std::min<uint32_t>(cto_raw, INT32_MAX))
                                                      : static_cast<int32_t>(cto_raw);
                     run.samples.push_back(RunSample{dur, sz, sf, cto});
                 }
-                next_data_pos = run.data_start + run_bytes;
+                total_samples += static_cast<uint32_t>(run.samples.size());
+                if (!checked_add_u64(run.data_start, run_bytes, next_data_pos)) {
+                    next_data_pos = std::numeric_limits<uint64_t>::max();
+                }
                 has_prev_run = true;
             }
         });
@@ -548,8 +604,8 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
         }
 
         if (type == fourcc("moof")) {
-            if (!from_pending && !read_exact(buf, payload)) {
-                error_ = "truncated box";
+            if (!from_pending && (payload > kMaxMetaBoxBytes || !read_exact(buf, payload))) {
+                error_ = payload > kMaxMetaBoxBytes ? "box too large" : "truncated box";
                 return false;
             }
             if (!parse_moof(buf, box_start)) {
@@ -557,18 +613,18 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                 return false;
             }
         } else if (type == fourcc("mdat") && active_runs_ > 0) {
-            if (payload > kMaxBoxBytes) {
+            uint64_t mdat_end = 0;
+            if (payload > kMaxBoxBytes || !checked_add_u64(payload_start, payload, mdat_end)) {
                 error_ = "box too large";
                 return false;
             }
-            const uint64_t mdat_end = payload_start + payload;
             const size_t initial_out = out.size();
             const uint64_t initial_dts = next_dts_;
             const std::span<const Run> runs(runs_.data(), active_runs_);
 
             // Fast zero-copy path (100% of YouTube DASH fMP4): verify runs are monotonic inside mdat
             // and stream each sample straight into Sample::data without retaining a multi-MB frag_buf_.
-            bool can_stream = !from_pending && mdat_end >= payload_start;
+            bool can_stream = !from_pending;
             if (can_stream) {
                 uint64_t cursor = payload_start;
                 for (const Run& run : runs) {
@@ -614,7 +670,7 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                                 return false;
                             }
                         }
-                        const int64_t pts = static_cast<int64_t>(next_dts_) + rs.cto - track_.media_time;
+                        const int64_t pts = compute_sample_pts(next_dts_, rs.cto, track_.media_time);
                         s.pts_ms = scale_ticks_to_ms(pts, track_.timescale);
                         s.duration_ms = scale_ticks_to_ms(rs.duration, track_.timescale);
                         s.key = !(rs.flags & 0x10000);
@@ -643,7 +699,11 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                 error_ = "truncated box";
                 return false;
             }
-            const uint64_t buf_end = payload_start + buf.size();
+            uint64_t buf_end = 0;
+            if (!checked_add_u64(payload_start, buf.size(), buf_end)) {
+                error_ = "sample outside mdat";
+                return false;
+            }
             for (const Run& run : runs) {
                 uint64_t at = run.data_start;
                 for (const RunSample& rs : run.samples) {
@@ -656,7 +716,7 @@ bool Fmp4Reader::read_fragment(std::deque<Sample>& out) {
                     Sample s;
                     const uint8_t* src = buf.data() + (at - payload_start);
                     s.data.assign(src, src + rs.size, pool_.get());
-                    const int64_t pts = static_cast<int64_t>(next_dts_) + rs.cto - track_.media_time;
+                    const int64_t pts = compute_sample_pts(next_dts_, rs.cto, track_.media_time);
                     s.pts_ms = scale_ticks_to_ms(pts, track_.timescale);
                     s.duration_ms = scale_ticks_to_ms(rs.duration, track_.timescale);
                     s.key = !(rs.flags & 0x10000);

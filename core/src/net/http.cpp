@@ -1,4 +1,5 @@
 #include "net/http.h"
+#include "net/http_parse.h"
 #include "util/no_destroy.h"
 
 #include <netdb.h>
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -810,6 +812,7 @@ bool Connection::read_headers() {
         return false;
     }
     headers_.clear();
+    constexpr size_t kMaxHeaders = 256;
     for (;;) {
         if (!read_line(line)) {
             error_ = "truncated headers";
@@ -817,6 +820,11 @@ bool Connection::read_headers() {
             return false;
         }
         if (line.empty()) break;
+        if (headers_.size() >= kMaxHeaders) {
+            error_ = "too many headers";
+            reusable_ = false;
+            return false;
+        }
         std::string_view sv(line);
         size_t colon = sv.find(':');
         if (colon == std::string_view::npos) continue;
@@ -824,13 +832,14 @@ bool Connection::read_headers() {
         headers_.emplace_back(sv.substr(0, colon), v == std::string_view::npos ? std::string_view{} : sv.substr(v));
     }
     const bool no_body = (status_ == 204 || status_ == 304 || (status_ >= 100 && status_ < 200));
-    std::string_view cl = header_view("Content-Length");
+    chunked_ = !no_body && detail::header_has_token_ci(header_view("Transfer-Encoding"), "chunked");
+    chunk_first_ = true;
     content_length_ = no_body ? 0 : -1;
-    if (!no_body && !cl.empty()) {
+    if (!no_body && !chunked_) {
+        std::string_view cl = header_view("Content-Length");
         int64_t val = -1;
-        if (std::from_chars(cl.data(), cl.data() + cl.size(), val).ec == std::errc{} && val >= 0) content_length_ = val;
+        if (!cl.empty() && detail::parse_nonneg_i64(cl, val)) content_length_ = val;
     }
-    chunked_ = !no_body && (header_view("Transfer-Encoding").find("chunked") != std::string_view::npos);
     reusable_ = !iequals(header_view("Connection"), "close") && (no_body || chunked_ || content_length_ >= 0);
     body_done_ = no_body;
     if (no_body) {
@@ -846,32 +855,41 @@ bool Connection::read_headers() {
 
 bool Connection::next_chunk() {
     std::string line;
-    if (remaining_ == 0 && !read_line(line)) {
-        error_ = "truncated chunk";
-        reusable_ = false;
-        return false;
-    }  // CRLF after previous chunk (not before the first)
-    if (line.empty() && !read_line(line)) {
+    if (!chunk_first_) {
+        // Mandatory CRLF terminating the previous chunk payload (RFC 9112 §7.1).
+        if (!read_line(line) || !line.empty()) {
+            error_ = "bad chunk framing";
+            reusable_ = false;
+            return false;
+        }
+    }
+    if (!read_line(line)) {
         error_ = "truncated chunk";
         reusable_ = false;
         return false;
     }
     int64_t chunk_len = 0;
-    auto res = std::from_chars(line.data(), line.data() + line.size(), chunk_len, 16);
-    if (res.ec != std::errc{} || chunk_len < 0) {
+    if (!detail::parse_chunk_size_line(line, chunk_len)) {
         error_ = "bad chunk size";
         reusable_ = false;
         return false;
     }
+    chunk_first_ = false;
     remaining_ = chunk_len;
     if (remaining_ == 0) {
-        for (;;) {
+        constexpr size_t kMaxTrailers = 64;
+        for (size_t trailers = 0;; ++trailers) {
             if (!read_line(line)) {
                 error_ = "truncated chunk trailers";
                 reusable_ = false;
                 return false;
             }
             if (line.empty()) break;
+            if (trailers >= kMaxTrailers) {
+                error_ = "too many chunk trailers";
+                reusable_ = false;
+                return false;
+            }
         }
         body_done_ = true;
     }
@@ -884,7 +902,7 @@ size_t Connection::read_some(void* dst, size_t n) {
     if (chunked_ && remaining_ == 0) {
         if (!next_chunk() || body_done_) return 0;
     }
-    if (remaining_ >= 0 && static_cast<int64_t>(n) > remaining_) n = static_cast<size_t>(remaining_);
+    if (remaining_ >= 0 && n > static_cast<size_t>(remaining_)) n = static_cast<size_t>(remaining_);
     size_t got = raw_read(dst, n);
     if (got == 0) {
         reusable_ = false;
@@ -908,7 +926,8 @@ std::string Connection::read_all(size_t limit) {
     if (content_length_ > 0) out.reserve(std::min<size_t>(static_cast<size_t>(content_length_), limit));
     char tmp[16384];
     while (out.size() < limit) {
-        size_t got = read_some(tmp, sizeof(tmp));
+        size_t want = std::min<size_t>(sizeof(tmp), limit - out.size());
+        size_t got = read_some(tmp, want);
         if (got == 0) break;
         out.append(tmp, got);
     }
@@ -980,10 +999,11 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
     out.clear();
     z_stream zs{};
     if (inflateInit2(&zs, (gzip ? 16 : 0) + MAX_WBITS) != Z_OK) return false;
+    const size_t clamped_cl =
+        conn.content_length() > 0 ? std::min<size_t>(static_cast<size_t>(conn.content_length()), limit / 4) : 0;
     const size_t init_cap =
-        conn.content_length() > 0
-            ? std::min<size_t>(std::max<size_t>(static_cast<size_t>(conn.content_length()) * 4, 16384), limit)
-            : std::min<size_t>(32768, limit);
+        clamped_cl > 0 ? std::min<size_t>(std::max<size_t>(clamped_cl * 4, 16384), limit)
+                       : std::min<size_t>(32768, limit);
     // 12 KiB avoids 16 KiB Cortex-A72 2-way L1D way-aliasing with Connection::buf_ and zlib's 32 KiB window.
     alignas(64) uint8_t in_buf[12288];
     int rc = Z_OK;
@@ -1009,11 +1029,12 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
                     out.resize(next_cap);
                 }
                 const size_t space = out.size() - written;
+                const uInt avail = static_cast<uInt>(std::min<size_t>(space, std::numeric_limits<uInt>::max()));
                 zs.next_out = reinterpret_cast<Bytef*>(out.data() + written);
-                zs.avail_out = static_cast<uInt>(space);
+                zs.avail_out = avail;
                 rc = inflate(&zs, Z_NO_FLUSH);
                 if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
-                written += space - zs.avail_out;
+                written += static_cast<size_t>(avail - zs.avail_out);
             } else {
                 uint8_t overflow_probe[16];
                 zs.next_out = overflow_probe;
@@ -1142,8 +1163,11 @@ bool RangeReader::open_next() {
     } else if (chunks_opened_ >= 2 && failures_ == 0) {
         req_chunk = std::max<uint64_t>(chunk_size_, 8 * 1024 * 1024);
     }
-    uint64_t end = pos_ + req_chunk - 1;
-    if (total_ >= 0) end = std::min<uint64_t>(end, static_cast<uint64_t>(total_) - 1);
+    if (req_chunk == 0) req_chunk = 1;
+    uint64_t end = (pos_ > std::numeric_limits<uint64_t>::max() - (req_chunk - 1))
+                       ? std::numeric_limits<uint64_t>::max()
+                       : (pos_ + req_chunk - 1);
+    if (total_ > 0) end = std::min<uint64_t>(end, static_cast<uint64_t>(total_) - 1);
     req.headers.emplace_back("Range", "bytes=" + std::to_string(pos_) + "-" + std::to_string(end));
 
     int status = 0;
@@ -1172,7 +1196,7 @@ bool RangeReader::open_next() {
         size_t slash = cr.find('/');
         if (slash != std::string_view::npos && slash + 1 < cr.size() && cr[slash + 1] != '*') {
             int64_t val = -1;
-            if (std::from_chars(cr.data() + slash + 1, cr.data() + cr.size(), val).ec == std::errc{}) total_ = val;
+            if (detail::parse_nonneg_i64(cr.substr(slash + 1), val)) total_ = val;
         }
     } else if (status == 200) {
         if (pos_ != 0) {
