@@ -295,6 +295,11 @@ namespace ForgeTube.Config
                 {
                     Player.Codecs = "vp9,av01,avc1";
                 }
+                else if (Player.Codecs != "av01,vp9,avc1" && Player.Codecs != "vp9,av01,avc1" &&
+                         Player.Codecs != "avc1,vp9,av01")
+                {
+                    Player.Codecs = "av01,vp9,avc1";
+                }
                 Player.Autoplay = Json.Bool(p, "autoplay", Player.Autoplay);
                 Player.CaptionLang = Json.Str(p, "captionLang", Player.CaptionLang);
                 Player.CaptionTranslate = Json.Bool(p, "captionTranslate", Player.CaptionTranslate);

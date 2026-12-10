@@ -683,7 +683,7 @@ VideoCodec classify_video_codec(const std::string& mime, const std::string& code
     if ((mime == "video/webm" || mime == "video/mp4") &&
         (codecs == "vp9" || codecs.compare(0, 5, "vp09.") == 0))
         return VideoCodec::VP9;
-    if (mime == "video/mp4" && codecs.compare(0, 5, "av01.") == 0) return VideoCodec::AV1;
+    if ((mime == "video/mp4" || mime == "video/webm") && codecs.compare(0, 5, "av01.") == 0) return VideoCodec::AV1;
     return VideoCodec::Unknown;
 }
 
@@ -2324,17 +2324,6 @@ std::vector<const Format*> rank_videos(const VideoInfo& info, int max_height, co
             default: return no_match;
         }
     };
-    // H.264 is only chosen when explicitly set as priority (p == 0) or when neither AV1 nor VP9 exists;
-    // AV1 and VP9 share tier 1 and compete by efficiency-weighted relative bitrate (AV1 ~1.22x VP9).
-    auto codec_tier = [](VideoCodec c, long p) -> int {
-        if (c == VideoCodec::H264) return (p == 0) ? 2 : 0;
-        return 1;
-    };
-    auto effective_bitrate = [](const Format* f, VideoCodec c, long p) -> int64_t {
-        int64_t weight = (c == VideoCodec::AV1) ? 122 : (c == VideoCodec::VP9) ? 100 : 80;
-        int64_t pref_bonus = (p == 0) ? 130 : 100;
-        return (f->bitrate * weight * pref_bonus) / 10000;
-    };
     std::vector<const Format*> out;
     out.reserve(info.formats.size());
     for (const Format& f : info.formats)
@@ -2349,16 +2338,11 @@ std::vector<const Format*> rank_videos(const VideoInfo& info, int max_height, co
         int ha = hdr_rank(a->hdr_mode), hb = hdr_rank(b->hdr_mode);
         if (ha != hb) return ha > hb;
         if (a->fps != b->fps) return a->fps > b->fps;
+        long pa = pref(codec_of(a)), pb = pref(codec_of(b));
+        if (pa != pb) return pa < pb;
         bool a_prem = (a->itag == 356 || a->itag == 616);
         bool b_prem = (b->itag == 356 || b->itag == 616);
         if (a_prem != b_prem) return a_prem > b_prem;
-        VideoCodec ca = codec_of(a), cb = codec_of(b);
-        long pa = pref(ca), pb = pref(cb);
-        int ta = codec_tier(ca, pa), tb = codec_tier(cb, pb);
-        if (ta != tb) return ta > tb;
-        int64_t ea = effective_bitrate(a, ca, pa), eb = effective_bitrate(b, cb, pb);
-        if (ea != eb) return ea > eb;
-        if (pa != pb) return pa < pb;
         return a->bitrate > b->bitrate;
     });
     return out;
@@ -2370,10 +2354,10 @@ std::vector<std::string> parse_codec_list(const std::string& list) {
     while (start <= list.size()) {
         size_t comma = list.find(',', start);
         if (comma == std::string::npos) comma = list.size();
-        std::string item = list.substr(start, comma - start);
-        item.erase(0, item.find_first_not_of(' '));
-        item.erase(item.find_last_not_of(' ') + 1);
-        if (!item.empty()) out.push_back(item);
+        std::string_view sv(list.data() + start, comma - start);
+        while (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
+        while (!sv.empty() && sv.back() == ' ') sv.remove_suffix(1);
+        if (!sv.empty()) out.emplace_back(sv);
         start = comma + 1;
     }
     return out;
