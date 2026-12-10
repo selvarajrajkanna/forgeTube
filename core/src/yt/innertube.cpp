@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -24,11 +25,12 @@ namespace omega::yt {
 namespace {
 
 // Single-flight short-lived in-memory cache for /youtubei/v1/next watch-page responses so concurrent
-// Client::related() and Client::details() on the same video share one ~1.5 MB network round-trip.
+// Client::related(), Client::details(), and Client::comments() on the same video share one ~1.5 MB
+// network round-trip without copying the response body.
 struct WatchNextEntry {
     std::string key;
     std::chrono::steady_clock::time_point expires_at{};
-    net::Response response;
+    std::shared_ptr<const net::Response> response;
     bool in_flight = false;
     bool ready = false;
 };
@@ -45,18 +47,18 @@ WatchNextCache& watch_next_cache() {
 }
 
 template <typename FetchFn>
-net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher) {
+std::shared_ptr<const net::Response> fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher) {
     net::CancelToken* caller_ct = net::CancelScope::current();
     WatchNextCache& c = watch_next_cache();
-    const auto now = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::mutex> lock(c.mu);
         for (;;) {
             if (caller_ct && caller_ct->is_aborted()) {
-                net::Response aborted;
-                aborted.error = "cancelled";
+                auto aborted = std::make_shared<net::Response>();
+                aborted->error = "cancelled";
                 return aborted;
             }
+            const auto now = std::chrono::steady_clock::now();
             // Evict expired entries.
             c.entries.erase(std::remove_if(c.entries.begin(), c.entries.end(),
                                            [&](const WatchNextEntry& e) {
@@ -71,7 +73,7 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
                     continue;
                 }
             }
-            if (c.entries.size() >= 4) {
+            if (c.entries.size() >= 2) {
                 auto victim = std::find_if(c.entries.begin(), c.entries.end(), [](const WatchNextEntry& e) { return !e.in_flight; });
                 if (victim != c.entries.end()) c.entries.erase(victim);
             }
@@ -80,20 +82,20 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
         }
     }
 
-    net::Response res;
+    auto res = std::make_shared<net::Response>();
     {
-        // Shared across concurrent details()/related() callers: one cancelled caller must not abort the shared fetch.
+        // Shared across concurrent details()/related()/comments() callers: one cancelled caller must not abort the shared fetch.
         net::CancelScope shared_scope(nullptr);
-        res = fetcher();
+        *res = fetcher();
     }
 
     {
         std::lock_guard<std::mutex> lock(c.mu);
         auto it = std::find_if(c.entries.begin(), c.entries.end(), [&](const WatchNextEntry& e) { return e.key == key; });
         if (it != c.entries.end()) {
-            if (res.ok()) {
+            if (res->ok()) {
                 it->response = res;
-                it->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                it->expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(15);
                 it->in_flight = false;
                 it->ready = true;
             } else {
@@ -103,8 +105,8 @@ net::Response fetch_watch_next_cached(const std::string& key, FetchFn&& fetcher)
     }
     c.cv.notify_all();
     if (caller_ct && caller_ct->is_aborted()) {
-        net::Response aborted;
-        aborted.error = "cancelled";
+        auto aborted = std::make_shared<net::Response>();
+        aborted->error = "cancelled";
         return aborted;
     }
     return res;
@@ -202,6 +204,14 @@ YDoc yparse(std::string& body) {
     yyjson_doc* doc = yyjson_read_opts(buf.data(), len, YYJSON_READ_INSITU, nullptr, nullptr);
     if (!doc) return {};
     return YDoc(doc, std::move(buf));
+}
+
+// Non-mutating parse for shared cached responses (avoids copying multi-MB response bodies).
+YDoc yparse_view(std::string_view body) {
+    if (body.empty()) return {};
+    yyjson_doc* doc = yyjson_read(body.data(), body.size(), 0);
+    if (!doc) return {};
+    return YDoc(doc, {});
 }
 
 yyjson_val* yobj(yyjson_val* j, const char* key) {
@@ -1456,12 +1466,13 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
             return continuation.empty() ? post_as_account("next", {{"videoId", video_id}}, access_token)
                                         : post_as_account("next", {{"continuation", continuation}}, access_token);
         };
-        net::Response tv = continuation.empty()
-                               ? fetch_watch_next_cached("tv:" + video_id + ":" + access_token, fetch_tv)
-                               : fetch_tv();
-        YDoc tdoc = tv.ok() ? yparse(tv.body) : YDoc();
+        std::shared_ptr<const net::Response> tv =
+            continuation.empty() ? fetch_watch_next_cached("tv:" + video_id + ":" + access_token, fetch_tv)
+                                 : std::make_shared<net::Response>(fetch_tv());
+        YDoc tdoc = (tv && tv->ok()) ? yparse_view(tv->body) : YDoc();
         yyjson_val* t = tdoc.root();
         if (yyjson_is_obj(t)) {
+            seed_visitor_from_response(t);
             out = Feed{};
             yyjson_val* sc = continuation.empty() ? yobj(yobj(t, "contents"), "singleColumnWatchNextResults") : nullptr;
             if (sc) {
@@ -1504,7 +1515,7 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
                  continuation.empty() ? "" : ", cont", out.items.size());
             if (!out.items.empty() || !continuation.empty()) return true;
         } else {
-            error = http_error("tv next", tv);
+            error = tv ? http_error("tv next", *tv) : "tv next: failed";
             OLOG("yt: related %s: %s", video_id.c_str(), error.c_str());
             if (!continuation.empty()) return false;
         }
@@ -1517,14 +1528,15 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     req.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
     req.headers = client_headers(def, visitor);
     req.body = continuation.empty() ? dump_body(def, {{"videoId", video_id}}) : dump_body(def, {{"continuation", continuation}});
-    net::Response res = continuation.empty()
-                            ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
-                            : net::fetch(req);
-    if (!res.ok()) {
-        error = "next: "+ (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
+    std::shared_ptr<const net::Response> res =
+        continuation.empty() ? fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); })
+                             : std::make_shared<net::Response>(net::fetch(req));
+    if (!res || !res->ok()) {
+        error = res ? ("next: " + (res->error.empty() ? "http " + std::to_string(res->status) : res->error))
+                    : "next: failed";
         return false;
     }
-    YDoc doc = yparse(res.body);
+    YDoc doc = yparse_view(res->body);
     if (!doc) {
         error = "next: invalid json";
         return false;
@@ -1770,7 +1782,7 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
     req.body = dump_body(def, {{"videoId", video_id}});
 
     // Fetch the account's subscription state (TV "next") concurrently with the WEB "next" page.
-    net::Response tv;
+    std::shared_ptr<const net::Response> tv;
     std::thread tv_thread;
     net::CancelToken* parent_ct = net::CancelScope::current();
     if (!access_token.empty()) {
@@ -1780,14 +1792,14 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
                                          [&] { return post_as_account("next", {{"videoId", video_id}}, access_token); });
         });
     }
-    net::Response res = fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); });
+    std::shared_ptr<const net::Response> res = fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(req); });
     if (tv_thread.joinable()) tv_thread.join();
 
-    if (!res.ok()) {
-        error = http_error("next", res);
+    if (!res || !res->ok()) {
+        error = res ? http_error("next", *res) : "next: failed";
         return false;
     }
-    YDoc doc = yparse(res.body);
+    YDoc doc = yparse_view(res->body);
     yyjson_val* r = doc.root();
     if (!r) {
         error = "next: invalid json";
@@ -1839,7 +1851,7 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
 
     // Parse the account's subscribe state fetched above.
     if (!access_token.empty()) {
-        YDoc tdoc = tv.ok() ? yparse(tv.body) : YDoc();
+        YDoc tdoc = (tv && tv->ok()) ? yparse_view(tv->body) : YDoc();
         yyjson_val* t = tdoc.root();
         if (yyjson_is_obj(t)) {
             if (yyjson_val* sub = yfind(t, "subscribeButtonRenderer"); yyjson_is_obj(sub)) {
@@ -1852,7 +1864,7 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
                 }
             }
         } else {
-            OLOG("yt: details %s: account state %s", video_id.c_str(), http_error("tv next", tv).c_str());
+            OLOG("yt: details %s: account state %s", video_id.c_str(), tv ? http_error("tv next", *tv).c_str() : "failed");
         }
     }
     OLOG("yt: details %s: '%s' %s, %s, likes %s, subscribed %d", video_id.c_str(), out.channel.c_str(),
@@ -2180,11 +2192,30 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
             }
         }
         if (token.empty()) {
-            // The watch page only holds the continuation of the comments section.
-            YDoc watch;
-            if (!next({{"videoId", video_id}}, watch)) return false;
+            // The watch page only holds the continuation of the comments section; reuse the shared WEB "next" fetch.
+            net::Request wreq;
+            wreq.method = "POST";
+            wreq.url = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false";
+            wreq.headers = client_headers(def, visitor);
+            wreq.body = dump_body(def, {{"videoId", video_id}});
+            auto wres = fetch_watch_next_cached("web:" + video_id, [&] { return net::fetch(wreq); });
+            if (!wres || !wres->ok()) {
+                error = wres ? http_error("comments", *wres) : "comments: failed";
+                return false;
+            }
+            record_response(wres->body);
+            YDoc watch = yparse_view(wres->body);
+            if (!watch) {
+                error = "comments: invalid json";
+                return false;
+            }
             token = find_comments_token(watch.root());
-            if (token.empty()) {
+            if (!token.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                cached_comments_video_id_ = video_id;
+                cached_comments_token_ = token;
+                cached_comments_at_ = std::chrono::steady_clock::now();
+            } else {
                 out.disabled = true;  // turned off, or a live chat instead
                 OLOG("yt: comments %s: none (disabled)", video_id.c_str());
                 return true;

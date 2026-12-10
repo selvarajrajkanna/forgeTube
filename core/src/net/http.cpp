@@ -1384,13 +1384,13 @@ bool RangeReader::open_next() {
     req.headers = headers_;
     // Adaptive chunk sizing: the body is streamed as it arrives, so the first range's size does not delay the
     // first frame; when resuming mid-video (first_chunk_size_ > 0) a small initial probe avoids downloading and
-    // discarding a 4 MB range at offset 0; after two clean ranges, 8 MB halves range round-trips on 4K60 streams.
-    // Retries fall back to the base size.
+    // discarding a full range at offset 0; after two clean ranges, double chunk_size_ (up to 8 MiB) to halve
+    // round-trips without inflating smaller audio ranges. Retries fall back to the base size.
     uint64_t req_chunk = chunk_size_;
     if (chunks_opened_ == 0 && first_chunk_size_ > 0 && failures_ == 0) {
         req_chunk = first_chunk_size_;
     } else if (chunks_opened_ >= 2 && failures_ == 0) {
-        req_chunk = std::max<uint64_t>(chunk_size_, 8 * 1024 * 1024);
+        req_chunk = std::min<uint64_t>(chunk_size_ * 2, 8 * 1024 * 1024);
     }
     if (req_chunk == 0) req_chunk = 1;
     uint64_t end = (pos_ > std::numeric_limits<uint64_t>::max() - (req_chunk - 1))

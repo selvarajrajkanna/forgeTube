@@ -68,6 +68,20 @@ esp::AudioMime pcm_mime(int bits) {
     }
 }
 
+// Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe.
+constexpr uint64_t kVideoRangeBytes = 4 * 1024 * 1024;
+constexpr uint64_t kAudioRangeBytes = 512 * 1024;
+constexpr uint64_t kVideoResumeProbeBytes = 256 * 1024;
+constexpr uint64_t kAudioResumeProbeBytes = 64 * 1024;
+
+inline uint64_t track_range_bytes(esp::StreamType t) {
+    return t == esp::STREAM_VIDEO ? kVideoRangeBytes : kAudioRangeBytes;
+}
+
+inline uint64_t track_resume_probe_bytes(esp::StreamType t) {
+    return t == esp::STREAM_VIDEO ? kVideoResumeProbeBytes : kAudioResumeProbeBytes;
+}
+
 // -1: probe 32->24->16->0 (Off), >0: verified TV PCM bit depth, 0: TV explicitly rejected all PCM modes (HW bypass).
 std::atomic<int> g_cached_pcm_bits{-1};
 
@@ -209,9 +223,9 @@ bool Player::start() {
             init_url = t.url;
         }
         if (cfg_.live) src.http = std::make_unique<net::LiveReader>(init_url, cfg_.stream_headers, live_seq);
-        else src.http = std::make_unique<net::RangeReader>(init_url, cfg_.stream_headers, 4 * 1024 * 1024, 0,
+        else src.http = std::make_unique<net::RangeReader>(init_url, cfg_.stream_headers, track_range_bytes(t.type), 0,
                                                            t.type == esp::STREAM_VIDEO,
-                                                           cfg_.start_ms > 0 ? (256 * 1024) : 0);
+                                                           cfg_.start_ms > 0 ? track_resume_probe_bytes(t.type) : 0);
         {
             // Opening: fresh URLs on 403/410, but give up soon if the stream stays refused (the caller then
             // tries another player client); start_track() puts the playback hooks back. Cancellable.
@@ -315,7 +329,7 @@ bool Player::start() {
                 attach_open_hooks(t, *sources[i].http);
             } else if (!t.segments.empty()) {
                 const media::Segment& seg = t.segments.front();
-                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, 4 * 1024 * 1024,
+                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, track_range_bytes(t.type),
                                                                      seg.offset, t.type == esp::STREAM_VIDEO);
                 attach_open_hooks(t, *sources[i].http);
                 net::StreamSource* http = sources[i].http.get();
@@ -324,7 +338,7 @@ bool Player::start() {
                     t.info, seg);
                 continue;
             } else {
-                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, 4 * 1024 * 1024, 0,
+                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, track_range_bytes(t.type), 0,
                                                                      t.type == esp::STREAM_VIDEO);
                 attach_open_hooks(t, *sources[i].http);
             }
@@ -650,7 +664,7 @@ bool Player::start() {
                 if (!cfg_.live && src.http) {
                     static_cast<net::RangeReader*>(src.http.get())->seek_to(seg.offset);
                 } else {
-                    src.http = std::make_unique<net::RangeReader>(url, cfg_.stream_headers, 4 * 1024 * 1024, seg.offset,
+                    src.http = std::make_unique<net::RangeReader>(url, cfg_.stream_headers, track_range_bytes(t.type), seg.offset,
                                                                   t.type == esp::STREAM_VIDEO);
                 }
                 net::StreamSource* http = src.http.get();
@@ -928,7 +942,7 @@ bool Player::seek(int64_t ms) {
             std::lock_guard<std::mutex> lt(t.mutex);
             url = t.url;
         }
-        auto* http = new net::RangeReader(url, cfg_.stream_headers, 4 * 1024 * 1024, seg.offset,
+        auto* http = new net::RangeReader(url, cfg_.stream_headers, track_range_bytes(t.type), seg.offset,
                                           t.type == esp::STREAM_VIDEO);
         auto reader = media::resume_demuxer(
             [http](void* dst, size_t n) { return http->read(dst, n); },
