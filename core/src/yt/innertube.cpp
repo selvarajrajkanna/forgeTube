@@ -894,19 +894,41 @@ XTagsInfo parse_url_xtags(std::string_view url) {
     return info;
 }
 
+struct VisitorState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool loading = false;
+    std::string visitor_data;
+    std::string web_client_version;
+};
+
+VisitorState& visitor_state() {
+    static omega::NoDestroy<VisitorState> g_visitor;
+    return *g_visitor;
+}
+
+// Harvests responseContext.visitorData from InnerTube responses (e.g. Home browse) so ensure_visitor()
+// avoids downloading ~1 MB of youtube.com HTML on the first video click.
+void seed_visitor_from_response(yyjson_val* root) {
+    if (!yyjson_is_obj(root)) return;
+    std::string v = ystr(yobj(root, "responseContext"), "visitorData");
+    if (v.empty()) return;
+    VisitorState& st = visitor_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.visitor_data.empty()) {
+        st.visitor_data = std::move(v);
+        if (st.web_client_version.empty()) {
+            st.web_client_version = cfg::str({"innertube", "search", "clientVersion"});
+        }
+        OLOG("yt: visitorData seeded from responseContext (%zu chars)", st.visitor_data.size());
+    }
+}
+
 }  // namespace
 
 bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, std::string& error) {
     net::CancelToken* caller_ct = net::CancelScope::current();
-    struct VisitorState {
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool loading = false;
-        std::string visitor_data;
-        std::string web_client_version;
-    };
-    static omega::NoDestroy<VisitorState> g_visitor;
-    VisitorState& st = *g_visitor;
+    VisitorState& st = visitor_state();
 
     std::unique_lock<std::mutex> lock(st.mutex);
     while (st.loading) {
@@ -1109,6 +1131,7 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
         error = "player: invalid json";
         return false;
     }
+    seed_visitor_from_response(r);
     yyjson_val* ps = yobj(r, "playabilityStatus");
     std::string status = ystr(ps, "status");
     if (status != "OK") {
@@ -2235,6 +2258,7 @@ bool Client::browse(const std::string& browse_id, const std::string& continuatio
         error = "browse: invalid json";
         return false;
     }
+    seed_visitor_from_response(doc.root());
     out = Feed{};
     if (browse_id == "FEwhat_to_watch") {
         // Home: rows by topic (next pages bring more rows).

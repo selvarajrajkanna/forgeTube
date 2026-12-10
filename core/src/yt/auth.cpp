@@ -136,7 +136,27 @@ yjson::ReadDoc read_json_file(const std::string& path) {
     return yjson::ReadDoc::parse(raw);
 }
 
+int64_t now_epoch_s() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 }  // namespace
+
+void Auth::load_active_token_locked() {
+    access_token_.clear();
+    access_expires_at_ = {};
+    Account* a = active_locked();
+    if (!a || a->access_token.empty() || a->access_expires_epoch <= 0) return;
+    const int64_t now = now_epoch_s();
+    const int64_t rem = a->access_expires_epoch - now;
+    // Only trust a persisted expiry when the TV's wall clock is sane (post-2023) and remaining TTL is plausible.
+    if (now > 1700000000LL && rem > 60 && rem <= 7200) {
+        access_token_ = a->access_token;
+        access_expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(rem);
+        OLOG("auth: reusing cached access token (%lld s left)", static_cast<long long>(rem));
+    }
+}
 
 void Auth::init(const std::string& store_path) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -184,13 +204,15 @@ void Auth::load_store_locked() {
             acc.name = yjson::get_str(a, "name");
             acc.handle = yjson::get_str(a, "handle");
             acc.photo = yjson::get_str(a, "photo");
+            acc.access_token = yjson::get_str(a, "access_token");
+            acc.access_expires_epoch = yjson::get_int64(a, "access_expires_at", 0);
             if (!acc.id.empty() && !acc.refresh_token.empty()) accounts_.push_back(acc);
         }
         active_id_ = yjson::get_str(j, "active");
     } else if (yyjson_is_obj(j) && !yjson::get_str(j, "refresh_token").empty()) {
         // Legacy single-account format stored at store_path_ itself (e.g. the host tool's file): migrate in place.
         Account acc{"1", yjson::get_str(j, "refresh_token"), yjson::get_str(j, "client_id"),
-                    yjson::get_str(j, "client_secret"), "", "", ""};
+                    yjson::get_str(j, "client_secret"), "", "", "", "", 0};
         accounts_.push_back(acc);
         active_id_ = acc.id;
         save_locked();
@@ -200,13 +222,14 @@ void Auth::load_store_locked() {
         yyjson_val* lj = ldoc.root();
         if (yyjson_is_obj(lj) && !yjson::get_str(lj, "refresh_token").empty()) {
             Account acc{"1", yjson::get_str(lj, "refresh_token"), yjson::get_str(lj, "client_id"),
-                        yjson::get_str(lj, "client_secret"), "", "", ""};
+                        yjson::get_str(lj, "client_secret"), "", "", "", "", 0};
             accounts_.push_back(acc);
             active_id_ = acc.id;
             save_locked();
         }
     }
     if (active_locked() == nullptr) active_id_ = accounts_.empty() ? std::string() : accounts_.front().id;
+    load_active_token_locked();
 }
 
 void Auth::save_locked() {
@@ -226,6 +249,10 @@ void Auth::save_locked() {
         md.add_str(item, "name", a.name);
         md.add_str(item, "handle", a.handle);
         md.add_str(item, "photo", a.photo);
+        if (!a.access_token.empty() && a.access_expires_epoch > 0) {
+            md.add_str(item, "access_token", a.access_token);
+            md.add_int(item, "access_expires_at", a.access_expires_epoch);
+        }
         yyjson_mut_arr_append(arr, item);
     }
     md.add_val(root, "accounts", arr);
@@ -334,11 +361,13 @@ PollResult Auth::poll(const DeviceCode& code, std::string& error) {
         acc.refresh_token = yjson::get_str(j, "refresh_token");
         acc.client_id = cid;
         acc.client_secret = csec;
+        const int ttl = std::max(60, yjson::get_int(j, "expires_in", 3600) - 60);
+        acc.access_token = yjson::get_str(j, "access_token");
+        acc.access_expires_epoch = acc.access_token.empty() ? 0 : (now_epoch_s() + ttl);
         accounts_.push_back(acc);
         active_id_ = acc.id;  // the newly added account becomes active
-        access_token_ = yjson::get_str(j, "access_token");
-        access_expires_at_ =
-            std::chrono::steady_clock::now() + std::chrono::seconds(std::max(60, yjson::get_int(j, "expires_in", 3600) - 60));
+        access_token_ = acc.access_token;
+        access_expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(ttl);
         save_locked();
         OLOG("auth: signed in (%zu account(s))", accounts_.size());
         return PollResult::Done;
@@ -408,11 +437,20 @@ std::string Auth::access_token(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (status == 200 && yyjson_is_obj(j) && yyjson_obj_get(j, "access_token")) {
         std::string tok = yjson::get_str(j, "access_token");
+        const int ttl = std::max(60, yjson::get_int(j, "expires_in", 3600) - 60);
+        const int64_t exp_epoch = now_epoch_s() + ttl;
+        for (auto& a : accounts_) {
+            if (a.id == req_id) {
+                a.access_token = tok;
+                a.access_expires_epoch = exp_epoch;
+                break;
+            }
+        }
         if (active_id_ == req_id) {
             access_token_ = tok;
-            access_expires_at_ = std::chrono::steady_clock::now() +
-                                 std::chrono::seconds(std::max(60, yjson::get_int(j, "expires_in", 3600) - 60));
+            access_expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(ttl);
         }
+        save_locked();
         if (caller_ct && caller_ct->is_aborted()) {
             error = "cancelled";
             return "";
@@ -449,8 +487,7 @@ void Auth::sign_out() {
                                    [&](const Account& x) { return x.id == active_id_; }),
                     accounts_.end());
     active_id_ = accounts_.empty() ? std::string() : accounts_.front().id;
-    access_token_.clear();
-    access_expires_at_ = {};
+    load_active_token_locked();
     save_locked();
     OLOG("auth: signed out (%zu account(s) left)", accounts_.size());
 }
@@ -470,8 +507,7 @@ bool Auth::switch_to(const std::string& id) {
     for (auto& a : accounts_) {
         if (a.id == id) {
             active_id_ = id;
-            access_token_.clear();
-            access_expires_at_ = {};
+            load_active_token_locked();
             save_locked();
             OLOG("auth: switched account");
             return true;

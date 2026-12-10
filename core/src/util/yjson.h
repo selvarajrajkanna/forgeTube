@@ -116,14 +116,18 @@ inline std::string get_str(yyjson_val* obj, const char* key, std::string_view de
     return s ? std::string(s, yyjson_get_len(v)) : std::string(def);
 }
 
-inline int get_int(yyjson_val* obj, const char* key, int def = 0) {
+inline int64_t get_int64(yyjson_val* obj, const char* key, int64_t def = 0) {
     if (!yyjson_is_obj(obj)) return def;
     yyjson_val* v = yyjson_obj_get(obj, key);
     if (!v) return def;
-    if (yyjson_is_sint(v)) return static_cast<int>(yyjson_get_sint(v));
-    if (yyjson_is_uint(v)) return static_cast<int>(yyjson_get_uint(v));
-    if (yyjson_is_real(v)) return static_cast<int>(yyjson_get_real(v));
+    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
+    if (yyjson_is_real(v)) return static_cast<int64_t>(yyjson_get_real(v));
     return def;
+}
+
+inline int get_int(yyjson_val* obj, const char* key, int def = 0) {
+    return static_cast<int>(get_int64(obj, key, def));
 }
 
 inline bool get_bool(yyjson_val* obj, const char* key, bool def = false) {

@@ -2,9 +2,11 @@
 #include "net/http_parse.h"
 #include "util/no_destroy.h"
 
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #if defined(__linux__) && (defined(__arm__) || defined(__aarch64__))
@@ -193,7 +195,7 @@ struct CachedAddr {
 
 class DnsCache {
 public:
-    static constexpr auto kTtl = std::chrono::seconds(60);
+    static constexpr auto kTtl = std::chrono::seconds(300);
     static constexpr size_t kMaxEntries = 32;
 
     std::vector<CachedAddr> lookup(const std::string& key) {
@@ -249,11 +251,21 @@ DnsCache& dns_cache() {
     return *cache;
 }
 
-using FdRegister = std::function<bool(int)>;  // false: already aborted, give up
-using FdClear = std::function<void()>;
+using FdRegister = std::function<bool(int slot, int fd)>;  // false: already aborted, give up
+using FdClear = std::function<void(int slot)>;
 
-int open_and_connect(const CachedAddr& ca, const std::string& host, bool large_rcvbuf, std::string& error,
-                     const FdRegister& register_fd = {}, const FdClear& clear_fd = {}) {
+bool set_nonblocking(int fd, bool nonblock) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    flags = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return fcntl(fd, F_SETFL, flags) == 0;
+}
+
+// Opens a non-blocking TCP socket and initiates connect().
+// Sets connected_now = true if connect completed synchronously, or returns fd >= 0 for poll() completion.
+int start_connect(const CachedAddr& ca, const std::string& host, bool large_rcvbuf, int slot, bool& connected_now,
+                  std::string& error, const FdRegister& register_fd, const FdClear& clear_fd) {
+    connected_now = false;
     int fd = socket(ca.family, ca.socktype, ca.protocol);
     if (fd < 0) {
         error = std::string("socket ") + host + ": " + strerror(errno);
@@ -268,41 +280,233 @@ int open_and_connect(const CachedAddr& ca, const std::string& host, bool large_r
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    if (register_fd && !register_fd(fd)) {
+    set_nonblocking(fd, true);
+    if (register_fd && !register_fd(slot, fd)) {
         error = "aborted";
         ::close(fd);
         return -1;
     }
     const int rc = connect(fd, reinterpret_cast<const sockaddr*>(&ca.addr), ca.len);
+    if (rc == 0) {
+        if (clear_fd) clear_fd(slot);
+        set_nonblocking(fd, false);
+        connected_now = true;
+        return fd;
+    }
+    if (errno == EINPROGRESS) return fd;
     const int connect_errno = errno;
-    if (clear_fd) clear_fd();
-    if (rc == 0) return fd;
+    if (clear_fd) clear_fd(slot);
     error = std::string("connect ") + host + ": " + strerror(connect_errno);
     ::close(fd);
     return -1;
 }
 
-int connect_tcp(const std::string& host, const std::string& port, bool large_rcvbuf, std::string& error,
-                const FdRegister& register_fd = {}, const FdClear& clear_fd = {}) {
-    std::string key = host + ":" + port;
-    auto cached = dns_cache().lookup(key);
-    for (const auto& ca : cached) {
-        int fd = open_and_connect(ca, host, large_rcvbuf, error, register_fd, clear_fd);
-        if (fd >= 0) return fd;
-        if (error == "aborted") return -1;
-    }
-    if (!cached.empty()) dns_cache().invalidate(key);
+bool check_connected(int fd, const std::string& host, std::string& error) {
+    int so_err = 0;
+    socklen_t len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0) so_err = errno;
+    if (so_err == 0) return true;
+    error = std::string("connect ") + host + ": " + strerror(so_err);
+    return false;
+}
 
+// Connects using non-blocking sockets with staggered Happy Eyeballs (250 ms head-start for the primary
+// address family before racing the alternate family) and a bounded 4 s per-attempt timeout.
+// On success, rotates the winning address to index 0 of `addrs` so future connections try it first.
+int connect_addrs(std::vector<CachedAddr>& addrs, const std::string& host, bool large_rcvbuf,
+                  const std::atomic<bool>* aborted, std::string& error, const FdRegister& register_fd,
+                  const FdClear& clear_fd) {
+    if (addrs.empty()) return -1;
+    constexpr int kConnectTimeoutMs = 4000;
+    constexpr int kHappyEyeballsDelayMs = 250;
+
+    // Locate first address of an alternate IP family (e.g. IPv4 when addrs[0] is IPv6) for Happy Eyeballs.
+    size_t alt_idx = addrs.size();
+    for (size_t i = 1; i < addrs.size(); ++i) {
+        if (addrs[i].family != addrs[0].family) {
+            alt_idx = i;
+            break;
+        }
+    }
+
+    auto is_aborted = [&]() { return aborted && aborted->load(std::memory_order_acquire); };
+    auto promote = [&](size_t win) {
+        if (win > 0 && win < addrs.size()) std::swap(addrs[0], addrs[win]);
+    };
+
+    // Attempt 1 (+ optional Happy Eyeballs race against alt_idx).
+    int fds[2] = {-1, -1};
+    size_t idx_map[2] = {0, alt_idx};
+    auto cleanup = [&](int keep_slot = -1) {
+        for (int s = 0; s < 2; ++s) {
+            if (fds[s] >= 0) {
+                if (clear_fd) clear_fd(s);
+                if (s != keep_slot) ::close(fds[s]);
+                fds[s] = -1;
+            }
+        }
+    };
+
+    bool sync_ok = false;
+    fds[0] = start_connect(addrs[0], host, large_rcvbuf, 0, sync_ok, error, register_fd, clear_fd);
+    if (sync_ok) return fds[0];
+    if (error == "aborted") {
+        cleanup();
+        return -1;
+    }
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
+    auto alt_start_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(kHappyEyeballsDelayMs);
+    bool alt_tried = (alt_idx >= addrs.size());
+    if (fds[0] < 0 && !alt_tried) {
+        // Primary failed synchronously: immediately start alternate family without waiting 250 ms.
+        alt_tried = true;
+        fds[1] = start_connect(addrs[alt_idx], host, large_rcvbuf, 1, sync_ok, error, register_fd, clear_fd);
+        if (sync_ok) {
+            int win = fds[1];
+            fds[1] = -1;
+            promote(alt_idx);
+            return win;
+        }
+        if (error == "aborted") {
+            cleanup();
+            return -1;
+        }
+    }
+
+    while (fds[0] >= 0 || fds[1] >= 0) {
+        if (is_aborted()) {
+            error = "aborted";
+            cleanup();
+            return -1;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!alt_tried && now >= alt_start_at) {
+            alt_tried = true;
+            std::string alt_err;
+            fds[1] = start_connect(addrs[alt_idx], host, large_rcvbuf, 1, sync_ok, alt_err, register_fd, clear_fd);
+            if (sync_ok) {
+                int win = fds[1];
+                fds[1] = -1;
+                cleanup();
+                promote(alt_idx);
+                return win;
+            }
+            if (alt_err == "aborted") {
+                error = "aborted";
+                cleanup();
+                return -1;
+            }
+            if (fds[1] < 0 && fds[0] < 0) {
+                error = alt_err;
+                break;
+            }
+        }
+        if (now >= deadline) {
+            error = std::string("connect ") + host + ": timed out";
+            cleanup();
+            break;
+        }
+        int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        int wait_ms = std::min(rem_ms, 100);
+        if (!alt_tried) {
+            int to_alt = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(alt_start_at - now).count());
+            wait_ms = std::min(wait_ms, std::max(1, to_alt));
+        }
+
+        pollfd pfds[2]{};
+        int slot_for_pfd[2] = {-1, -1};
+        nfds_t nfds = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (fds[s] >= 0) {
+                pfds[nfds].fd = fds[s];
+                pfds[nfds].events = POLLOUT;
+                slot_for_pfd[nfds] = s;
+                ++nfds;
+            }
+        }
+        int pr = ::poll(pfds, nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            error = std::string("poll ") + host + ": " + strerror(errno);
+            cleanup();
+            break;
+        }
+        for (nfds_t k = 0; k < nfds && pr > 0; ++k) {
+            if (!pfds[k].revents) continue;
+            const int s = slot_for_pfd[k];
+            if (check_connected(fds[s], host, error)) {
+                int win = fds[s];
+                cleanup(s);
+                set_nonblocking(win, false);
+                promote(idx_map[s]);
+                return win;
+            }
+            if (clear_fd) clear_fd(s);
+            ::close(fds[s]);
+            fds[s] = -1;
+            // If primary failed before Happy Eyeballs timer fired, trigger alternate immediately.
+            if (s == 0 && !alt_tried) alt_start_at = std::chrono::steady_clock::now();
+        }
+    }
+    cleanup();
+
+    // Fall back to any remaining addresses beyond index 0 and alt_idx.
+    for (size_t i = 1; i < addrs.size(); ++i) {
+        if (i == alt_idx) continue;
+        if (is_aborted()) {
+            error = "aborted";
+            return -1;
+        }
+        int fd = start_connect(addrs[i], host, large_rcvbuf, 0, sync_ok, error, register_fd, clear_fd);
+        if (sync_ok) {
+            promote(i);
+            return fd;
+        }
+        if (error == "aborted") return -1;
+        if (fd < 0) continue;
+        auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
+        while (!is_aborted()) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= dl) {
+                error = std::string("connect ") + host + ": timed out";
+                break;
+            }
+            int wait_ms = std::min(100, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count()));
+            pollfd pfd{fd, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr > 0 && pfd.revents) {
+                if (check_connected(fd, host, error)) {
+                    if (clear_fd) clear_fd(0);
+                    set_nonblocking(fd, false);
+                    promote(i);
+                    return fd;
+                }
+                break;
+            }
+            if (pr < 0) break;
+        }
+        if (clear_fd) clear_fd(0);
+        ::close(fd);
+        if (is_aborted()) {
+            error = "aborted";
+            return -1;
+        }
+    }
+    return -1;
+}
+
+std::vector<CachedAddr> resolve_dns(const std::string& host, const std::string& port, std::string& error) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
     if (int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res); rc != 0) {
         error = std::string("dns ") + host + ": " + gai_strerror(rc);
-        return -1;
+        return {};
     }
     std::vector<CachedAddr> addrs;
-    int fd = -1;
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
         if (ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
         CachedAddr ca;
@@ -314,10 +518,28 @@ int connect_tcp(const std::string& host, const std::string& port, bool large_rcv
         addrs.push_back(ca);
     }
     freeaddrinfo(res);
-    for (const auto& ca : addrs) {
-        fd = open_and_connect(ca, host, large_rcvbuf, error, register_fd, clear_fd);
-        if (fd >= 0 || error == "aborted") break;
+    return addrs;
+}
+
+int connect_tcp(const std::string& host, const std::string& port, bool large_rcvbuf,
+                const std::atomic<bool>* aborted, std::string& error,
+                const FdRegister& register_fd = {}, const FdClear& clear_fd = {}) {
+    std::string key = host + ":" + port;
+    auto cached = dns_cache().lookup(key);
+    if (!cached.empty()) {
+        int fd = connect_addrs(cached, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
+        if (fd >= 0) {
+            // Persist promoted winning address order so slow/broken IPv6 isn't retried first.
+            dns_cache().put(key, std::move(cached));
+            return fd;
+        }
+        if (error == "aborted") return -1;
+        dns_cache().invalidate(key);
     }
+
+    auto addrs = resolve_dns(host, port, error);
+    if (addrs.empty()) return -1;
+    int fd = connect_addrs(addrs, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
     if (fd >= 0) dns_cache().put(key, std::move(addrs));
     return fd;
 }
@@ -630,12 +852,19 @@ void Connection::close() {
 void Connection::abort() {
     std::lock_guard<std::mutex> lock(abort_mu_);
     aborted_.store(true, std::memory_order_release);
-    if (connecting_fd_ >= 0) ::shutdown(connecting_fd_, SHUT_RDWR);
+    for (int fd : connecting_fds_) {
+        if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+    }
     if (transport_) transport_->abort();
 }
 
 void warmup() {
     (void)tls();
+    std::string err;
+    if (dns_cache().lookup("www.youtube.com:443").empty()) {
+        auto addrs = resolve_dns("www.youtube.com", "443", err);
+        if (!addrs.empty()) dns_cache().put("www.youtube.com:443", std::move(addrs));
+    }
 }
 
 bool Connection::connect_to(const Url& url) {
@@ -647,17 +876,17 @@ bool Connection::connect_to(const Url& url) {
             return false;
         }
     }
-    auto register_fd = [this](int fd) {
+    auto register_fd = [this](int slot, int fd) {
         std::lock_guard<std::mutex> lock(abort_mu_);
         if (aborted_.load(std::memory_order_relaxed)) return false;
-        connecting_fd_ = fd;
+        if (slot >= 0 && slot < 2) connecting_fds_[slot] = fd;
         return true;
     };
-    auto clear_fd = [this]() {
+    auto clear_fd = [this](int slot) {
         std::lock_guard<std::mutex> lock(abort_mu_);
-        connecting_fd_ = -1;
+        if (slot >= 0 && slot < 2) connecting_fds_[slot] = -1;
     };
-    int fd = connect_tcp(url.host, url.port, large_rcvbuf_, error_, register_fd, clear_fd);
+    int fd = connect_tcp(url.host, url.port, large_rcvbuf_, &aborted_, error_, register_fd, clear_fd);
     if (fd < 0) return false;
     if (url.tls) {
         auto t = std::make_unique<TlsTransport>(fd);

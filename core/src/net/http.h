@@ -100,7 +100,7 @@ private:
 
     mutable std::mutex abort_mu_;
     std::atomic<bool> aborted_{false};
-    int connecting_fd_ = -1;
+    int connecting_fds_[2] = {-1, -1};
     std::unique_ptr<Transport> transport_;
     std::string host_key_;
     bool reusable_ = false;

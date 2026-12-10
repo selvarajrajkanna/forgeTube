@@ -1174,7 +1174,13 @@ void omega_init(const char* data_dir) {
     omega::cfg::init();
     omega::yt::shared_auth().init(dir + "accounts.json");  // migrates a legacy auth.json
     if (!dir.empty()) omega::yt::shared_decipher().set_cache_dir(dir.substr(0, dir.size() - 1));
-    std::thread([] { omega::net::warmup(); }).detach();
+    std::thread([] {
+        omega::net::warmup();
+        if (omega::yt::shared_auth().signed_in()) {
+            std::string err;
+            (void)omega::yt::shared_auth().access_token(err);
+        }
+    }).detach();
 }
 
 char* omega_config_refresh(void) {

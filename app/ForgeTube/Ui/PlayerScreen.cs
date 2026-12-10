@@ -654,14 +654,7 @@ namespace ForgeTube.Ui
             fatalError = false;
             Window.Default.BackgroundColor = Color.Transparent;
             ShowChrome(Focus.Hidden);
-            if (tick != null)
-            {
-                tick.Stop();
-                tick.Dispose();
-            }
-            tick = new Timer(250);
-            tick.Tick += (s, e) => UiGuard.Tick("PlayerScreen.OnTick", () => { OnTick(); return !closing; });
-            tick.Start();
+            SetTickInterval(80);
             if (captionTick != null)
             {
                 captionTick.Stop();
@@ -674,12 +667,6 @@ namespace ForgeTube.Ui
                 captionTick.Start();
             }
             UiGuard.Fire("PlayerScreen.Start", Start);
-            if (!initialized)
-            {
-                initialized = true;
-                UiGuard.Fire("PlayerScreen.LoadSuggestions", LoadSuggestions);
-                UiGuard.Fire("PlayerScreen.LoadDetails", LoadDetails);
-            }
         }
 
         private async Task Start()
@@ -766,6 +753,14 @@ namespace ForgeTube.Ui
             {
                 captionsAutoPicked = true;
                 AutoPickCaptions();
+            }
+            // Defer suggestions and details until the player is created so ~3 MB of /next JSON never
+            // competes with video startup over TV Wi-Fi.
+            if (!initialized)
+            {
+                initialized = true;
+                UiGuard.Fire("PlayerScreen.LoadSuggestions", LoadSuggestions);
+                UiGuard.Fire("PlayerScreen.LoadDetails", LoadDetails);
             }
         }
 
@@ -1110,7 +1105,27 @@ namespace ForgeTube.Ui
             if (opaque)
             {
                 backdrop.Show();
+                SetTickInterval(80);
             }
+        }
+
+        private uint tickIntervalMs;
+
+        private void SetTickInterval(uint ms)
+        {
+            if (closing || (tick != null && tickIntervalMs == ms))
+            {
+                return;
+            }
+            if (tick != null)
+            {
+                tick.Stop();
+                tick.Dispose();
+            }
+            tickIntervalMs = ms;
+            tick = new Timer(ms);
+            tick.Tick += (s, e) => UiGuard.Tick("PlayerScreen.OnTick", () => { OnTick(); return !closing; });
+            tick.Start();
         }
 
         private void HideLoading()
@@ -1123,6 +1138,7 @@ namespace ForgeTube.Ui
             spinner.Hide();
             spin?.Stop();
             backdrop.Hide();
+            SetTickInterval(250);
             if (poster != null)
             {
                 backdrop.Remove(poster);

@@ -22,6 +22,8 @@ struct Account {
     std::string id;  // stable, assigned on sign-in, persisted
     std::string refresh_token, client_id, client_secret;
     std::string name, handle, photo;  // cached profile (may be empty until first fetched)
+    std::string access_token;         // persisted OAuth access token (~1 h TTL) to skip cold-start refresh
+    int64_t access_expires_epoch = 0; // Unix epoch seconds when access_token expires
 };
 
 // Google OAuth 2.0 device flow with the YouTube TV app's client (the only sign-in YouTube offers TVs).
@@ -52,6 +54,7 @@ public:
 private:
     bool ensure_identity(std::string& id_out, std::string& secret_out);
     void load_store_locked();
+    void load_active_token_locked();
     void save_locked();
     Account* active_locked();
     std::string next_id_locked() const;

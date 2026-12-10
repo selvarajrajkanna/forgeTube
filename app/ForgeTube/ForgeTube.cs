@@ -111,14 +111,13 @@ namespace ForgeTube
         }
 
         // Remote config (InnerTube clients...) off the UI thread, after the initial Home feed finishes loading.
-        // Decipher prewarm is deferred 3s and yields to any active video open so it never competes with startup.
+        // ConfigRefresh and YtPrewarmVisitor run in parallel (visitorData is usually already harvested from Home browse).
+        // Decipher prewarm is deferred 2.5s and yields to any active video open so it never competes with startup.
         private static async System.Threading.Tasks.Task RefreshRemote()
         {
-            await System.Threading.Tasks.Task.Run(() =>
-            {
-                YouTube.Call(NativeCore.ConfigRefresh());
-                NativeCore.YtPrewarmVisitor();
-            });
+            var cfgTask = System.Threading.Tasks.Task.Run(() => YouTube.Call(NativeCore.ConfigRefresh()));
+            var visTask = System.Threading.Tasks.Task.Run(() => NativeCore.YtPrewarmVisitor());
+            await System.Threading.Tasks.Task.WhenAll(cfgTask, visTask);
             await System.Threading.Tasks.Task.Delay(2500);
             await System.Threading.Tasks.Task.Run(() => NativeCore.YtPrewarmDecipher());
         }
