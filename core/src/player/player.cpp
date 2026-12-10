@@ -526,10 +526,10 @@ bool Player::start() {
                 vi.codec_data_length = static_cast<uint32_t>(video_.info.codec_data.size());
             }
             vi.mime_type = vmime;
-            vi.width = video_.info.width;
-            vi.height = video_.info.height;
-            vi.max_width = static_cast<uint32_t>(cfg_.max_width);
-            vi.max_height = static_cast<uint32_t>(cfg_.max_height);
+            vi.width = video_.info.width ? video_.info.width : static_cast<uint32_t>(std::max(0, cfg_.video_width));
+            vi.height = video_.info.height ? video_.info.height : static_cast<uint32_t>(std::max(0, cfg_.video_height));
+            vi.max_width = std::max(static_cast<uint32_t>(std::max(0, cfg_.max_width)), vi.width);
+            vi.max_height = std::max(static_cast<uint32_t>(std::max(0, cfg_.max_height)), vi.height);
             vi.framerate_num = video_.info.fps_num > 0 ? video_.info.fps_num : static_cast<uint32_t>(cfg_.fps);
             vi.framerate_den = (video_.info.fps_num > 0 && video_.info.fps_den > 0) ? video_.info.fps_den : 1;
             rc = api_->set_video_stream_info(handle_, &vi);
@@ -544,19 +544,22 @@ bool Player::start() {
 
             const bool is_hdr = video_.info.has_hdr || cfg_.is_hdr;
             if (is_hdr || video_.info.has_color || video_.info.chroma_siting_horz || video_.info.chroma_siting_vert ||
-                video_.info.height >= 720) {
+                vi.height >= 720) {
                 has_color_info_ = true;
                 color_info_ = esp::ESMatroskaColor{};
+                // In ISO/IEC 23091-2 (CICP), both 0 (absent) and 2 (Unspecified) mean no explicit value.
+                auto cicp_or = [](uint16_t v, uint32_t def) -> uint32_t { return (v != 0 && v != 2) ? v : def; };
                 const uint32_t def_mat = is_hdr ? 9 : 1;
                 const uint32_t def_prim = is_hdr ? 9 : 1;
                 const uint32_t def_tc = is_hdr ? ((cfg_.hdr_mode == 2) ? 18 : 16) : 1;
                 const uint32_t def_bits = is_hdr ? 10 : 8;
-                color_info_.matrix_coefficients = video_.info.matrix_coefficients ? video_.info.matrix_coefficients : def_mat;
-                color_info_.primaries = video_.info.color_primaries ? video_.info.color_primaries : def_prim;
-                color_info_.transfer_characteristics =
-                    video_.info.transfer_characteristics ? video_.info.transfer_characteristics : def_tc;
+                color_info_.matrix_coefficients = cicp_or(video_.info.matrix_coefficients, def_mat);
+                color_info_.primaries = cicp_or(video_.info.color_primaries, def_prim);
+                color_info_.transfer_characteristics = cicp_or(video_.info.transfer_characteristics, def_tc);
                 color_info_.range = video_.info.color_range ? video_.info.color_range : 1;
-                color_info_.bits_per_channel = video_.info.bits_per_channel ? video_.info.bits_per_channel : def_bits;
+                uint32_t bits = video_.info.bits_per_channel ? video_.info.bits_per_channel : def_bits;
+                if (is_hdr && bits < 10) bits = 10;
+                color_info_.bits_per_channel = bits;
                 color_info_.chroma_subsampling_horizontal = 1;
                 color_info_.chroma_subsampling_vertical = 1;
                 color_info_.chroma_siting_horizontal = video_.info.chroma_siting_horz ? video_.info.chroma_siting_horz : 1;

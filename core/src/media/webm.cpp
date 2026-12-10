@@ -306,8 +306,7 @@ bool WebmReader::parse_tracks(std::span<const uint8_t> tracks) {
         if (t.codec == Codec::AV1 && t.codec_data.size() >= 4) {
             uint8_t flags = t.codec_data[2];
             if (t.bits_per_channel <= 8) {
-                if (flags & 0x40) t.bits_per_channel = 10;
-                if (flags & 0x20) t.bits_per_channel = 12;
+                t.bits_per_channel = (flags & 0x20) ? 12 : ((flags & 0x40) ? 10 : 8);
             }
             if (!t.chroma_siting_horz && !t.chroma_siting_vert) {
                 uint8_t csp = flags & 0x03;

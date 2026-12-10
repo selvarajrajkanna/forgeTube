@@ -23,6 +23,7 @@ struct PlayerConfig {
     std::string video_url, audio_url;
     net::Headers stream_headers;      // sent with every media request (e.g. YouTube User-Agent)
     int fps = 30;
+    int video_width = 0, video_height = 0;  // fallback coded dimensions if container omits them
     int max_width = 3840, max_height = 2160;
     int64_t audio_bitrate = 128000;
     int64_t duration_ms = 0;          // 0: derive from the stream index

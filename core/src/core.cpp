@@ -166,6 +166,8 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.stream_headers = info.user_agent.empty() ? client.stream_headers()
                                                  : omega::net::Headers{{"User-Agent", info.user_agent}};
     cfg.fps = video->fps > 0 ? video->fps : 30;
+    cfg.video_width = video->width;
+    cfg.video_height = video->height;
     // Provision at least 4K UHD decoder/scaler headroom so 1080p streams allocate the UHD tier.
     cfg.max_width = std::max(video->width, 3840);
     cfg.max_height = std::max(video->height, 2160);
@@ -553,9 +555,12 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
                 md.add_bool(formats, "live", info.is_live);
                 md.add_str(formats, "client", info.client);
                 md.add_str(formats, "container", vi.container == omega::media::Container::WebM ? "webm" : "mp4");
+                const bool eff_hdr = vi.has_hdr || video->hdr_mode != omega::yt::HdrMode::None;
+                const uint32_t eff_bits =
+                    (eff_hdr && vi.bits_per_channel < 10) ? 10u : (vi.bits_per_channel ? vi.bits_per_channel : 8u);
                 md.add_uint(formats, "colorPrimaries", vi.color_primaries);
                 md.add_uint(formats, "colorTransfer", vi.transfer_characteristics);
-                md.add_uint(formats, "colorBits", vi.bits_per_channel);
+                md.add_uint(formats, "colorBits", eff_bits);
                 md.add_uint(formats, "colorRange", vi.color_range);
                 md.add_bool(formats, "containerHdr", vi.has_hdr);
                 md.add_str(formats, "title", info.title);

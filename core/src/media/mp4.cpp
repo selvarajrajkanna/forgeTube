@@ -391,8 +391,7 @@ bool Fmp4Reader::parse_moov(std::span<const uint8_t> moov) {
                                                         std::span<const uint8_t> rem = cc.remaining();
                                                         if (rem.size() >= 4) {
                                                             uint8_t flags = rem[2];
-                                                            if (flags & 0x40u) track_.bits_per_channel = 10;
-                                                            if (flags & 0x20u) track_.bits_per_channel = 12;
+                                                            track_.bits_per_channel = (flags & 0x20u) ? 12 : ((flags & 0x40u) ? 10 : 8);
                                                             uint8_t csp = flags & 0x03u;  // chroma_sample_position: 1=vertical (left,half), 2=colocated (left,top)
                                                             if (csp == 1) {
                                                                 track_.chroma_siting_horz = 1;

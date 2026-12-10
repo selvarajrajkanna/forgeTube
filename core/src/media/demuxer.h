@@ -41,7 +41,7 @@ struct TrackInfo {
     uint16_t transfer_characteristics = 0; // 1 = BT.709, 16 = SMPTE ST 2084 (PQ), 18 = ARIB STD-B67 (HLG)
     uint16_t matrix_coefficients = 0;      // 1 = BT.709, 9 = BT.2020 NCL
     uint8_t color_range = 0;               // Matroska Colour.Range: 0 = unspecified, 1 = limited (16-235), 2 = full (0-255)
-    uint32_t bits_per_channel = 8;
+    uint32_t bits_per_channel = 0;         // 0 = unspecified in container (8 for SDR, 10 for HDR)
     uint8_t chroma_siting_horz = 0;        // Matroska ChromaSitingHorz: 0 = unspec, 1 = left (co-sited), 2 = half
     uint8_t chroma_siting_vert = 0;        // Matroska ChromaSitingVert: 0 = unspec, 1 = top (co-sited), 2 = half
 
