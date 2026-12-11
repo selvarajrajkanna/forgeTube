@@ -211,31 +211,35 @@ namespace ForgeTube.Ui
 
         private readonly VideoItem item;
         private readonly View chrome;          // everything at the bottom; slides up for suggestions
-        private readonly TextLabel titleLabel, metaLabel, timeLabel, durationLabel, clockLabel, stateLabel, statsLabel, toast;
-        private readonly TextLabel tooltip;
+        private readonly View captionLayer;    // z-order slot below chrome for lazily created captionLabel
+        private readonly TextLabel titleLabel, metaLabel, timeLabel, durationLabel, clockLabel, stateLabel;
+        private TextLabel statsLabel, toast, tooltip;
         private string lastTooltipText, lastTimeText, lastDurationText;
         private readonly View backdrop;        // opaque while loading: the TV picture must not show through
         private ImageView poster;
         private readonly View barA, barB;      // black bars where the video does not cover the screen (4:3, 21:9)
         private readonly View spinner;
         private Animation spin;
-        private readonly View track, progressFill, playhead, chapterHighlight, chapterInfoPill, chipsHost;
-        private readonly TextLabel chapterInfoLabel;
+        private readonly View track, progressFill, playhead, chipsHost;
+        private View chapterHighlight, chapterInfoPill;
+        private TextLabel chapterInfoLabel;
         private readonly List<View> markViews = new List<View>();
         private readonly List<View> chapterTickViews = new List<View>();
         private readonly List<Button> buttons = new List<Button>();
         private readonly List<Button> rightButtons = new List<Button>();  // laid out from the right edge
         private readonly List<int> visibleOrder = new List<int>();        // button indices sorted by X
-        private readonly Button skipButton, playButton, chaptersButton;
-        private readonly ListPanel panel;
-        private readonly TextLabel captionLabel;
+        private readonly Button playButton, chaptersButton;
+        private Button skipButton;
+        private ListPanel panel;
+        private TextLabel captionLabel;
         private readonly List<Chip> chips = new List<Chip>();
         private int chipIndex;
         private VideoDetails details;
         private bool signedIn;
         private bool socialBusy;
         private FeedRow playlistRow, suggestions;
-        private readonly CommentsPanel commentsPanel;
+        private CommentsPanel commentsPanel;
+        private bool hdrUiMode;
         private Focus focus = Focus.Hidden;
         private int buttonIndex;
         private Action panelKind;
@@ -362,17 +366,9 @@ namespace ForgeTube.Ui
             stateLabel.Position = new Position(0, 540);
             Root.Add(stateLabel);
 
-            // Subtitles: under the controls in z-order, sized to the text (wrapped by hand) and bottom-centred.
-            captionLabel = Widgets.Label("", 40, Color.White);
-            captionLabel.MultiLine = true;
-            captionLabel.HorizontalAlignment = HorizontalAlignment.Center;
-            captionLabel.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
-            captionLabel.PivotPoint = Tizen.NUI.PivotPoint.BottomCenter;
-            captionLabel.PositionUsesPivotPoint = true;
-            captionLabel.Position = new Position(960, CaptionBottomFree);
-            ApplyCaptionStyle();
-            captionLabel.Hide();
-            Root.Add(captionLabel);
+            // Subtitles: under the controls in z-order; created lazily when the first cue is displayed.
+            captionLayer = new View { Size = new Size(1920, 1080) };
+            Root.Add(captionLayer);
 
             int extraRowsHeight = InList ? Theme.RowHeight : 0;
             chrome = new View { Size = new Size(1920, 1080 + ChromeLift + extraRowsHeight) };
@@ -402,8 +398,6 @@ namespace ForgeTube.Ui
             chipsHost = new View { Size = new Size(1920, 1080) };
             chrome.Add(chipsHost);
             AddChip(Social.Channel, null, string.IsNullOrEmpty(item.Channel) ? T("Channel") : item.Channel);
-            AddChip(Social.Subscribe, null, T("Subscribe")).View.Hide();
-            AddChip(Social.Like, "thumb_up", "", selectable: false).View.Hide();
             LayoutChips();
             clockLabel = Widgets.Label("", Theme.SmallSize + 2, Theme.Text, 104, 38);
             clockLabel.BackgroundColor = M3Surface;
@@ -418,25 +412,10 @@ namespace ForgeTube.Ui
             chrome.Add(track);
             progressFill = Widgets.Rounded(Theme.Accent, 0, 4, 2);
             track.Add(progressFill);
-            chapterHighlight = Widgets.Rounded(ChapterBlue, 0, 4, 2);
-            chapterHighlight.Hide();
-            track.Add(chapterHighlight);
             playhead = Widgets.Rounded(Theme.Accent, 14, 14, 7);
             playhead.Position = new Position(ProgressX - 7, TrackY - 5);
             playhead.Hide();
             chrome.Add(playhead);
-            chapterInfoPill = Widgets.Rounded(new Color(0.08f, 0.10f, 0.15f, 0.94f), 220, 36, 18);
-            chapterInfoPill.BorderlineWidth = 1.5f;
-            chapterInfoPill.BorderlineColor = ChapterBlue;
-            chapterInfoPill.Position = new Position(ProgressX, TrackY - 48);
-            chapterInfoPill.Hide();
-            chrome.Add(chapterInfoPill);
-            chapterInfoLabel = Widgets.Bold(Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 192, 36));
-            chapterInfoLabel.HorizontalAlignment = HorizontalAlignment.Center;
-            chapterInfoLabel.VerticalAlignment = VerticalAlignment.Center;
-            chapterInfoLabel.Ellipsis = true;
-            chapterInfoLabel.Position = new Position(14, 0);
-            chapterInfoPill.Add(chapterInfoLabel);
             timeLabel = Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 400);
             timeLabel.Position = new Position(ProgressX, TrackY + 10);
             chrome.Add(timeLabel);
@@ -461,25 +440,40 @@ namespace ForgeTube.Ui
             AddRightButton(Action.Speed, "speed");
             AddRightButton(Action.Captions, "subtitles").Available = false;     // until the video has some
             AddRightButton(Action.Autoplay, null);
-            skipButton = AddSkipButton();
             LayoutRightButtons();
 
-            tooltip = Widgets.Label("", Theme.SmallSize - 1, Theme.CardTextFocused);
-            tooltip.BackgroundColor = Theme.CardInfoFocused;
-            Widgets.Round(tooltip, 10);
-            tooltip.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
-            tooltip.PivotPoint = Tizen.NUI.PivotPoint.TopCenter;
-            tooltip.PositionUsesPivotPoint = true;
-            tooltip.Hide();
-            chrome.Add(tooltip);
+            if (app.Config.Player.ShowStats)
+            {
+                EnsureStatsLabel();
+                statsLabel.Show();
+            }
+        }
 
-            panel = new ListPanel();
-            Root.Add(panel);
+        private void EnsureCaptionLabel()
+        {
+            if (captionLabel != null)
+            {
+                return;
+            }
+            captionLabel = Widgets.Label("", 40, Color.White);
+            captionLabel.MultiLine = true;
+            captionLabel.HorizontalAlignment = HorizontalAlignment.Center;
+            captionLabel.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
+            captionLabel.PivotPoint = Tizen.NUI.PivotPoint.BottomCenter;
+            captionLabel.PositionUsesPivotPoint = true;
+            captionLabel.Position = new Position(960, CaptionBottomFree);
+            ApplyCaptionStyle();
+            captionLabel.TextColor = hdrUiMode ? new Color(0.62f, 0.62f, 0.62f, 0.92f) : Color.White;
+            captionLabel.Hide();
+            captionLayer.Add(captionLabel);
+        }
 
-            commentsPanel = new CommentsPanel(item.Id, Root);
-            commentsPanel.Toast = text => Toast(text);
-            Root.Add(commentsPanel);
-
+        private void EnsureStatsLabel()
+        {
+            if (statsLabel != null)
+            {
+                return;
+            }
             statsLabel = Widgets.Label("", Theme.SmallSize - 3, Theme.Text, 980, 0);
             statsLabel.MultiLine = true;
             statsLabel.Ellipsis = false;
@@ -489,9 +483,17 @@ namespace ForgeTube.Ui
             statsLabel.BackgroundColor = M3TitleSurface;
             Widgets.Round(statsLabel, 14);
             statsLabel.Position = new Position(36, 28);
-            Widgets.SetVisible(statsLabel, app.Config.Player.ShowStats);
+            statsLabel.Opacity = hdrUiMode ? 0.75f : 1.0f;
+            statsLabel.Hide();
             Root.Add(statsLabel);
+        }
 
+        private void EnsureToast()
+        {
+            if (toast != null)
+            {
+                return;
+            }
             toast = Widgets.Label("", Theme.BodySize - 2, Theme.Text, 0, 0);
             toast.BackgroundColor = new Color(0.13f, 0.13f, 0.16f, 0.92f);
             Widgets.Round(toast, 20);
@@ -499,8 +501,78 @@ namespace ForgeTube.Ui
             toast.PivotPoint = Tizen.NUI.PivotPoint.TopCenter;
             toast.PositionUsesPivotPoint = true;
             toast.Position = new Position(960, 32);
+            toast.Opacity = hdrUiMode ? 0.80f : 1.0f;
             toast.Hide();
             Root.Add(toast);
+        }
+
+        private void EnsureTooltip()
+        {
+            if (tooltip != null)
+            {
+                return;
+            }
+            tooltip = Widgets.Label("", Theme.SmallSize - 1, Theme.CardTextFocused);
+            tooltip.BackgroundColor = hdrUiMode ? new Color(0.12f, 0.12f, 0.12f, 0.88f) : Theme.CardInfoFocused;
+            tooltip.TextColor = hdrUiMode ? new Color(0.75f, 0.75f, 0.75f, 1.0f) : Theme.CardTextFocused;
+            Widgets.Round(tooltip, 10);
+            tooltip.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
+            tooltip.PivotPoint = Tizen.NUI.PivotPoint.TopCenter;
+            tooltip.PositionUsesPivotPoint = true;
+            tooltip.Hide();
+            chrome.Add(tooltip);
+        }
+
+        private void EnsureChapterSeekUi()
+        {
+            if (chapterHighlight != null)
+            {
+                return;
+            }
+            chapterHighlight = Widgets.Rounded(ChapterBlue, 0, 4, 2);
+            chapterHighlight.Hide();
+            track.Add(chapterHighlight);
+            chapterInfoPill = Widgets.Rounded(new Color(0.08f, 0.10f, 0.15f, 0.94f), 220, 36, 18);
+            chapterInfoPill.BorderlineWidth = 1.5f;
+            chapterInfoPill.BorderlineColor = ChapterBlue;
+            chapterInfoPill.Position = new Position(ProgressX, TrackY - 48);
+            chapterInfoPill.Hide();
+            chrome.Add(chapterInfoPill);
+            chapterInfoLabel = Widgets.Bold(Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 192, 36));
+            chapterInfoLabel.HorizontalAlignment = HorizontalAlignment.Center;
+            chapterInfoLabel.VerticalAlignment = VerticalAlignment.Center;
+            chapterInfoLabel.Ellipsis = true;
+            chapterInfoLabel.Position = new Position(14, 0);
+            chapterInfoPill.Add(chapterInfoLabel);
+        }
+
+        private void EnsureSkipButton()
+        {
+            if (skipButton == null)
+            {
+                skipButton = AddSkipButton();
+            }
+        }
+
+        private void EnsurePanel()
+        {
+            if (panel != null)
+            {
+                return;
+            }
+            panel = new ListPanel { Opacity = hdrUiMode ? 0.82f : 1.0f };
+            Root.Add(panel);
+        }
+
+        private void EnsureCommentsPanel()
+        {
+            if (commentsPanel != null)
+            {
+                return;
+            }
+            commentsPanel = new CommentsPanel(item.Id, Root);
+            commentsPanel.Toast = text => Toast(text);
+            Root.Add(commentsPanel);
         }
 
         private Button AddButton(Action action, string icon, ref int x)
@@ -837,13 +909,29 @@ namespace ForgeTube.Ui
         // and HUD opacity prevents the overlay from blasting at peak brightness over dark HDR scenes.
         private void ApplyHdrUiMode(bool hdr)
         {
-            captionLabel.TextColor = hdr ? new Color(0.62f, 0.62f, 0.62f, 0.92f) : Color.White;
+            hdrUiMode = hdr;
+            if (captionLabel != null)
+            {
+                captionLabel.TextColor = hdr ? new Color(0.62f, 0.62f, 0.62f, 0.92f) : Color.White;
+            }
             chrome.Opacity = hdr ? 0.72f : 1.0f;
-            panel.Opacity = hdr ? 0.82f : 1.0f;
-            statsLabel.Opacity = hdr ? 0.75f : 1.0f;
-            toast.Opacity = hdr ? 0.80f : 1.0f;
-            tooltip.BackgroundColor = hdr ? new Color(0.12f, 0.12f, 0.12f, 0.88f) : Theme.CardInfoFocused;
-            tooltip.TextColor = hdr ? new Color(0.75f, 0.75f, 0.75f, 1.0f) : Theme.CardTextFocused;
+            if (panel != null)
+            {
+                panel.Opacity = hdr ? 0.82f : 1.0f;
+            }
+            if (statsLabel != null)
+            {
+                statsLabel.Opacity = hdr ? 0.75f : 1.0f;
+            }
+            if (toast != null)
+            {
+                toast.Opacity = hdr ? 0.80f : 1.0f;
+            }
+            if (tooltip != null)
+            {
+                tooltip.BackgroundColor = hdr ? new Color(0.12f, 0.12f, 0.12f, 0.88f) : Theme.CardInfoFocused;
+                tooltip.TextColor = hdr ? new Color(0.75f, 0.75f, 0.75f, 1.0f) : Theme.CardTextFocused;
+            }
         }
 
         // "1,2 M de vues  •  12 mars 2023" (the card's texts until the player / details answer).
@@ -982,7 +1070,26 @@ namespace ForgeTube.Ui
             }
         }
 
-        private Chip ChipOf(Social kind) => chips.Find(c => c.Kind == kind);
+        private Chip ChipOf(Social kind)
+        {
+            Chip found = chips.Find(c => c.Kind == kind);
+            if (found != null)
+            {
+                return found;
+            }
+            if (kind == Social.Subscribe)
+            {
+                found = AddChip(Social.Subscribe, null, T("Subscribe"));
+                found.View.Hide();
+            }
+            else if (kind == Social.Like)
+            {
+                ChipOf(Social.Subscribe);
+                found = AddChip(Social.Like, "thumb_up", "", selectable: false);
+                found.View.Hide();
+            }
+            return found;
+        }
 
         private void MoveChip(int delta)
         {
@@ -1217,8 +1324,8 @@ namespace ForgeTube.Ui
             playlistRow = null;
             suggestions?.Dispose();
             suggestions = null;
-            commentsPanel.Dispose();
-            panel.Dispose();
+            commentsPanel?.Dispose();
+            panel?.Dispose();
             if (upNext != null)
             {
                 upNext.Dispose();
@@ -1238,7 +1345,7 @@ namespace ForgeTube.Ui
             System.Threading.Interlocked.Increment(ref startGen);
             CancelScope();
             NativeCore.PlayerCancelPending();
-            commentsPanel.Close();
+            commentsPanel?.Close();
             if (tick != null)
             {
                 tick.Stop();
@@ -1450,7 +1557,7 @@ namespace ForgeTube.Ui
                 HideChrome();
             }
             UpdateChrome(now);
-            if (statsLabel.Visibility && hasPlayer &&
+            if (statsLabel != null && statsLabel.Visibility && hasPlayer &&
                 (lastStatsUiAt == default || (now - lastStatsUiAt).TotalMilliseconds >= 1000))
             {
                 lastStatsUiAt = now;
@@ -1479,7 +1586,7 @@ namespace ForgeTube.Ui
                     $"  buf v{stats.VideoQueuedMs / 1000.0:F1}s a{stats.AudioQueuedMs / 1000.0:F1}s | drop {stats.DroppedFrames} | stalls {stats.Stalls} | err {stats.Errors}" +
                     (sysLine.Length > 0 ? "\n" + sysLine : "");
             }
-            if (toast.Visibility && now > toastUntil)
+            if (toast != null && toast.Visibility && now > toastUntil)
             {
                 toast.Hide();
             }
@@ -1726,8 +1833,8 @@ namespace ForgeTube.Ui
 
         private void OnEnded()
         {
-            captionLabel.Hide();
-            if (commentsPanel.EntryOpen)
+            captionLabel?.Hide();
+            if (commentsPanel != null && commentsPanel.EntryOpen)
             {
                 return;   // writing a comment: stays on the finished video
             }
@@ -1865,7 +1972,7 @@ namespace ForgeTube.Ui
             captionShown = "";
             shownCue0 = null;
             shownCue1 = null;
-            captionLabel.Hide();
+            captionLabel?.Hide();
             int gen = ++captionGeneration;
             UpdateIndicators();
             if (choice == null)
@@ -1939,7 +2046,7 @@ namespace ForgeTube.Ui
             PlayerHandle h = playerHandle;
             if (cues == null || h == null || !h.IsAlive || ended)
             {
-                if (captionLabel.Visibility)
+                if (captionLabel != null && captionLabel.Visibility)
                 {
                     captionLabel.Hide();
                     captionShown = "";
@@ -1999,22 +2106,30 @@ namespace ForgeTube.Ui
                     captionShown = text;
                     if (text.Length == 0)
                     {
-                        captionLabel.Hide();
+                        captionLabel?.Hide();
                     }
                     else
                     {
+                        EnsureCaptionLabel();
                         // One space of padding on each line, inside the background.
                         captionLabel.Text = " " + text.Replace("\n", " \n ") + " ";
                         captionLabel.Show();
                     }
                 }
             }
-            captionLabel.PositionY = chrome.Visibility && focus != Focus.Hidden && focus != Focus.Playlist && focus != Focus.Suggestions
-                ? CaptionBottomChrome : CaptionBottomFree;
+            if (captionLabel != null)
+            {
+                captionLabel.PositionY = chrome.Visibility && focus != Focus.Hidden && focus != Focus.Playlist && focus != Focus.Suggestions
+                    ? CaptionBottomChrome : CaptionBottomFree;
+            }
         }
 
         private void ApplyCaptionStyle()
         {
+            if (captionLabel == null)
+            {
+                return;
+            }
             PlayerOptions p = App.Config.Player;
             float alpha = PlayerOptions.CaptionBackgrounds[p.CaptionBackground];
             captionLabel.PixelSize = PlayerOptions.CaptionSizes[p.CaptionSize];
@@ -2063,13 +2178,16 @@ namespace ForgeTube.Ui
                 if (offered != null)
                 {
                     offered = null;
-                    skipButton.Available = false;
-                    LayoutRightButtons();
-                    SyncSkipPill();
-                    if (focus == Focus.Buttons && buttons[buttonIndex] == skipButton)
+                    if (skipButton != null)
                     {
-                        buttonIndex = buttons.IndexOf(playButton);
-                        RefreshButtons();
+                        skipButton.Available = false;
+                        LayoutRightButtons();
+                        SyncSkipPill();
+                        if (focus == Focus.Buttons && buttons[buttonIndex] == skipButton)
+                        {
+                            buttonIndex = buttons.IndexOf(playButton);
+                            RefreshButtons();
+                        }
                     }
                 }
                 return;
@@ -2085,6 +2203,7 @@ namespace ForgeTube.Ui
             {
                 // Controls up: the focus jumps to "Skip"; otherwise the pill floats alone over the video.
                 offered = current;
+                EnsureSkipButton();
                 skipButton.Label.Text = T("Skip: {0}", label);
                 skipButton.Available = true;
                 LayoutRightButtons();
@@ -2102,6 +2221,10 @@ namespace ForgeTube.Ui
         // with them, it goes back among the buttons.
         private void SyncSkipPill()
         {
+            if (skipButton == null)
+            {
+                return;
+            }
             bool floating = offered != null && !chrome.Visibility && focus == Focus.Hidden;
             View pill = skipButton.View;
             View parent = floating ? Root : chrome;
@@ -2121,9 +2244,12 @@ namespace ForgeTube.Ui
         {
             s.Done = true;
             offered = null;
-            skipButton.Available = false;
-            LayoutRightButtons();
-            SyncSkipPill();
+            if (skipButton != null)
+            {
+                skipButton.Available = false;
+                LayoutRightButtons();
+                SyncSkipPill();
+            }
             noSkipUntil = DateTime.Now.AddSeconds(1.5);
             long target = Math.Min(s.EndMs, Math.Max(0, stats.DurationMs - 1000));
             Seek(target);
@@ -2163,7 +2289,7 @@ namespace ForgeTube.Ui
         private void RaiseTrackLayers()
         {
             progressFill.RaiseToTop();
-            chapterHighlight.RaiseToTop();
+            chapterHighlight?.RaiseToTop();
             foreach (View t in chapterTickViews)
             {
                 t.RaiseToTop();
@@ -2326,8 +2452,8 @@ namespace ForgeTube.Ui
             track.BackgroundColor = TrackIdleColor;
             progressFill.BackgroundColor = Theme.Accent;
             playhead.BackgroundColor = Theme.Accent;
-            chapterHighlight.Hide();
-            chapterInfoPill.Hide();
+            chapterHighlight?.Hide();
+            chapterInfoPill?.Hide();
             chipsHost.Show();
         }
 
@@ -2337,6 +2463,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            EnsureChapterSeekUi();
             chapterSeekIndex = Math.Clamp(chapterSeekIndex, 0, chapters.Count - 1);
             VideoChapter ch = chapters[chapterSeekIndex];
             long dur = Math.Max(stats.DurationMs, 1);
@@ -2407,7 +2534,10 @@ namespace ForgeTube.Ui
             playhead.Scale = onTimeline ? new Vector3(1.5f, 1.5f, 1f) : Vector3.One;
             track.SizeHeight = onTimeline ? 8 : 4;
             progressFill.SizeHeight = track.SizeHeight;
-            chapterHighlight.SizeHeight = track.SizeHeight;
+            if (chapterHighlight != null)
+            {
+                chapterHighlight.SizeHeight = track.SizeHeight;
+            }
             foreach (View m in markViews)
             {
                 m.SizeHeight = track.SizeHeight;
@@ -2425,7 +2555,7 @@ namespace ForgeTube.Ui
             focus = Focus.Hidden;
             chrome.Hide();
             chrome.PositionY = 0;
-            tooltip.Hide();
+            tooltip?.Hide();
             playlistRow?.SetFocused(false);
             suggestions?.SetFocused(false);
             playlistRow?.SetShown(false);
@@ -2469,9 +2599,9 @@ namespace ForgeTube.Ui
         // Name (and state) of the focused button, above it.
         private void UpdateTooltip()
         {
-            if (focus != Focus.Buttons || buttonIndex >= buttons.Count || buttons[buttonIndex] == skipButton)
+            if (focus != Focus.Buttons || buttonIndex >= buttons.Count || (skipButton != null && buttons[buttonIndex] == skipButton))
             {
-                tooltip.Hide();
+                tooltip?.Hide();
                 return;
             }
             Button b = buttons[buttonIndex];
@@ -2492,6 +2622,7 @@ namespace ForgeTube.Ui
                 Action.Stats => T("Stats for nerds"),
                 _ => "",
             };
+            EnsureTooltip();
             if (lastTooltipText != text)
             {
                 lastTooltipText = text;
@@ -2545,7 +2676,7 @@ namespace ForgeTube.Ui
                 return false;  // pop the player screen
             }
             // Remote media transport keys work whatever has the focus (unless typing a comment).
-            if (!commentsPanel.EntryOpen)
+            if (commentsPanel == null || !commentsPanel.EntryOpen)
             {
                 if (key == "XF86PlayBack" || key == "XF86AudioPlay" || key == "XF86AudioPause")
                 {
@@ -2631,7 +2762,7 @@ namespace ForgeTube.Ui
                     }
                     else
                     {
-                        buttonIndex = buttons.IndexOf(offered != null ? skipButton : playButton);
+                        buttonIndex = buttons.IndexOf(offered != null && skipButton != null ? skipButton : playButton);
                         ShowChrome(Focus.Buttons);
                     }
                     return true;
@@ -2861,7 +2992,7 @@ namespace ForgeTube.Ui
                     PanelKey(key);
                     return true;
                 case Focus.Comments:
-                    if (!commentsPanel.Key(key))
+                    if (commentsPanel == null || !commentsPanel.Key(key))
                     {
                         CloseCommentsSplit();
                     }
@@ -2940,6 +3071,7 @@ namespace ForgeTube.Ui
                     UpdateIndicators();
                     break;
                 case Action.Stats:
+                    EnsureStatsLabel();
                     bool showStats = !statsLabel.Visibility;
                     Widgets.SetVisible(statsLabel, showStats);
                     if (!showStats)
@@ -3030,7 +3162,8 @@ namespace ForgeTube.Ui
             {
                 return;
             }
-            tooltip.Hide();
+            tooltip?.Hide();
+            EnsurePanel();
             panel.Open(title, items, ProgressX + ProgressWidth, ButtonsY - 20, width);
             focus = Focus.Panel;
         }
@@ -3136,7 +3269,7 @@ namespace ForgeTube.Ui
 
         private void ClosePanel()
         {
-            panel.Hide();
+            panel?.Hide();
             focus = Focus.Buttons;
             ShowChrome(Focus.Hidden);
         }
@@ -3187,7 +3320,7 @@ namespace ForgeTube.Ui
             upNextAt = DateTime.Now.AddSeconds(UpNextSeconds);
             upNextCountdown.Text = T("Playing in {0} s", UpNextSeconds);
             HideChrome();
-            panel.Hide();
+            panel?.Hide();
             upNext.Show();
             focus = Focus.UpNext;
         }
@@ -3317,8 +3450,10 @@ namespace ForgeTube.Ui
 
         private void Toast(string text)
         {
+            EnsureToast();
             toast.Text = "   " + text + "   ";
             toast.Show();
+            toast.RaiseToTop();
             toastUntil = DateTime.Now.AddSeconds(2);
         }
 
@@ -3326,6 +3461,7 @@ namespace ForgeTube.Ui
         {
             HideChrome();
             focus = Focus.Comments;
+            EnsureCommentsPanel();
             commentsPanel.Open();
         }
 
@@ -3334,6 +3470,7 @@ namespace ForgeTube.Ui
             HideChrome();
             focus = Focus.Comments;
             string title = item.IsList && info.Title.Length > 0 ? info.Title : item.Title;
+            EnsureCommentsPanel();
             commentsPanel.OpenDescription(title, MetaLine(), info.Description);
         }
 
@@ -3346,6 +3483,7 @@ namespace ForgeTube.Ui
             HideChrome();
             focus = Focus.Comments;
             long pos = pendingSeekMs >= 0 ? pendingSeekMs : seekingTargetMs >= 0 ? seekingTargetMs : stats.PositionMs;
+            EnsureCommentsPanel();
             commentsPanel.OpenChapters(chapters, pos, SeekToChapter);
         }
 
@@ -3361,7 +3499,7 @@ namespace ForgeTube.Ui
 
         private void CloseCommentsSplit()
         {
-            commentsPanel.ClosePanel();
+            commentsPanel?.ClosePanel();
             focus = Focus.Hidden;
         }
 

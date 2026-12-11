@@ -3,6 +3,7 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <condition_variable>
@@ -716,6 +717,34 @@ bool icontains(std::string_view hay, std::string_view needle) {
     return false;
 }
 
+constexpr auto kUnauthBotCooldown = std::chrono::minutes(10);
+std::atomic<int64_t> g_unauth_bot_until_ns{0};
+
+bool unauth_bot_cooled_down() {
+    const int64_t until = g_unauth_bot_until_ns.load(std::memory_order_relaxed);
+    if (until <= 0) return false;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (now < until) return true;
+    g_unauth_bot_until_ns.store(0, std::memory_order_relaxed);
+    return false;
+}
+
+void mark_unauth_bot_cooldown() {
+    const int64_t until = (std::chrono::steady_clock::now() + kUnauthBotCooldown).time_since_epoch().count();
+    g_unauth_bot_until_ns.store(until, std::memory_order_relaxed);
+}
+
+void clear_unauth_bot_cooldown() {
+    g_unauth_bot_until_ns.store(0, std::memory_order_relaxed);
+}
+
+bool is_bot_login_refusal(const std::string& status, const std::string& reason) {
+    if (status != "LOGIN_REQUIRED") return false;
+    return !icontains(reason, "age") && reason.find("\xC3\xA2ge") == std::string::npos &&
+           reason.find("\xC3\x82ge") == std::string::npos && !icontains(reason, "edad") &&
+           !icontains(reason, "alter") && !icontains(reason, "leeftijd");
+}
+
 std::string lang_base(std::string_view code) {
     size_t cut = code.find_first_of(".-_");
     if (cut != std::string_view::npos) code = code.substr(0, cut);
@@ -1042,7 +1071,19 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     // ~1 s, would have played them. A refused VISIONOS costs ~0.2 s.
     std::vector<cfg::ClientConfig> clients = cfg::player_clients(!only_client.empty());
     std::string errors;
-    bool prior_auth_needed = !have_visitor || prefer_auth;
+    const bool signed_in = shared_auth().signed_in();
+    bool has_auth_client = false;
+    for (const auto& c : clients) {
+        if (c.auth != "never" &&
+            std::find(skipped_clients_.begin(), skipped_clients_.end(), c.client_name) == skipped_clients_.end()) {
+            has_auth_client = true;
+            break;
+        }
+    }
+    const bool skip_unauth = only_client.empty() && signed_in && has_auth_client && unauth_bot_cooled_down();
+    bool prior_auth_needed = !have_visitor || prefer_auth || skip_unauth;
+    bool saw_bot_login_on_unauth = false;
+    bool skipped_any_unauth = false;
     for (size_t i = 0; i < clients.size(); i++) {
         if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
             error = "cancelled";
@@ -1053,15 +1094,45 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
         if (!only_client.empty() && name != only_client) continue;
         if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
         if (!have_visitor && c.auth == "never") continue;
+        if (c.auth == "never" && only_client.empty() && signed_in && has_auth_client &&
+            (skip_unauth || prior_auth_needed)) {
+            skipped_any_unauth = true;
+            continue;
+        }
         std::string err;
         if (try_client(c, video_id, visitor, out, err, prior_auth_needed)) {
             out.client = name;
+            if (saw_bot_login_on_unauth && out.used_auth) mark_unauth_bot_cooldown();
             if (i > 0) OLOG("yt: %s played through %s", video_id.c_str(), name.c_str());
             return true;
+        }
+        if (c.auth == "never" && is_bot_login_refusal(refusal_.status, refusal_.reason)) {
+            saw_bot_login_on_unauth = true;
         }
         if (refusal_.status == "LOGIN_REQUIRED" || refusal_.status.rfind("AGE_", 0) == 0) prior_auth_needed = true;
         OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
         errors += (errors.empty() ? "" : "; ") + name + ": " + err;
+    }
+    if (skipped_any_unauth) {
+        clear_unauth_bot_cooldown();
+        for (size_t i = 0; i < clients.size(); i++) {
+            if (auto* ct = net::CancelScope::current(); ct && ct->is_aborted()) {
+                error = "cancelled";
+                return false;
+            }
+            const cfg::ClientConfig& c = clients[i];
+            if (c.auth != "never" || !have_visitor) continue;
+            const std::string& name = c.client_name;
+            if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
+            std::string err;
+            if (try_client(c, video_id, visitor, out, err, false)) {
+                out.client = name;
+                OLOG("yt: %s played through %s", video_id.c_str(), name.c_str());
+                return true;
+            }
+            OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
+            errors += (errors.empty() ? "" : "; ") + name + ": " + err;
+        }
     }
     error = errors.empty() ? (have_visitor ? "no player client" : visitor_err) : errors;
     return false;

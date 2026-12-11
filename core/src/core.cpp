@@ -167,9 +167,17 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.height = height;
     cfg.video_url = video->url;
     cfg.audio_url = audio->url;
-    // Stream requests carry the User-Agent of the client that resolved them (primary or fallback).
+    // Stream requests carry the User-Agent of the client that resolved them (primary or fallback),
+    // plus Origin/Referer for HTML5 clients.
     cfg.stream_headers = info.user_agent.empty() ? client.stream_headers()
                                                  : omega::net::Headers{{"User-Agent", info.user_agent}};
+    if (info.client.rfind("TVHTML5", 0) == 0) {
+        cfg.stream_headers.emplace_back("Origin", "https://www.youtube.com");
+        cfg.stream_headers.emplace_back("Referer", "https://www.youtube.com/tv");
+    } else if (info.client.rfind("WEB", 0) == 0 || info.client == "MWEB") {
+        cfg.stream_headers.emplace_back("Origin", "https://www.youtube.com");
+        cfg.stream_headers.emplace_back("Referer", "https://www.youtube.com/");
+    }
     cfg.fps = video->fps > 0 ? video->fps : 30;
     cfg.video_width = video->width;
     cfg.video_height = video->height;

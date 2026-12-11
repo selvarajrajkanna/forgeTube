@@ -31,6 +31,80 @@ namespace ForgeTube.Ui
         private bool thumbLoaded;
         private string loadedThumbUrl;
 
+        private const int PreloadDwellMs = 650;
+        private static Tizen.NUI.Timer preloadTimer;
+        private static Card pendingPreloadCard;
+        private static string lastPreloadedId;
+        private static long lastPreloadedAtMs;
+        private static int preloadInFlight;
+
+        public static void CancelPendingPreload()
+        {
+            pendingPreloadCard = null;
+            preloadTimer?.Stop();
+        }
+
+        private static void SchedulePreload(Card card)
+        {
+            if (card?.Item == null || string.IsNullOrEmpty(card.Item.Id) || card.Item.Kind == "playlist")
+            {
+                CancelPendingPreload();
+                return;
+            }
+            pendingPreloadCard = card;
+            if (preloadTimer == null)
+            {
+                preloadTimer = new Tizen.NUI.Timer(PreloadDwellMs);
+                preloadTimer.Tick += OnPreloadTimer;
+            }
+            else
+            {
+                preloadTimer.Stop();
+            }
+            preloadTimer.Start();
+        }
+
+        private static bool OnPreloadTimer(object sender, Tizen.NUI.Timer.TickEventArgs e)
+        {
+            Card c = pendingPreloadCard;
+            pendingPreloadCard = null;
+            if (c == null || !c.focused || !c.Shown || c.Item == null)
+            {
+                return false;
+            }
+            string id = c.Item.Id;
+            if (string.IsNullOrEmpty(id) || c.Item.Kind == "playlist")
+            {
+                return false;
+            }
+            long nowMs = Environment.TickCount64;
+            if (id == lastPreloadedId && nowMs - lastPreloadedAtMs < 35000)
+            {
+                return false;
+            }
+            if (System.Threading.Interlocked.CompareExchange(ref preloadInFlight, 1, 0) != 0)
+            {
+                return false;
+            }
+            lastPreloadedId = id;
+            lastPreloadedAtMs = nowMs;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    NativeCore.YtPreload(id);
+                }
+                catch (Exception)
+                {
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref preloadInFlight, 0);
+                }
+            });
+            return false;
+        }
+
         public Card(VideoItem item, int width = Theme.CardWidth)
         {
             using var _prof = Util.Prof.Scope("ui.Card.ctor");
@@ -80,6 +154,10 @@ namespace ForgeTube.Ui
             {
                 Shown = shown;
                 Widgets.SetVisible(this, shown);
+                if (!shown && pendingPreloadCard == this)
+                {
+                    CancelPendingPreload();
+                }
             }
         }
 
@@ -271,11 +349,20 @@ namespace ForgeTube.Ui
             if (focused)
             {
                 RaiseToTop();
+                SchedulePreload(this);
+            }
+            else if (pendingPreloadCard == this)
+            {
+                CancelPendingPreload();
             }
         }
 
         protected override void Dispose(DisposeTypes type)
         {
+            if (pendingPreloadCard == this)
+            {
+                CancelPendingPreload();
+            }
             if (zoom != null)
             {
                 zoom.Stop();

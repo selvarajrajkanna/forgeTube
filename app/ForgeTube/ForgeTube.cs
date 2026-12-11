@@ -378,6 +378,7 @@ namespace ForgeTube
 
         public void Play(VideoItem item)
         {
+            Card.CancelPendingPreload();
             if (item.Kind == "playlist")
             {
                 Push(new PlaylistScreen(this, item));

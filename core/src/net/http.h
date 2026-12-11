@@ -199,6 +199,9 @@ private:
     int failures_ = 0;  // consecutive
     int refusals_ = 0;  // consecutive 403/410
     int refusal_elapsed_ms_ = 0;
+    uint64_t chunk_bytes_read_ = 0;
+    bool startup_url_refreshed_ = false;
+    std::chrono::steady_clock::time_point refusal_started_at_{};
     bool refused_ = false;
 };
 

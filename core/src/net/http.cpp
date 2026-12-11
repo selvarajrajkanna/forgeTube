@@ -22,6 +22,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -189,15 +190,22 @@ struct CachedAddr {
 
 class DnsCache {
 public:
-    static constexpr auto kTtl = std::chrono::seconds(300);
-    static constexpr size_t kMaxEntries = 32;
+    static constexpr auto kFreshTtl = std::chrono::minutes(20);
+    static constexpr auto kStaleTtl = std::chrono::hours(2);
+    static constexpr size_t kMaxEntries = 64;
 
-    std::vector<CachedAddr> lookup(const std::string& key) {
+    std::vector<CachedAddr> lookup(const std::string& key, bool* out_needs_refresh = nullptr) {
+        if (out_needs_refresh) *out_needs_refresh = false;
         std::lock_guard lock(mu_);
         auto now = std::chrono::steady_clock::now();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->key == key) {
-                if (now - it->ts < kTtl) return it->addrs;
+                const auto age = now - it->ts;
+                if (age < kFreshTtl) return it->addrs;
+                if (age < kStaleTtl) {
+                    if (out_needs_refresh) *out_needs_refresh = true;
+                    return it->addrs;
+                }
                 entries_.erase(it);
                 break;
             }
@@ -519,8 +527,20 @@ int connect_tcp(const std::string& host, const std::string& port, bool large_rcv
                 const std::atomic<bool>* aborted, std::string& error,
                 const FdRegister& register_fd = {}, const FdClear& clear_fd = {}) {
     std::string key = host + ":" + port;
-    auto cached = dns_cache().lookup(key);
+    bool needs_refresh = false;
+    auto cached = dns_cache().lookup(key, &needs_refresh);
     if (!cached.empty()) {
+        if (needs_refresh) {
+            static std::atomic<bool> g_dns_refresh_busy{false};
+            if (!g_dns_refresh_busy.exchange(true, std::memory_order_acq_rel)) {
+                std::thread([host, port, key] {
+                    std::string dummy_err;
+                    auto fresh = resolve_dns(host, port, dummy_err);
+                    if (!fresh.empty()) dns_cache().put(key, std::move(fresh));
+                    g_dns_refresh_busy.store(false, std::memory_order_release);
+                }).detach();
+            }
+        }
         OMEGA_PROF_COUNT("http.dns_hit", 1);
         int fd = -1;
         {
@@ -870,9 +890,12 @@ void Connection::abort() {
 void warmup() {
     (void)tls();
     std::string err;
-    if (dns_cache().lookup("www.youtube.com:443").empty()) {
-        auto addrs = resolve_dns("www.youtube.com", "443", err);
-        if (!addrs.empty()) dns_cache().put("www.youtube.com:443", std::move(addrs));
+    for (const char* host : {"www.youtube.com", "i.ytimg.com", "sponsor.ajay.app", "oauth2.googleapis.com"}) {
+        const std::string key = std::string(host) + ":443";
+        if (dns_cache().lookup(key).empty()) {
+            auto addrs = resolve_dns(host, "443", err);
+            if (!addrs.empty()) dns_cache().put(key, std::move(addrs));
+        }
     }
 }
 
@@ -1386,6 +1409,7 @@ RangeReader::RangeReader(std::string url, Headers headers, uint64_t chunk_size, 
 
 bool RangeReader::open_next() {
     OMEGA_PROF("range.open_next");
+    chunk_bytes_read_ = 0;
     if (total_ >= 0 && static_cast<int64_t>(pos_) >= total_) {
         eof_ = true;
         return false;
@@ -1395,12 +1419,12 @@ bool RangeReader::open_next() {
     req.headers = headers_;
     // Adaptive chunk sizing: the body is streamed as it arrives, so the first range's size does not delay the
     // first frame; when resuming mid-video (first_chunk_size_ > 0) a small initial probe avoids downloading and
-    // discarding a full range at offset 0; after two clean ranges, double chunk_size_ (up to 8 MiB) to halve
-    // round-trips without inflating smaller audio ranges. Retries fall back to the base size.
+    // discarding a full range at offset 0; after two clean ranges, double large (>=1 MiB) ranges up to 8 MiB
+    // to halve round-trips while keeping small audio ranges short enough to avoid CDN idle RSTs.
     uint64_t req_chunk = chunk_size_;
     if (chunks_opened_ == 0 && first_chunk_size_ > 0 && failures_ == 0) {
         req_chunk = first_chunk_size_;
-    } else if (chunks_opened_ >= 2 && failures_ == 0) {
+    } else if (chunks_opened_ >= 2 && failures_ == 0 && chunk_size_ >= 1024 * 1024) {
         req_chunk = std::min<uint64_t>(chunk_size_ * 2, 8 * 1024 * 1024);
     }
     if (req_chunk == 0) req_chunk = 1;
@@ -1462,10 +1486,17 @@ bool RangeReader::recover() {
     if (hooks_.aborted && hooks_.aborted()) return false;
     bool refusal = last_status_ == 403 || last_status_ == 410;
     if (refusal) {
-        ++refusals_;
+        if (++refusals_ == 1) {
+            refusal_started_at_ = std::chrono::steady_clock::now();
+            startup_url_refreshed_ = false;
+        }
+        refusal_elapsed_ms_ = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - refusal_started_at_)
+                .count());
     } else {
         refusals_ = 0;
         refusal_elapsed_ms_ = 0;
+        startup_url_refreshed_ = false;
     }
     const bool use_budget =
         hooks_.refusal_budget_ms > 0 && (!hooks_.fast_fail_refusal || hooks_.fast_fail_refusal());
@@ -1475,12 +1506,20 @@ bool RangeReader::recover() {
         refused_ = true;
         return false;
     }
-    if (hooks_.on_recovering) hooks_.on_recovering(true);
-    OLOG("range: %s at byte %llu (http %d), retry %d", error_.c_str(), static_cast<unsigned long long>(pos_),
-         last_status_, failures_);
+    const bool idle_partial_reset = (!refusal && failures_ == 1 && chunk_bytes_read_ > 0);
+    if (!idle_partial_reset) {
+        if (hooks_.on_recovering) hooks_.on_recovering(true);
+        OLOG("range: %s at byte %llu (http %d), retry %d", error_.c_str(), static_cast<unsigned long long>(pos_),
+             last_status_, failures_);
+    }
     conn_.close();
     bool got_new_url = false;
-    if (refusal && hooks_.refresh_url) {
+    const bool startup_wait_url = (refusal && use_budget && pos_ == 0);
+    const int refresh_after_ms = std::min(1500, hooks_.refusal_budget_ms / 2);
+    const bool want_refresh = refusal && hooks_.refresh_url &&
+                              (!startup_wait_url || (!startup_url_refreshed_ && refusal_elapsed_ms_ >= refresh_after_ms));
+    if (want_refresh) {
+        if (startup_wait_url) startup_url_refreshed_ = true;
         std::string fresh = hooks_.refresh_url();
         if (!fresh.empty() && fresh != url_) {
             url_ = fresh;
@@ -1488,13 +1527,18 @@ bool RangeReader::recover() {
         }
     }
     // Refusals: short waits, a refused stream sometimes opens a few seconds later (seen with TVHTML5 URLs).
-    // When fast-failing a startup 403, try a fresh URL immediately and keep subsequent retry sleeps short.
-    int wait_ms = std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
+    // At startup, keep the just-minted URL and poll in short steps; reset after a mid-range partial read
+    // reconnects immediately without backoff.
+    int wait_ms = idle_partial_reset ? 0 : std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
     if (refusal && use_budget) {
-        if (refusals_ == 1 && got_new_url) {
+        if (got_new_url) {
             wait_ms = 0;
-        } else if (hooks_.refusal_budget_ms <= 2000 && refusals_ >= 2 && !got_new_url) {
-            wait_ms = std::min(wait_ms, 400);
+        } else {
+            wait_ms = (refusals_ == 1) ? 250 : 350;
+            const int remaining_ms = hooks_.refusal_budget_ms - refusal_elapsed_ms_;
+            if (remaining_ms >= 0) {
+                wait_ms = std::min(wait_ms, remaining_ms + 100);
+            }
         }
     }
     for (int waited = 0; waited < wait_ms; waited += 100) {
@@ -1502,7 +1546,9 @@ bool RangeReader::recover() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     if (refusal) {
-        refusal_elapsed_ms_ += std::max(wait_ms, 150);
+        refusal_elapsed_ms_ = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - refusal_started_at_)
+                .count());
     }
     error_.clear();
     return true;
@@ -1537,8 +1583,10 @@ size_t RangeReader::read(void* dst, size_t n) {
             failures_ = 0;
             refusals_ = 0;
             refusal_elapsed_ms_ = 0;
+            startup_url_refreshed_ = false;
             if (hooks_.on_recovering) hooks_.on_recovering(false);
         }
+        chunk_bytes_read_ += got;
         total += got;
         pos_ += got;
         OMEGA_PROF_COUNT("net.media_bytes", got);
@@ -1552,6 +1600,8 @@ void RangeReader::seek_to(uint64_t offset) {
     failures_ = 0;
     refusals_ = 0;
     refusal_elapsed_ms_ = 0;
+    chunk_bytes_read_ = 0;
+    startup_url_refreshed_ = false;
     if (offset == pos_) return;
     if (open_ && !sequential_) {
         const int64_t rem = conn_.remaining();

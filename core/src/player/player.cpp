@@ -71,7 +71,7 @@ esp::AudioMime pcm_mime(int bits) {
 
 // Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe.
 constexpr uint64_t kVideoRangeBytes = 4 * 1024 * 1024;
-constexpr uint64_t kAudioRangeBytes = 512 * 1024;
+constexpr uint64_t kAudioRangeBytes = 256 * 1024;
 constexpr uint64_t kVideoResumeProbeBytes = 256 * 1024;
 constexpr uint64_t kAudioResumeProbeBytes = 64 * 1024;
 
@@ -998,18 +998,21 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
     }
     reader->set_sample_pool(t.pool);
     const std::string initial_url = source->url();
-    reader->set_batch_cb([this, &t](std::deque<media::Sample>& batch) {
+    int64_t batch_wait_us = 0;
+    reader->set_batch_cb([this, &t, &batch_wait_us](std::deque<media::Sample>& batch) {
         if (!running_ || !t.active) return false;
         if (!batch.empty()) {
             push_samples(t, batch);
             batch.clear();
         }
         // Enforce queue backpressure mid-fragment so large 4K60 fragments never overshoot max_queue_bytes.
+        const auto wait_t0 = Clock::now();
         std::unique_lock<std::mutex> lock(t.mutex);
         t.cv.wait(lock, [&] {
             return !running_ || !t.active ||
                    (t.queued_ms < cfg_.max_queue_ms && t.queued_bytes < cfg_.max_queue_bytes);
         });
+        batch_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_t0).count();
         return running_ && t.active;
     });
     std::deque<media::Sample> fragment;
@@ -1024,13 +1027,15 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
         fragment.clear();
         bool got_frag = false;
         {
+            batch_wait_us = 0;
             const auto frag_t0 = Clock::now();
             got_frag = reader->read_fragment(fragment);
             const auto frag_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - frag_t0).count();
+            const int64_t active_us = std::max<int64_t>(0, frag_us - batch_wait_us);
             if (t.type == esp::STREAM_VIDEO) {
-                OMEGA_PROF_US("demux.video.frag", frag_us);
+                OMEGA_PROF_US("demux.video.frag", active_us);
             } else {
-                OMEGA_PROF_US("demux.audio.frag", frag_us);
+                OMEGA_PROF_US("demux.audio.frag", active_us);
             }
         }
         if (!got_frag) {
