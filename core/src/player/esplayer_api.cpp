@@ -19,19 +19,6 @@ namespace {
 Api g_api{};
 const Api* g_loaded = nullptr;
 
-void probe_sync_apis(void* lib, void* snd) {
-    auto has = [](void* h, const char* sym) -> const char* {
-        return (h && dlsym(h, sym) != nullptr) ? "ok" : "no";
-    };
-    const std::string extra_knobs =
-        std::string("esp probe: get_audio_latency=") + has(lib, "esplusplayer_get_audio_latency") +
-        " get_off=" + has(lib, "esplusplayer_get_render_time_offset") +
-        " set_off=" + has(lib, "esplusplayer_set_render_time_offset") +
-        " ll=" + has(lib, "esplusplayer_set_low_latency_mode") +
-        " ars=" + has(snd, "sound_manager_set_avoid_resampling");
-    OLOG("%s", extra_knobs.c_str());
-}
-
 template <typename T>
 bool bind(void* lib, T& fn, const char* name) {
     fn = reinterpret_cast<T>(dlsym(lib, name));
@@ -91,7 +78,6 @@ void load() {
     bind_optional(snd ? snd : lib, g_api.create_sound_stream_info, "sound_manager_create_stream_information");
     bind_optional(snd ? snd : lib, g_api.destroy_sound_stream_info, "sound_manager_destroy_stream_information");
 
-    probe_sync_apis(lib, snd);
     if (ok) g_loaded = &g_api;
 }
 
@@ -116,7 +102,6 @@ struct GioApi {
 GioApi g_gio{};
 std::mutex g_bt_mutex;
 int g_last_bt_delay = 0;
-int g_last_logged_bt_delay = -1;
 std::chrono::steady_clock::time_point g_last_bt_query{};
 
 void load_gio() {
@@ -229,10 +214,6 @@ int query_bt_audio_delay_ms() {
     // If an active A2DP transport omits DelayReport, fall back to 180 ms only while streaming.
     int delay_ms = (best_raw > 0) ? std::clamp(static_cast<int>((best_raw + 5) / 10) + 30, 40, 600) : 180;
     g_last_bt_delay = delay_ms;
-    if (delay_ms != g_last_logged_bt_delay) {
-        g_last_logged_bt_delay = delay_ms;
-        OLOG("bt delay: active BlueZ MediaTransport1 Delay=%lu (0.1ms) -> %d ms", best_raw, delay_ms);
-    }
     return delay_ms;
 }
 

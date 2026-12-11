@@ -232,9 +232,10 @@ private:
                 queue_.pop_front();
             }
             int status = ping(job.url, job.token, job.user_agent);
-            bool sent = (status >= 200 && status < 300);
-            OLOG("history: final watchtime %s %.0f-%.0f s -> %s (http %d)", job.video_id.c_str(),
-                 job.span_start / 1000.0, job.last / 1000.0, sent ? "ok" : "failed", status);
+            if (status < 200 || status >= 300) {
+                OLOG("history: final watchtime %s %.0f-%.0f s -> failed (http %d)", job.video_id.c_str(),
+                     job.span_start / 1000.0, job.last / 1000.0, status);
+            }
         }
     }
 
@@ -294,8 +295,9 @@ void WatchReporter::run() {
     add_client(pf, cname, version);
     pf.insert(pf.end(), {{"rt", "0.000"}, {"fs", "0"}, {"muted", "0"}, {"volume", "100"}});
     int pb_status = ping(stats_url(tr.playback, pf), token, ua);
-    bool ok = (pb_status >= 200 && pb_status < 300);
-    OLOG("history: playback ping %s -> %s (http %d)", video_id_.c_str(), ok ? "ok" : "failed", pb_status);
+    if (pb_status < 200 || pb_status >= 300) {
+        OLOG("history: playback ping %s -> failed (http %d)", video_id_.c_str(), pb_status);
+    }
 
     const auto started = std::chrono::steady_clock::now();
     int64_t span_start = -1, last = -1;

@@ -63,7 +63,6 @@ namespace ForgeTube
                     NativeCore.SetLocale(Config.Language, Config.Region);
                 });
                 EcoreWindow = GetEcoreWindow(window);
-                UiDiag.Init(window, EcoreWindow);
                 Home = new HomeScreen(this);
                 Home.InitialFeedLoaded += () => UiGuard.Fire("remote config", RefreshRemote);
                 Push(Home);
@@ -125,8 +124,6 @@ namespace ForgeTube
 
         public void Push(Screen screen)
         {
-            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
             Screen top = stack.Count > 0 ? stack[stack.Count - 1] : null;
             if (top != null)
             {
@@ -158,9 +155,6 @@ namespace ForgeTube
                 }
                 throw;
             }
-            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            UiDiag.RecordNav("push", screen.GetType().Name, ms,
-                GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2);
         }
 
         private bool ShowingReport => stack.Count > 0 && (stack[stack.Count - 1] is ReportScreen || stack[stack.Count - 1] is SafeErrorScreen);
@@ -390,26 +384,21 @@ namespace ForgeTube
             {
                 return;
             }
-            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
             string key = e.Key.KeyPressedName;
             if (e.Key.KeyCode == 65376 && string.IsNullOrEmpty(key))
             {
                 key = "Done";
             }
-            string screenName = stack[stack.Count - 1].GetType().Name;
             UiWork.KeyPressed();   // deferred card filling yields to navigation
             if (dialog != null)
             {
                 dialog.OnKey(key);
+                return;
             }
-            else if (!stack[stack.Count - 1].OnKey(key) && (key == "XF86Back" || key == "Escape"))
+            if (!stack[stack.Count - 1].OnKey(key) && (key == "XF86Back" || key == "Escape"))
             {
                 Pop();
             }
-            double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            UiDiag.RecordKey(key ?? "", screenName, ms,
-                GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2);
         }
 
         protected override void OnResume()
@@ -437,7 +426,6 @@ namespace ForgeTube
         {
             UiGuard.Run("pause", () =>
             {
-                UiDiag.FlushSummary("pause");
                 if (stack.Count > 0)
                 {
                     stack[stack.Count - 1].OnPause();

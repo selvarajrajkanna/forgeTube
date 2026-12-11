@@ -112,7 +112,6 @@ void Player::teardown_esp() {
         api_->stop(h);
         api_->close(h);
         api_->destroy(h);
-        OLOG("player: destroyed");
     }
     if (ssi && api_ && api_->destroy_sound_stream_info) {
         api_->destroy_sound_stream_info(ssi);
@@ -129,13 +128,16 @@ void Player::abort_track_source(Track& t) {
 void Player::stop() {
     if (stopped_.exchange(true)) return;
     if (prepared_.load(std::memory_order_relaxed)) {
-        OLOG("player summary: %s %ux%u + %s (PCM%d) pos=%lld/%lld ms drop=%u stalls=%u err=%u",
-             media::codec_name(video_.info.codec), video_.info.width, video_.info.height,
-             media::codec_name(audio_.info.codec), dsp_bits_.load(std::memory_order_relaxed),
-             static_cast<long long>(position_ms_.load(std::memory_order_relaxed)),
-             static_cast<long long>(duration_ms_.load(std::memory_order_relaxed)),
-             dropped_frames_.load(std::memory_order_relaxed), stalls_.load(std::memory_order_relaxed),
-             errors_.load(std::memory_order_relaxed));
+        const uint32_t drops = dropped_frames_.load(std::memory_order_relaxed);
+        const uint32_t st = stalls_.load(std::memory_order_relaxed);
+        const uint32_t errs = errors_.load(std::memory_order_relaxed);
+        if (drops > 0 || st > 0 || errs > 0) {
+            OLOG("player summary: %s %ux%u + %s (PCM%d) pos=%lld/%lld ms drop=%u stalls=%u err=%u",
+                 media::codec_name(video_.info.codec), video_.info.width, video_.info.height,
+                 media::codec_name(audio_.info.codec), dsp_bits_.load(std::memory_order_relaxed),
+                 static_cast<long long>(position_ms_.load(std::memory_order_relaxed)),
+                 static_cast<long long>(duration_ms_.load(std::memory_order_relaxed)), drops, st, errs);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -205,7 +207,6 @@ bool Player::start() {
             return false;
         }
         live_seq = std::max<int64_t>(0, head - cfg_.live_behind_segments);
-        OLOG("live: head segment %lld, starting at %lld", static_cast<long long>(head), static_cast<long long>(live_seq));
     }
     std::deque<media::Sample> first_samples[2];  // live: first fragment of each source, read up front
     struct OpenResult {
@@ -255,11 +256,6 @@ bool Player::start() {
             std::lock_guard<std::mutex> lock(t.mutex);
             if (t.url == init_url) t.url = http->url();  // keep redirected edge URL unless concurrently refreshed
         }
-        OLOG("%s: %s %s timescale=%u %ux%u fps=%u/%u ch=%u rate=%u codec_data=%zu bytes, media_time=%lld, %zu segments",
-             stream_name(t.type), t.info.container == media::Container::WebM ? "webm" : "mp4",
-             media::codec_name(t.info.codec), t.info.timescale, t.info.width, t.info.height,
-             t.info.fps_num, t.info.fps_den, t.info.channels, t.info.sample_rate, t.info.codec_data.size(),
-             static_cast<long long>(t.info.media_time), t.segments.size());
         results[idx].ok = true;
     };
     if (sources.size() > 1) {
@@ -460,8 +456,8 @@ bool Player::start() {
         }
 
         int rc = api_->open(handle_);
-        OLOG("esp open -> %d", rc);
         if (rc != 0) {
+            OLOG("esp open -> %d", rc);
             error_ = "esplusplayer_open failed: " + std::to_string(rc);
             teardown_esp();
             return false;
@@ -471,19 +467,19 @@ bool Player::start() {
                 esp::AppInfoEx app{const_cast<char*>(cfg_.app_id.c_str()), const_cast<char*>(cfg_.app_version.c_str()),
                                    const_cast<char*>(cfg_.app_type.c_str()), const_cast<char*>(cfg_.app_runtitle.c_str())};
                 rc = api_->set_app_info_ex(handle_, &app);
-                OLOG("esp set_app_info_ex(%s %s %s %s) -> %d", app.id, app.version, app.type, app.runtitle, rc);
+                if (rc != 0) OLOG("esp set_app_info_ex -> %d", rc);
             } else {
                 esp::AppInfo app{const_cast<char*>(cfg_.app_id.c_str()), const_cast<char*>(cfg_.app_version.c_str()),
                                  const_cast<char*>(cfg_.app_type.c_str())};
                 rc = api_->set_app_info(handle_, &app);
-                OLOG("esp set_app_info(%s %s %s) -> %d", app.id, app.version, app.type, rc);
+                if (rc != 0) OLOG("esp set_app_info -> %d", rc);
             }
         }
         if (cfg_.use_display) {
             rc = api_->set_ecore_display(handle_, esp::DISPLAY_OVERLAY, cfg_.window, 0, 0, cfg_.width, cfg_.height);
-            OLOG("esp set_ecore_display(%p, %dx%d) -> %d", cfg_.window, cfg_.width, cfg_.height, rc);
+            if (rc != 0) OLOG("esp set_ecore_display(%dx%d) -> %d", cfg_.width, cfg_.height, rc);
             rc = api_->set_display_mode(handle_, esp::DISPLAY_MODE_LETTER_BOX);
-            OLOG("esp set_display_mode -> %d", rc);
+            if (rc != 0) OLOG("esp set_display_mode -> %d", rc);
         }
 
         if (cfg_.use_audio) {
@@ -491,7 +487,7 @@ bool Player::start() {
                 int s_rc = api_->create_sound_stream_info(0 /* SOUND_STREAM_TYPE_MEDIA */, nullptr, nullptr, &sound_stream_info_);
                 if (s_rc == 0 && sound_stream_info_) {
                     rc = api_->set_sound_stream_info(handle_, sound_stream_info_);
-                    OLOG("esp set_sound_stream_info(media) -> %d", rc);
+                    if (rc != 0) OLOG("esp set_sound_stream_info(media) -> %d", rc);
                 }
             }
             esp::AudioStreamInfo ai{};
@@ -501,8 +497,6 @@ bool Player::start() {
                 ai.sample_rate = static_cast<uint32_t>(audio_dsp_->output_sample_rate());
                 ai.bitrate = ai.sample_rate * ai.channels * static_cast<uint32_t>(pcm_bits / 8) * 8u;
                 rc = api_->set_audio_stream_info(handle_, &ai);
-                OLOG("esp set_audio_stream_info(PCM_S%dLE %u ch %u Hz %u bps) -> %d", pcm_bits, ai.channels,
-                     ai.sample_rate, ai.bitrate, rc);
             } else {
                 if (!audio_.info.codec_data.empty()) {
                     ai.codec_data = reinterpret_cast<char*>(audio_.info.codec_data.data());
@@ -513,8 +507,6 @@ bool Player::start() {
                 ai.channels = audio_.info.channels;
                 ai.sample_rate = audio_.info.sample_rate;
                 rc = api_->set_audio_stream_info(handle_, &ai);
-                OLOG("esp set_audio_stream_info(%s %u ch %u Hz %u bps) -> %d", media::codec_name(audio_.info.codec),
-                     ai.channels, ai.sample_rate, ai.bitrate, rc);
             }
             if (rc != 0) {
                 if (has_fallback) {
@@ -524,6 +516,8 @@ bool Player::start() {
                     teardown_esp();
                     continue;
                 }
+                OLOG("esp set_audio_stream_info(%s %u ch %u Hz) -> %d", media::codec_name(audio_.info.codec),
+                     ai.channels, ai.sample_rate, rc);
                 error_ = std::string("TV refused audio ") + media::codec_name(audio_.info.codec) + " (" + std::to_string(rc) + ")";
                 teardown_esp();
                 return false;
@@ -532,7 +526,7 @@ bool Player::start() {
         if (cfg_.use_video) {
             if (api_->set_video_scan_type) {
                 rc = api_->set_video_scan_type(handle_, esp::VIDEO_SCAN_PROGRESSIVE);
-                OLOG("esp set_video_scan_type(progressive) -> %d", rc);
+                if (rc != 0) OLOG("esp set_video_scan_type(progressive) -> %d", rc);
             }
             esp::VideoStreamInfo vi{};
             if (!video_.info.codec_data.empty()) {
@@ -547,9 +541,9 @@ bool Player::start() {
             vi.framerate_num = video_.info.fps_num > 0 ? video_.info.fps_num : static_cast<uint32_t>(cfg_.fps);
             vi.framerate_den = (video_.info.fps_num > 0 && video_.info.fps_den > 0) ? video_.info.fps_den : 1;
             rc = api_->set_video_stream_info(handle_, &vi);
-            OLOG("esp set_video_stream_info(%s %ux%u max %ux%u @%u/%u) -> %d", media::codec_name(video_.info.codec), vi.width,
-                 vi.height, vi.max_width, vi.max_height, vi.framerate_num, vi.framerate_den, rc);
             if (rc != 0) {
+                OLOG("esp set_video_stream_info(%s %ux%u max %ux%u @%u/%u) -> %d", media::codec_name(video_.info.codec),
+                     vi.width, vi.height, vi.max_width, vi.max_height, vi.framerate_num, vi.framerate_den, rc);
                 error_ = std::string("TV refused ") + media::codec_name(video_.info.codec) + " " +
                          std::to_string(vi.width) + "x" + std::to_string(vi.height) + " (" + std::to_string(rc) + ")";
                 teardown_esp();
@@ -611,11 +605,6 @@ bool Player::start() {
                         color_info_.mastering_metadata.luminance_min = 0.0001;
                     }
                 }
-                OLOG("esp %s colorimetry: matrix=%u prim=%u tc=%u range=%u bits=%u siting=%u,%u max_cll=%u max_fall=%u",
-                     is_hdr ? "HDR" : "SDR", color_info_.matrix_coefficients, color_info_.primaries,
-                     color_info_.transfer_characteristics, color_info_.range, color_info_.bits_per_channel,
-                     color_info_.chroma_siting_horizontal, color_info_.chroma_siting_vertical, color_info_.max_cll,
-                     color_info_.max_fall);
             }
         }
 
@@ -648,7 +637,7 @@ bool Player::start() {
         if (cfg_.start_ms > 0 && !video_.segments.empty()) {
             int64_t target = std::min<int64_t>(cfg_.start_ms, duration_ms_ > 0 ? duration_ms_ - 1000 : cfg_.start_ms);
             rc = api_->seek(handle_, static_cast<uint64_t>(target));
-            OLOG("esp start position %lld ms -> %d", static_cast<long long>(target), rc);
+            if (rc != 0) OLOG("esp start position %lld ms -> %d", static_cast<long long>(target), rc);
             feed_from_ms_ = target;
             position_ms_ = target;
             for (Source& src : sources) {
@@ -684,8 +673,8 @@ bool Player::start() {
         }
 
         rc = api_->prepare_async(handle_);
-        OLOG("esp prepare_async -> %d", rc);
         if (rc != 0) {
+            OLOG("esp prepare_async -> %d", rc);
             running_ = false;
             for (Source& src : sources) stop_track(*src.track);
             teardown_esp();
@@ -806,7 +795,6 @@ std::string Player::fresh_url(Track& t) {
         std::lock_guard<std::mutex> lv(video_.mutex), la(audio_.mutex);
         video_.url = v;
         audio_.url = a;
-        OLOG("refresh: new stream URLs");
     }
     std::lock_guard<std::mutex> lt(t.mutex);
     return t.url;
@@ -846,12 +834,7 @@ void Player::mark_track_fed(Track& t) {
 
 void Player::confirm_active_dsp() {
     if (!audio_dsp_ || dsp_confirmed_.exchange(true)) return;
-    const int bits = audio_dsp_->pcm_bits();
-    g_cached_pcm_bits = bits;
-    OLOG("audio dsp active: %s %dHz -> 48000Hz PCM_S%dLE (atten -%.2fdB%s)",
-         media::codec_name(audio_.info.codec), audio_dsp_->source_sample_rate(), bits,
-         audio_dsp_->attenuation_db(),
-         audio_dsp_->source_sample_rate() != 48000 ? ", 160-tap sinc" : ", 1:1 bypass");
+    g_cached_pcm_bits = audio_dsp_->pcm_bits();
 }
 
 void Player::stop_track(Track& t) {
@@ -888,7 +871,6 @@ bool Player::seek(int64_t ms) {
     // Exact seek: ESPlayer is told the exact target; video is fed from the keyframe segment at or before it
     // (the decoder needs it) and audio from the target. Precision matters for SponsorBlock skips.
     int64_t target = ms;
-    auto t0 = Clock::now();
 
     Track* tracks[] = {&video_, &audio_};
     bool use[] = {cfg_.use_video, cfg_.use_audio};
@@ -949,8 +931,9 @@ bool Player::seek(int64_t ms) {
             t.info, seg);
         start_track(t, reader.release(), http);
     }
-    OLOG("seek %lld -> %lld ms (esp %d), threads restarted in %lld ms", static_cast<long long>(ms),
-         static_cast<long long>(target), rc, static_cast<long long>(ms_since(t0)));
+    if (rc != 0) {
+        OLOG("seek %lld ms failed (esp %d)", static_cast<long long>(target), rc);
+    }
     return rc == 0;
 }
 
@@ -1022,10 +1005,11 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
         fragment.clear();
         if (!reader->read_fragment(fragment)) {
             if (!running_ || !t.active) break;
-            OLOG("%s demux: end at byte %llu/%lld (%s%s%s)", stream_name(t.type),
-                 static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()),
-                 reader->error().empty() ? "eof" : reader->error().c_str(), source->error().empty() ? "" : ", http: ",
-                 source->error().c_str());
+            if (!reader->error().empty() || !source->error().empty()) {
+                OLOG("%s demux error at byte %llu/%lld (%s%s%s)", stream_name(t.type),
+                     static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()),
+                     reader->error().c_str(), source->error().empty() ? "" : ", http: ", source->error().c_str());
+            }
             if (source->refused() && !prepared_.load(std::memory_order_relaxed)) {
                 stream_refused_.store(true, std::memory_order_relaxed);
                 {
@@ -1121,7 +1105,6 @@ void Player::feed_loop(Track& t) {
         t.cv.wait(lock, [&] { return !running_ || !t.active || t.ready_to_feed.load(); });
     }
     if (!running_ || !t.active) return;
-    OLOG("%s feed: start", stream_name(t.type));
     std::vector<audio::PcmFrame> pcm_out;
     uint64_t br_bytes = 0;
     int64_t br_dur_ms = 0;
@@ -1143,7 +1126,6 @@ void Player::feed_loop(Track& t) {
                 }
                 api_->submit_eos_packet(handle_, t.type);
                 mark_track_fed(t);
-                OLOG("%s feed: eos submitted", stream_name(t.type));
                 break;
             }
             const bool was_full = (t.queued_ms >= cfg_.max_queue_ms || t.queued_bytes >= cfg_.max_queue_bytes);
@@ -1231,13 +1213,13 @@ void Player::control_loop() {
         const double init_rate = playback_rate_.load(std::memory_order_relaxed);
         if (rc == 0 && init_rate > 0.0 && init_rate != 1.0) {
             int rate_rc = api_->set_playback_rate(handle_, init_rate, false);
-            OLOG("esp initial set_playback_rate(%.2f) -> %d", init_rate, rate_rc);
+            if (rate_rc != 0) OLOG("esp initial set_playback_rate(%.2f) -> %d", init_rate, rate_rc);
         }
     }
     const auto started_at = Clock::now();
     started_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(started_at.time_since_epoch()).count();
-    OLOG("esp start -> %d", rc);
     if (rc != 0) {
+        OLOG("esp start -> %d", rc);
         error_ = "esp start failed: " + std::to_string(rc);
         start_failed_ = true;
         running_ = false;
@@ -1321,7 +1303,7 @@ void Player::toggle_pause() {
     if (!handle_ || !prepared_) return;
     paused_ = !paused_;
     int rc = paused_ ? api_->pause(handle_) : api_->resume(handle_);
-    OLOG("esp %s -> %d", paused_ ? "pause" : "resume", rc);
+    if (rc != 0) OLOG("esp %s -> %d", paused_ ? "pause" : "resume", rc);
 }
 
 bool Player::set_rate(double rate) {
@@ -1329,7 +1311,7 @@ bool Player::set_rate(double rate) {
     std::lock_guard<std::mutex> lock(ctrl_mutex_);
     if (!handle_ || !prepared_) return true;  // applied by control_loop() once prepared + started
     int rc = api_->set_playback_rate(handle_, rate, false);
-    OLOG("esp set_playback_rate(%.2f) -> %d", rate, rc);
+    if (rc != 0) OLOG("esp set_playback_rate(%.2f) -> %d", rate, rc);
     return rc == 0;
 }
 
@@ -1387,38 +1369,7 @@ void Player::on_error(int err, void* self) {
 void Player::on_buffer_status(esp::StreamType type, esp::BufferStatus status, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    // Underruns are expected while filling up before prepare; only count them during playback.
-    if (status == esp::BUFFER_UNDERRUN && p->prepared_) {
-        Track& t = type == esp::STREAM_VIDEO ? p->video_ : p->audio_;
-        int64_t queued;
-        {
-            std::lock_guard<std::mutex> lock(t.mutex);
-            queued = t.queued_ms;
-            ++t.buffer_wake_seq;
-        }
-        t.cv.notify_all();
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count();
-        int64_t prev_ms = t.last_underrun_log_ms.load(std::memory_order_relaxed);
-        if (now_ms - prev_ms >= 500 &&
-            t.last_underrun_log_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) {
-            const uint32_t sup = t.underrun_suppressed.exchange(0, std::memory_order_relaxed);
-            if (sup > 0) {
-                OLOG("%s buffer underrun: position=%lld submitted=%lld (lead %lld ms) demux queue=%lld ms (+%u suppressed)",
-                     stream_name(type), static_cast<long long>(p->position_ms_.load()),
-                     static_cast<long long>(t.submitted_ms.load()),
-                     static_cast<long long>(t.submitted_ms - p->position_ms_), static_cast<long long>(queued), sup);
-            } else {
-                OLOG("%s buffer underrun: position=%lld submitted=%lld (lead %lld ms) demux queue=%lld ms",
-                     stream_name(type), static_cast<long long>(p->position_ms_.load()),
-                     static_cast<long long>(t.submitted_ms.load()),
-                     static_cast<long long>(t.submitted_ms - p->position_ms_), static_cast<long long>(queued));
-            }
-        } else {
-            t.underrun_suppressed.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else if (status != esp::BUFFER_OVERRUN) {
+    if (status != esp::BUFFER_OVERRUN) {
         Track& t = type == esp::STREAM_VIDEO ? p->video_ : p->audio_;
         {
             std::lock_guard<std::mutex> lock(t.mutex);
@@ -1432,13 +1383,11 @@ void Player::on_eos(void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
     p->eos_ = true;
-    OLOG("esp eos");
 }
 
 void Player::on_ready_to_prepare(esp::StreamType type, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    OLOG("esp ready_to_prepare(%s)", stream_name(type));
     Track& t = (type == esp::STREAM_VIDEO ? p->video_ : p->audio_);
     {
         std::lock_guard<std::mutex> lock(t.mutex);
@@ -1451,7 +1400,7 @@ void Player::on_ready_to_prepare(esp::StreamType type, void* self) {
 void Player::on_prepare_done(bool ok, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    OLOG("esp prepare_done ok=%d", ok ? 1 : 0);
+    if (!ok) OLOG("esp prepare_done ok=0");
     {
         std::lock_guard<std::mutex> lock(p->state_mutex_);
         (ok ? p->prepared_ : p->prepare_failed_) = true;
@@ -1459,10 +1408,9 @@ void Player::on_prepare_done(bool ok, void* self) {
     p->state_cv_.notify_all();
 }
 
-void Player::on_ready_to_seek(esp::StreamType type, uint64_t time_ms, void* self) {
+void Player::on_ready_to_seek(esp::StreamType type, uint64_t, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    OLOG("esp ready_to_seek(%s, %llu)", stream_name(type), static_cast<unsigned long long>(time_ms));
     Track& t = (type == esp::STREAM_VIDEO ? p->video_ : p->audio_);
     {
         std::lock_guard<std::mutex> lock(t.mutex);
@@ -1483,7 +1431,6 @@ void Player::on_seek_done(void* self) {
         }
         t->cv.notify_all();
     }
-    OLOG("esp seek_done");
 }
 
 void Player::on_resource_conflicted(void* self) {

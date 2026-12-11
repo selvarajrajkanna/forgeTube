@@ -458,7 +458,6 @@ bool Decipher::ensure(std::string& error) {
         return true;
     }
 
-    auto t0 = Clock::now();
     const std::string tag(kCacheTag);
     const std::string bc_path = cache_dir.empty() ? "" : (cache_dir + "/player-" + id + tag + ".bc");
     const std::string sts_path = cache_dir.empty() ? "" : (cache_dir + "/player-" + id + tag + ".sts");
@@ -499,7 +498,6 @@ bool Decipher::ensure(std::string& error) {
             n_cache_.clear();
         }
         sts = parse_sts(js.body);
-        OLOG("decipher: player %s (%zu bytes, sts %d), preprocessing...", id.c_str(), js.body.size(), sts);
         std::string preprocessed;
         if (!JsSolver::preprocess(std::move(js.body), preprocessed, error)) return false;
         std::string bytecode;
@@ -523,9 +521,6 @@ bool Decipher::ensure(std::string& error) {
         }
     }
 
-    OLOG("decipher: player %s ready in %lld ms (%s)", id.c_str(),
-         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count()),
-         loaded_bc ? "bytecode cache" : "compiled");
     {
         std::lock_guard<std::mutex> lock(mutex_);
         checked_ = now;

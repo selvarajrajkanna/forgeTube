@@ -152,7 +152,6 @@ bool refresh(std::string& error) {
         s.doc.set_root(s.doc.obj());
     }
     merge_obj(s.doc.doc, yyjson_mut_doc_get_root(s.doc.doc), rroot);
-    OLOG("remote config: updated in memory from %s (version %d)", repo.c_str(), remote_ver);
     return true;
 }
 

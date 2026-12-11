@@ -930,7 +930,6 @@ void seed_visitor_from_response(yyjson_val* root) {
         if (st.web_client_version.empty()) {
             st.web_client_version = cfg::str({"innertube", "search", "clientVersion"});
         }
-        OLOG("yt: visitorData seeded from responseContext (%zu chars)", st.visitor_data.size());
     }
 }
 
@@ -1006,7 +1005,6 @@ bool Client::ensure_visitor(std::string& visitor_out, std::string& version_out, 
         if (vend != std::string::npos && vend > v) web_ver = res.body.substr(v, vend - v);
     }
     if (web_ver.empty()) web_ver = cfg::str({"innertube", "search", "clientVersion"});
-    OLOG("yt: visitorData %zu chars, web client %s", visitor.size(), web_ver.c_str());
 
     lock.lock();
     st.visitor_data = std::move(visitor);
@@ -1077,7 +1075,6 @@ bool Client::try_client(const cfg::ClientConfig& c, const std::string& video_id,
     }
     if ((auth == "always" || (auth == "retry" && prefer_auth)) && !token.empty()) {
         if (player_with(c, video_id, visitor, out, error, token) && !out.formats.empty()) {
-            OLOG("yt: %s played as the signed-in account", video_id.c_str());
             return true;
         }
         if (auth == "always") return false;
@@ -1329,9 +1326,6 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
             }
         }
     }
-    OLOG("yt: '%s' by %s, %llds, %zu formats (%s client%s)", out.title.c_str(), out.author.c_str(),
-         static_cast<long long>(out.length_s), out.formats.size(), def.name.c_str(),
-         failed ? (", " + std::to_string(failed) + " not deciphered").c_str() : "");
     if (out.formats.empty()) {
         if (total_adaptive == 0) {
             error = "no adaptiveFormats in streamingData";
@@ -1366,7 +1360,6 @@ bool Client::search(const std::string& query, const std::string& continuation, F
     }
     out = Feed{};
     collect(doc.root(), out);
-    OLOG("yt: search '%s'%s -> %zu items", query.c_str(), continuation.empty() ? "" : " (next page)", out.items.size());
     return true;
 }
 
@@ -1420,8 +1413,6 @@ bool Client::playlist(const std::string& video_id, const std::string& playlist_i
     size_t first = std::min(after, all.size());
     out.items.assign(all.begin() + static_cast<long>(first),
                      all.begin() + static_cast<long>(std::min(all.size(), first + kWindow)));
-    OLOG("yt: playlist %s '%s' from %s -> %zu next items", playlist_id.c_str(), title.c_str(), video_id.c_str(),
-         out.items.size());
     return true;
 }
 
@@ -1451,8 +1442,6 @@ bool Client::playlist_page(const std::string& playlist_id, const std::string& co
     collect(doc.root(), out);
     for (FeedItem& item : out.items) item.playlist_id = playlist_id;
     if (yyjson_val* meta = yfind(doc.root(), "playlistMetadataRenderer")) title = ystr(meta, "title");
-    OLOG("yt: playlist page %s%s '%s' -> %zu items", playlist_id.c_str(), continuation.empty() ? "" : " (next page)",
-         title.c_str(), out.items.size());
     return true;
 }
 
@@ -1511,8 +1500,6 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
             out.items.erase(std::remove_if(out.items.begin(), out.items.end(),
                                            [&](const FeedItem& i) { return i.video_id == video_id; }),
                             out.items.end());
-            OLOG("yt: related %s (account%s) -> %zu items", video_id.c_str(),
-                 continuation.empty() ? "" : ", cont", out.items.size());
             if (!out.items.empty() || !continuation.empty()) return true;
         } else {
             error = tv ? http_error("tv next", *tv) : "tv next: failed";
@@ -1548,7 +1535,6 @@ bool Client::related(const std::string& video_id, const std::string& continuatio
     out.items.erase(std::remove_if(out.items.begin(), out.items.end(),
                                    [&](const FeedItem& i) { return i.video_id == video_id; }),
                     out.items.end());
-    OLOG("yt: related %s%s -> %zu items", video_id.c_str(), continuation.empty() ? "" : " (cont)", out.items.size());
     return true;
 }
 
@@ -1867,8 +1853,6 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
             OLOG("yt: details %s: account state %s", video_id.c_str(), tv ? http_error("tv next", *tv).c_str() : "failed");
         }
     }
-    OLOG("yt: details %s: '%s' %s, %s, likes %s, subscribed %d", video_id.c_str(), out.channel.c_str(),
-         out.subscribers.c_str(), out.date.c_str(), out.like_count.c_str(), out.subscribed);
     return true;
 }
 
@@ -1918,8 +1902,6 @@ bool Client::channel(const std::string& channel_id, const std::string& continuat
         }
         if (item.channel.empty()) item.channel = header.title;
     }
-    OLOG("yt: channel %s%s -> %zu items", channel_id.c_str(), continuation.empty() ? "" : " (next page)",
-         out.items.size());
     return true;
 }
 
@@ -2217,7 +2199,6 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
                 cached_comments_at_ = std::chrono::steady_clock::now();
             } else {
                 out.disabled = true;  // turned off, or a live chat instead
-                OLOG("yt: comments %s: none (disabled)", video_id.c_str());
                 return true;
             }
         }
@@ -2258,9 +2239,6 @@ bool Client::comments(const std::string& video_id, const std::string& continuati
     doc.reset();  // release WEB comments arena before parsing TV votes arena
     if (out.create_params.empty()) out.create_params = create_params(video_id, "");
     if (!access_token.empty() && !out.items.empty()) apply_votes(votes_res, out);
-    OLOG("yt: comments %s%s -> %zu items, count '%s', next %s, post %s", video_id.c_str(),
-         continuation.empty() ? "" : " (continuation)", out.items.size(), out.count.c_str(),
-         out.continuation.empty() ? "no" : "yes", out.create_params.empty() ? "no" : "yes");
     return true;
 }
 
@@ -2300,8 +2278,6 @@ bool Client::browse(const std::string& browse_id, const std::string& continuatio
         collect(doc.root(), out, browse_id == "FEsubscriptions" && continuation.empty() ? &picked : nullptr);
         out.highlights = std::move(picked.items);
     }
-    OLOG("yt: browse %s%s -> %zu items, %zu highlights, %zu shelves", browse_id.c_str(),
-         continuation.empty() ? "" : " (next page)", out.items.size(), out.highlights.size(), out.shelves.size());
     return true;
 }
 
@@ -2551,7 +2527,6 @@ bool fetch_captions(const std::string& url, const std::string& translate_to, std
             out[i].end_ms = out[i].start_ms + 3000;
         }
     }
-    OLOG("yt: captions %s -> %zu cues", translate_to.empty() ? "" : ("-> " + translate_to).c_str(), out.size());
     return true;
 }
 
@@ -2566,7 +2541,6 @@ bool set_subscribed(const std::string& channel_id, bool subscribe, const std::st
         error = http_error(endpoint.c_str(), res);
         return false;
     }
-    OLOG("yt: %s %s ok", endpoint.c_str(), channel_id.c_str());
     return true;
 }
 
@@ -2596,7 +2570,6 @@ bool create_comment_request(const char* endpoint,
         return false;
     }
     if (!page.items.empty()) out = page.items.front();
-    OLOG("yt: %s ok (%s, status '%s')", endpoint, page.items.empty() ? "not returned" : out.id.c_str(), status.c_str());
     return true;
 }
 
@@ -2649,7 +2622,6 @@ bool comment_action(const std::string& video_id, const std::string& comment_id, 
         OLOG("yt: %s %s", error.c_str(), body_preview.c_str());
         return false;
     }
-    OLOG("yt: comment %s %s ok", action.c_str(), comment_id.c_str());
     return true;
 }
 

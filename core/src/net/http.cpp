@@ -98,20 +98,13 @@ public:
         std::string formatted = format_tls_status(ciphersuite);
         if (formatted.empty()) return;
         const bool is_media = host.find("googlevideo") != std::string::npos;
-        bool log_change = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (is_media) {
-                if (media_ != formatted) {
-                    media_ = formatted;
-                    log_change = true;
-                }
+                media_ = formatted;
             } else {
                 fallback_ = formatted;
             }
-        }
-        if (log_change) {
-            OLOG("tls: media %s -> %s (%s)", host.c_str(), formatted.c_str(), ciphersuite ? ciphersuite : "-");
         }
     }
 
@@ -1417,7 +1410,6 @@ bool RangeReader::open_next() {
             conn_.close();
             return false;
         }
-        OLOG("range: http %d -> %.60s...", status, location.c_str());
         url_ = req.url = location;
     }
     if (status == 206) {
@@ -1524,7 +1516,6 @@ size_t RangeReader::read(void* dst, size_t n) {
             continue;
         }
         if (failures_ > 0) {
-            OLOG("range: recovered at byte %llu after %d retries", static_cast<unsigned long long>(pos_), failures_);
             failures_ = 0;
             refusals_ = 0;
             refusal_elapsed_ms_ = 0;
@@ -1678,7 +1669,9 @@ size_t LiveReader::read(void* dst, size_t n) {
         if (!open_ && !open_segment()) {
             // ~8 s per 404: give up after ~1 min without a new segment (broadcast over), ~3 min of network errors.
             if (!retry(last_status_ == 404 ? 7 : 40)) {
-                OLOG("live: stream ends at segment %lld (%s)", static_cast<long long>(seq_), error_.c_str());
+                if (last_status_ != 404) {
+                    OLOG("live: stream aborted at segment %lld (%s)", static_cast<long long>(seq_), error_.c_str());
+                }
                 eof_ = true;
             }
             continue;
@@ -1697,9 +1690,8 @@ size_t LiveReader::read(void* dst, size_t n) {
             continue;
         }
         if (failures_ > 0) {
-            if (failures_ > 2) {
-                OLOG("live: recovered at segment %lld after %d retries", static_cast<long long>(seq_), failures_);
-                if (hooks_.on_recovering) hooks_.on_recovering(false);
+            if (failures_ > 2 && hooks_.on_recovering) {
+                hooks_.on_recovering(false);
             }
             failures_ = 0;
         }

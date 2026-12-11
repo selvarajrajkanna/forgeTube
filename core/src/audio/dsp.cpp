@@ -609,7 +609,6 @@ public:
         blend_ = 0.0f;
         mode12_blend_ = 0.0f;
         idle_probe_count_ = 0;
-        logged_state_ = -1;
         reset_buffers();
     }
 
@@ -1274,13 +1273,6 @@ private:
                 blend_ += (want_ext ? (slow_idle ? 0.048f : (idle_bypass ? 0.012f : 0.003f)) : -0.002f);
                 blend_ = std::clamp(blend_, 0.0f, 1.0f);
 
-                const int cur_mode = active_mode();
-                if (cur_mode > 0 && logged_state_ != cur_mode) {
-                    logged_state_ = cur_mode;
-                    OLOG("audio dsp: HF extension active (%s)",
-                         cur_mode == 2 ? "12kHz SWB -> 20kHz" : "16kHz brickwall -> 20kHz");
-                }
-
                 const float eff_gain = blend_ * sib_duck_;
                 if (eff_gain > 1e-4f) {
                     const float w12 = mode12_blend_;
@@ -1507,7 +1499,6 @@ private:
     float tonal_guard_ = 1.0f;
     float src_pwr_ema_ = 0.0f;
     float trans_boost_ = 1.0f;
-    int logged_state_ = -1;
 };
 
 // ITU-R BS.775-3 float32 multi-channel -> stereo downmix (LFE omitted per Recommendation Annex 1).
@@ -2305,7 +2296,6 @@ bool Pipeline::init(const media::TrackInfo& track, bool has_loudness_db, double 
             if (gain_q8 != 0) {
                 opus_multistream_decoder_ctl(impl_->opus_ms, OPUS_SET_GAIN(static_cast<opus_int32>(gain_q8)));
             }
-            OLOG("audio dsp: Opus %dch multistream active (NEON BS.775 -> stereo)", ch);
         }
         impl_->opus_buf.resize(static_cast<size_t>(5760) * static_cast<size_t>(ch));
         impl_->resampler.configure(kTargetRate);

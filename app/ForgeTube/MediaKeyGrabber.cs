@@ -105,7 +105,6 @@ namespace ForgeTube
                     if (success)
                     {
                         grabbedKeyNames.Add(keyName);
-                        Tizen.Log.Info("forgetube", $"media key grab: {keyName}");
                     }
                     else
                     {

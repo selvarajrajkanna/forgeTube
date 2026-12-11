@@ -438,7 +438,6 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
-            long applyT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             ClearPlaceholders();
             if (!fresh)
             {
@@ -454,8 +453,6 @@ namespace ForgeTube.Ui
             continuation = page.Continuation;
             status.Text = Count == 0 ? T("No videos") : "";
             AfterChange();
-            double applyMs = (System.Diagnostics.Stopwatch.GetTimestamp() - applyT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            UiDiag.RecordSpan("FeedGrid.OnPage", applyMs);
             MaybePrefetch();
         }
 

@@ -68,7 +68,6 @@ bool sponsor_segments(const std::string& video_id, std::vector<SkipSegment>& out
             out.push_back({yjson::get_str(seg, "category"), yyjson_get_num(r0), yyjson_get_num(r1)});
         }
     }
-    OLOG("sponsorblock %s: %zu segments", video_id.c_str(), out.size());
     return true;
 }
 

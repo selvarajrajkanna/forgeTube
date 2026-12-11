@@ -31,7 +31,6 @@ namespace ForgeTube.Ui
         // recovered: an error caught by UiGuard, the app keeps running behind this screen.
         public ReportScreen(App app, string crash, bool fatal, bool recovered = false) : base(app)
         {
-            UiDiag.FlushSummary("report");
             this.crash = crash;
             this.fatal = fatal;
             Root.BackgroundColor = Theme.Background;

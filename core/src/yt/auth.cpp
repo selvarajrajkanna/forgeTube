@@ -154,7 +154,6 @@ void Auth::load_active_token_locked() {
     if (now > 1700000000LL && rem > 60 && rem <= 7200) {
         access_token_ = a->access_token;
         access_expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(rem);
-        OLOG("auth: reusing cached access token (%lld s left)", static_cast<long long>(rem));
     }
 }
 
@@ -167,7 +166,6 @@ void Auth::init(const std::string& store_path) {
     access_token_.clear();
     access_expires_at_ = {};
     load_store_locked();
-    OLOG("auth: %zu account(s) loaded", accounts_.size());
 }
 
 Account* Auth::active_locked() {
@@ -302,9 +300,7 @@ bool Auth::ensure_identity(std::string& id_out, std::string& secret_out) {
         net::CancelScope shared_scope(nullptr);
         scraped_ok = scrape_identity(scraped_id, scraped_secret, scrape_error);
     }
-    if (scraped_ok) {
-        OLOG("auth: TV client id from bundle");
-    } else {
+    if (!scraped_ok) {
         OLOG("auth: %s, using fallback client id", scrape_error.c_str());
         scraped_id = fallback_id();
         scraped_secret = fallback_secret();
@@ -339,7 +335,6 @@ bool Auth::begin(DeviceCode& out, std::string& error) {
     out.verification_url = yjson::get_str(j, "verification_url", "https://www.google.com/device");
     out.interval_s = yjson::get_int(j, "interval", 5);
     out.expires_in_s = yjson::get_int(j, "expires_in", 1800);
-    OLOG("auth: device code issued");  // not the code itself: logs end up in public bug reports
     return true;
 }
 
@@ -369,7 +364,6 @@ PollResult Auth::poll(const DeviceCode& code, std::string& error) {
         access_token_ = acc.access_token;
         access_expires_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(ttl);
         save_locked();
-        OLOG("auth: signed in (%zu account(s))", accounts_.size());
         return PollResult::Done;
     }
     std::string e = yjson::get_str(j, "error");
@@ -489,7 +483,6 @@ void Auth::sign_out() {
     active_id_ = accounts_.empty() ? std::string() : accounts_.front().id;
     load_active_token_locked();
     save_locked();
-    OLOG("auth: signed out (%zu account(s) left)", accounts_.size());
 }
 
 std::vector<Account> Auth::accounts() {
@@ -509,7 +502,6 @@ bool Auth::switch_to(const std::string& id) {
             active_id_ = id;
             load_active_token_locked();
             save_locked();
-            OLOG("auth: switched account");
             return true;
         }
     }

@@ -273,7 +273,6 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
-            long applyT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             ClearPlaceholders();
             List<FeedRow> reuse = null;
             if (!fresh)
@@ -298,8 +297,6 @@ namespace ForgeTube.Ui
             focus = Math.Min(focus, Math.Max(0, rows.Count - 1));
             status.Text = rows.Count == 0 ? T("No videos") : "";
             AfterChange();
-            double applyMs = (System.Diagnostics.Stopwatch.GetTimestamp() - applyT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            UiDiag.RecordSpan("ShelfList.OnPage", applyMs);
             MaybePrefetch();
         }
 
