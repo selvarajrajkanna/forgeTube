@@ -395,9 +395,10 @@ void omega_ui_probe(void) {
                  i, o.name, o.x, o.y, o.phys_w, o.phys_h, o.scale, o.transform,
                  o.make.empty() ? "-" : o.make.c_str(), o.model.empty() ? "-" : o.model.c_str());
             for (const auto& m : o.modes) {
-                OLOG("ui probe: wl_output#%zu mode=%dx%d refresh=%.2fHz (%dmHz) flags=0x%x%s%s", i, m.w, m.h,
-                     m.refresh_mhz / 1000.0, m.refresh_mhz, m.flags, (m.flags & 1u) ? " current" : "",
-                     (m.flags & 2u) ? " preferred" : "");
+                const double hz = (m.refresh_mhz > 0 && m.refresh_mhz < 1000) ? static_cast<double>(m.refresh_mhz)
+                                                                              : (m.refresh_mhz / 1000.0);
+                OLOG("ui probe: wl_output#%zu mode=%dx%d refresh=%.2fHz (raw=%d) flags=0x%x%s%s", i, m.w, m.h, hz,
+                     m.refresh_mhz, m.flags, (m.flags & 1u) ? " current" : "", (m.flags & 2u) ? " preferred" : "");
             }
             if (o.proxy) wl_proxy_destroy(o.proxy);
         }

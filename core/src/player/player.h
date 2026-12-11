@@ -109,6 +109,8 @@ private:
         std::vector<media::Segment> segments;
         std::shared_ptr<media::SamplePool> pool;
         std::atomic<int64_t> submitted_ms{0};
+        std::atomic<int64_t> last_underrun_log_ms{0};
+        std::atomic<uint32_t> underrun_suppressed{0};
         std::mutex source_mu;
         net::StreamSource* active_source = nullptr;  // owned by demux_loop; guarded by source_mu
         std::thread demux_thread, feed_thread;

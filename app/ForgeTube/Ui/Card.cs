@@ -18,8 +18,9 @@ namespace ForgeTube.Ui
         public bool Shown { get; private set; } = true;   // managed mirror of Visibility (rows show / hide far cards)
 
         private readonly int width, thumbH;
-        private static readonly Shadow FocusShadow = new Shadow(24f, new Color(0f, 0f, 0f, 0.7f), new Vector2(0f, 8f));
+        private static readonly Color FocusBackColor = new Color(0f, 0f, 0f, 0.55f);
         private static readonly Color BadgeBg = new Color(0f, 0f, 0f, 0.82f);
+        private readonly View focusBack;
         private readonly ImageView thumb;
         private readonly ImageView info;
         private readonly View infoTopPatch;
@@ -35,10 +36,18 @@ namespace ForgeTube.Ui
             Item = item;
             this.width = width;
             thumbH = Theme.ThumbHeight(width);
-            Size = new Size(width, Theme.CardHeight(width));
+            int cardH = Theme.CardHeight(width);
+            Size = new Size(width, cardH);
             // Scale around the centre so neighbours are overlapped evenly.
             PivotPoint = Tizen.NUI.PivotPoint.Center;
             PositionUsesPivotPoint = false;  // positions stay top-left based
+
+            // Pre-allocated non-blurred drop backing: avoids creating/destroying a 24px Gaussian BoxShadow
+            // shader on every D-pad focus change under Tizen's global 4x MSAA.
+            focusBack = Widgets.Rounded(FocusBackColor, width + 4, cardH + 2, Theme.CardRadius + 2);
+            focusBack.Position = new Position(-2, 5);
+            focusBack.Hide();
+            Add(focusBack);
 
             // Native Tizen 10 GPU-rounded placeholder surface while the thumbnail is deferred or loading.
             thumb = new ImageView { Size = new Size(width, thumbH + Theme.CardRadius), BackgroundColor = Theme.Surface };
@@ -244,7 +253,7 @@ namespace ForgeTube.Ui
             }
             this.focused = focused;
             ApplyFocusColors();
-            BoxShadow = focused ? FocusShadow : null;
+            Widgets.SetVisible(focusBack, focused);
             if (zoom == null)
             {
                 zoom = new Animation(140);

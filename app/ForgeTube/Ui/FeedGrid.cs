@@ -270,6 +270,8 @@ namespace ForgeTube.Ui
         }
 
         // New items in place of the current ones, keeping active cards of videos still in the visible window.
+        // Only the immediately visible rows are instantiated synchronously; off-screen lookahead rows are
+        // materialized incrementally by BuildNext() inside UiWork so feed arrival never stalls the UI thread.
         private void ReplaceItems(List<VideoItem> newItems)
         {
             Dictionary<string, Card> old = Card.IndexById(activeCards.Values);
@@ -278,8 +280,8 @@ namespace ForgeTube.Ui
             items.AddRange(newItems);
             focus = Math.Min(focus, Math.Max(0, items.Count - 1));
             int focusRow = inHighlights ? 0 : focus / Columns;
-            int minIdx = Math.Max(0, (focusRow - RowsBefore) * Columns);
-            int maxIdx = Math.Min(items.Count - 1, (focusRow + RowsAfter + 1) * Columns - 1);
+            int minIdx = Math.Max(0, (focusRow - 1) * Columns);
+            int maxIdx = Math.Min(items.Count - 1, (focusRow + 2) * Columns - 1);
             for (int i = minIdx; i <= maxIdx; i++)
             {
                 Card card = Card.Take(old, items[i]) ?? TakeFromPoolOrNew(items[i]);
@@ -343,7 +345,8 @@ namespace ForgeTube.Ui
             return card;
         }
 
-        // Ensures active cards exist for the visible window around the focus.
+        // Ensures active cards exist for the immediately visible rows around the focus;
+        // outer pre-buffer rows (RowsBefore..RowsAfter) are materialized lazily in BuildNext().
         private void EnsureCards()
         {
             if (items.Count == 0)
@@ -351,8 +354,8 @@ namespace ForgeTube.Ui
                 return;
             }
             int focusRow = inHighlights ? 0 : focus / Columns;
-            int minIdx = Math.Max(0, (focusRow - RowsBefore) * Columns);
-            int maxIdx = Math.Min(items.Count - 1, (focusRow + RowsAfter + 1) * Columns - 1);
+            int minIdx = Math.Max(0, (focusRow - 1) * Columns);
+            int maxIdx = Math.Min(items.Count - 1, (focusRow + 2) * Columns - 1);
             for (int i = minIdx; i <= maxIdx; i++)
             {
                 AcquireCard(i);
@@ -403,6 +406,7 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
+            long applyT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             ClearPlaceholders();
             if (!fresh)
             {
@@ -418,6 +422,8 @@ namespace ForgeTube.Ui
             continuation = page.Continuation;
             status.Text = Count == 0 ? T("No videos") : "";
             AfterChange();
+            double applyMs = (System.Diagnostics.Stopwatch.GetTimestamp() - applyT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            UiDiag.RecordSpan("FeedGrid.OnPage", applyMs);
             MaybePrefetch();
         }
 
@@ -655,7 +661,12 @@ namespace ForgeTube.Ui
                 int row = focusRow + d;
                 for (int i = Math.Max(0, row * Columns); row >= 0 && i < Math.Min(items.Count, (row + 1) * Columns); i++)
                 {
-                    if (activeCards.TryGetValue(i, out Card c) && !c.Filled)
+                    if (!activeCards.TryGetValue(i, out Card c))
+                    {
+                        c = AcquireCard(i);
+                        c.SetShown(NearFocus(row));
+                    }
+                    if (!c.Filled)
                     {
                         c.Fill();
                         return true;

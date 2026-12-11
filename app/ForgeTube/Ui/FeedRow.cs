@@ -128,8 +128,8 @@ namespace ForgeTube.Ui
             items.Clear();
             items.AddRange(newItems);
             FocusIndex = Math.Min(FocusIndex, Math.Max(0, items.Count - 1));
-            int winStart = Math.Max(0, FocusIndex - 2);
-            int winEnd = Math.Min(items.Count - 1, FocusIndex + VisibleAhead + 1);
+            int winStart = Math.Max(0, FocusIndex - 1);
+            int winEnd = Math.Min(items.Count - 1, FocusIndex + 3);
             for (int i = winStart; i <= winEnd; i++)
             {
                 Card card = Card.Take(old, items[i]);
@@ -342,16 +342,15 @@ namespace ForgeTube.Ui
             }
             int showMin = Math.Max(0, FocusIndex - 2);
             int showMax = Math.Min(items.Count - 1, FocusIndex + VisibleAhead + 1);
-            for (int i = showMin; i <= showMax; i++)
+            int immMin = Math.Max(0, FocusIndex - 1);
+            int immMax = Math.Min(items.Count - 1, FocusIndex + 3);
+            for (int i = immMin; i <= immMax; i++)
             {
                 AcquireCard(i).SetShown(true);
             }
             foreach (KeyValuePair<int, Card> kv in activeCards)
             {
-                if (kv.Key < showMin || kv.Key > showMax)
-                {
-                    kv.Value.SetShown(false);
-                }
+                kv.Value.SetShown(kv.Key >= showMin && kv.Key <= showMax);
             }
             if (focused && activeCards.TryGetValue(FocusIndex, out Card fc))
             {
@@ -363,8 +362,8 @@ namespace ForgeTube.Ui
             }
         }
 
-        // Fills one card on screen or next to it, the focused one first, then rightwards (where the user goes),
-        // then the one on the left. Returns false when there is none left to fill.
+        // Materializes and fills one card on screen or next to it, the focused one first, then rightwards
+        // (where the user goes), then the one on the left. Returns false when nothing is left.
         public bool BuildNext()
         {
             if (Disposed || !Shown)
@@ -374,16 +373,30 @@ namespace ForgeTube.Ui
             int last = Math.Min(items.Count - 1, FocusIndex + VisibleAhead);
             for (int i = FocusIndex; i <= last; i++)
             {
-                if (activeCards.TryGetValue(i, out Card c) && !c.Filled)
+                if (!activeCards.TryGetValue(i, out Card c))
+                {
+                    c = AcquireCard(i);
+                    c.SetShown(true);
+                }
+                if (!c.Filled)
                 {
                     c.Fill();
                     return true;
                 }
             }
-            if (FocusIndex > 0 && activeCards.TryGetValue(FocusIndex - 1, out Card left) && !left.Filled)
+            if (FocusIndex > 0)
             {
-                left.Fill();
-                return true;
+                int leftIdx = FocusIndex - 1;
+                if (!activeCards.TryGetValue(leftIdx, out Card left))
+                {
+                    left = AcquireCard(leftIdx);
+                    left.SetShown(true);
+                }
+                if (!left.Filled)
+                {
+                    left.Fill();
+                    return true;
+                }
             }
             return false;
         }

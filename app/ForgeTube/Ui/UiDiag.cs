@@ -53,6 +53,9 @@ namespace ForgeTube.Ui
         private static long lastSummaryMs;
         private static int baseGc0, baseGc1, baseGc2;
         private static double baseGcPauseMs;
+        private static double maxSpanMs;
+        private static string maxSpanTag = "-";
+        private static long lastSlowSpanLogMs = -500;
         private static string lastIdleProbe = "-";
         private static string lastScrollProbe = "-";
 
@@ -401,21 +404,21 @@ namespace ForgeTube.Ui
                 probeStartTicks = Stopwatch.GetTimestamp();
                 probeLastTicks = 0;
 
-                // Tiny 1x1 near-transparent view with a 1.2s continuous animation keeps DALi's render thread
-                // presenting frames at native compositor VSync without visibly altering the screen.
+                // Tiny 1x1 near-invisible pixel moving across X=0..240 over 1.2s forces a genuine 1x1 dirty rect
+                // every VSync so DALI_DISABLE_PARTIAL_UPDATE=0 renders and presents every frame.
                 probeView = new View
                 {
                     Size = new Size(1, 1),
                     Position = new Position(0, 0),
-                    BackgroundColor = new Color(0f, 0f, 0f, 0.01f),
-                    Opacity = 0.01f,
+                    BackgroundColor = new Color(1f, 1f, 1f, 0.05f),
+                    Opacity = 0.05f,
                 };
                 attachedWindow.Add(probeView);
 
                 ArmProbeCallback();
 
                 probeAnim = new Animation(ProbeDurationMs);
-                probeAnim.AnimateTo(probeView, "Opacity", 0.02f);
+                probeAnim.AnimateTo(probeView, "PositionX", 240f);
                 probeAnim.Finished += (s, e) => UiGuard.Run("UiDiag.probeEnd", FinishRenderProbe);
                 probeAnim.Play();
             }
@@ -484,7 +487,7 @@ namespace ForgeTube.Ui
                 double hz = sum > 0 ? (n * 1000.0 / sum) : 0.0;
                 result = string.Format(
                     CultureInfo.InvariantCulture,
-                    "frames={0} hz={1:0.0} dt_ms={2:0.1}/{3:0.1}/{4:0.1}/{5:0.1} over10ms={6} over20ms={7} dur={8:0}ms",
+                    "frames={0} hz={1:0.0} dt_ms={2:0.0}/{3:0.0}/{4:0.0}/{5:0.0} over10ms={6} over20ms={7} dur={8:0}ms",
                     n, hz, min, p50, p95, max, over10, over20, totalMs);
             }
             else
@@ -534,7 +537,7 @@ namespace ForgeTube.Ui
             {
                 lastSlowKeyLogMs = now;
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui slow key: screen={0} key={1} ms={2:0.1} gc=+{3}/+{4}/+{5}",
+                    "nui slow key: screen={0} key={1} ms={2:0.0} gc=+{3}/+{4}/+{5}",
                     screen, key, elapsedMs, dGc0, dGc1, dGc2));
             }
 
@@ -571,17 +574,33 @@ namespace ForgeTube.Ui
             {
                 lastSlowWorkLogMs = now;
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui slow tick: work={0:0.1}ms gap={1:0.1}ms units={2} moving={3}",
+                    "nui slow tick: work={0:0.0}ms gap={1:0.0}ms units={2} moving={3}",
                     workMs, tickGapMs, units, moving ? 1 : 0));
             }
 
             MaybePeriodicSummary(now);
         }
 
+        public static void RecordSpan(string tag, double elapsedMs)
+        {
+            if (elapsedMs > maxSpanMs)
+            {
+                maxSpanMs = elapsedMs;
+                maxSpanTag = tag;
+            }
+            long now = Clock.ElapsedMilliseconds;
+            if (elapsedMs >= 12.0 && now - lastSlowSpanLogMs >= 500)
+            {
+                lastSlowSpanLogMs = now;
+                Log(string.Format(CultureInfo.InvariantCulture,
+                    "nui span: {0} ms={1:0.0}", tag, elapsedMs));
+            }
+        }
+
         public static void RecordNav(string op, string screen, double elapsedMs, int dGc0, int dGc1, int dGc2)
         {
             Log(string.Format(CultureInfo.InvariantCulture,
-                "nui nav: op={0} screen={1} ms={2:0.1} gc=+{3}/+{4}/+{5}",
+                "nui nav: op={0} screen={1} ms={2:0.0} gc=+{3}/+{4}/+{5}",
                 op, screen, elapsedMs, dGc0, dGc1, dGc2));
         }
 
@@ -609,8 +628,8 @@ namespace ForgeTube.Ui
                 try { wsMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0); } catch (Exception) { }
 
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui summary ({0}): keys={1} slow8={2} slow16={3} maxKey={4:0.1}ms({5}) workTicks={6} units={7} workOver12={8} gapOver35={9} maxWork={10:0.1}ms maxGap={11:0.1}ms gc=+{12}/+{13}/+{14} gcPause=+{15:0.1}ms heap={16:0.1}MB ws={17:0.1}MB",
-                    reason, keyCount, slowKey8Count, slowKey16Count, maxKeyMs, maxKeyDesc,
+                    "nui summary ({0}): keys={1} slow8={2} slow16={3} maxKey={4:0.0}ms({5}) maxSpan={6:0.0}ms({7}) workTicks={8} units={9} workOver12={10} gapOver35={11} maxWork={12:0.0}ms maxGap={13:0.0}ms gc=+{14}/+{15}/+{16} gcPause=+{17:0.0}ms heap={18:0.0}MB ws={19:0.0}MB",
+                    reason, keyCount, slowKey8Count, slowKey16Count, maxKeyMs, maxKeyDesc, maxSpanMs, maxSpanTag,
                     workTicks, workUnits, workOver12Count, workGapOver35Count, maxWorkMs, maxWorkGapMs,
                     g0 - baseGc0, g1 - baseGc1, g2 - baseGc2, pauseMs - baseGcPauseMs, heapMb, wsMb));
                 if (reason == "report")
@@ -623,6 +642,8 @@ namespace ForgeTube.Ui
                 keyCount = slowKey8Count = slowKey16Count = 0;
                 maxKeyMs = 0;
                 maxKeyDesc = "-";
+                maxSpanMs = 0;
+                maxSpanTag = "-";
                 workTicks = workUnits = workOver12Count = workGapOver35Count = 0;
                 maxWorkMs = maxWorkGapMs = 0;
                 baseGc0 = g0;

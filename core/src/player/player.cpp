@@ -1397,9 +1397,27 @@ void Player::on_buffer_status(esp::StreamType type, esp::BufferStatus status, vo
             ++t.buffer_wake_seq;
         }
         t.cv.notify_all();
-        OLOG("%s buffer underrun: position=%lld submitted=%lld (lead %lld ms) demux queue=%lld ms", stream_name(type),
-             static_cast<long long>(p->position_ms_.load()), static_cast<long long>(t.submitted_ms.load()),
-             static_cast<long long>(t.submitted_ms - p->position_ms_), static_cast<long long>(queued));
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        int64_t prev_ms = t.last_underrun_log_ms.load(std::memory_order_relaxed);
+        if (now_ms - prev_ms >= 500 &&
+            t.last_underrun_log_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) {
+            const uint32_t sup = t.underrun_suppressed.exchange(0, std::memory_order_relaxed);
+            if (sup > 0) {
+                OLOG("%s buffer underrun: position=%lld submitted=%lld (lead %lld ms) demux queue=%lld ms (+%u suppressed)",
+                     stream_name(type), static_cast<long long>(p->position_ms_.load()),
+                     static_cast<long long>(t.submitted_ms.load()),
+                     static_cast<long long>(t.submitted_ms - p->position_ms_), static_cast<long long>(queued), sup);
+            } else {
+                OLOG("%s buffer underrun: position=%lld submitted=%lld (lead %lld ms) demux queue=%lld ms",
+                     stream_name(type), static_cast<long long>(p->position_ms_.load()),
+                     static_cast<long long>(t.submitted_ms.load()),
+                     static_cast<long long>(t.submitted_ms - p->position_ms_), static_cast<long long>(queued));
+            }
+        } else {
+            t.underrun_suppressed.fetch_add(1, std::memory_order_relaxed);
+        }
     } else if (status != esp::BUFFER_OVERRUN) {
         Track& t = type == esp::STREAM_VIDEO ? p->video_ : p->audio_;
         {

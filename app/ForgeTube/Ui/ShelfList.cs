@@ -30,6 +30,7 @@ namespace ForgeTube.Ui
         private readonly View content;
         private readonly TextLabel status;
         private readonly List<FeedRow> rows = new List<FeedRow>();
+        private readonly Queue<Shelf> pendingShelves = new Queue<Shelf>();
         private View placeholderView;
         private Func<string, Task<FeedPage>> loader;
         private string continuation = "";
@@ -173,6 +174,7 @@ namespace ForgeTube.Ui
 
         private void Clear()
         {
+            pendingShelves.Clear();
             ClearPlaceholders();
             foreach (FeedRow r in rows)
             {
@@ -182,31 +184,47 @@ namespace ForgeTube.Ui
             rows.Clear();
         }
 
+        private void MaterializeShelf(Shelf s, List<FeedRow> reuse = null)
+        {
+            string title = s.Title.Length > 0 ? s.Title : T("Recommended");
+            int i = rows.Count;
+            FeedRow row = reuse != null && i < reuse.Count && reuse[i]?.Title == title ? reuse[i] : null;
+            if (row != null)
+            {
+                reuse[i] = null;
+            }
+            else
+            {
+                // Items beyond the shelf's first ones: the same browse call with the row's continuation.
+                row = new FeedRow(title, c => YouTube.Browse("", c, ScopeProvider?.Invoke()), width,
+                                  Theme.CardWidth, leftInset, Theme.RowHeight, Theme.CardGap)
+                {
+                    Position = new Position(0, RowTop(i)),
+                    RequestWork = () => UiWork.Request(pump),
+                };
+                content.Add(row);
+            }
+            rows.Add(row);
+            row.Seed(s.Items, s.Continuation);
+        }
+
         // `reuse`: rows shown from the cache, recycled when the shelf at the same place has the same title.
+        // Off-screen shelves beyond the visible viewport are queued and materialized 1 per UiWork tick.
         private void AddShelves(List<Shelf> shelves, List<FeedRow> reuse = null)
         {
             foreach (Shelf s in shelves)
             {
-                string title = s.Title.Length > 0 ? s.Title : T("Recommended");
                 int i = rows.Count;
-                FeedRow row = reuse != null && i < reuse.Count && reuse[i]?.Title == title ? reuse[i] : null;
-                if (row != null)
+                string title = s.Title.Length > 0 ? s.Title : T("Recommended");
+                bool hasReuse = reuse != null && i < reuse.Count && reuse[i]?.Title == title;
+                if (hasReuse || (pendingShelves.Count == 0 && i <= focus + 2))
                 {
-                    reuse[i] = null;
+                    MaterializeShelf(s, reuse);
                 }
                 else
                 {
-                    // Items beyond the shelf's first ones: the same browse call with the row's continuation.
-                    row = new FeedRow(title, c => YouTube.Browse("", c, ScopeProvider?.Invoke()), width,
-                                      Theme.CardWidth, leftInset, Theme.RowHeight, Theme.CardGap)
-                    {
-                        Position = new Position(0, RowTop(i)),
-                        RequestWork = () => UiWork.Request(pump),
-                    };
-                    content.Add(row);
+                    pendingShelves.Enqueue(s);
                 }
-                rows.Add(row);
-                row.Seed(s.Items, s.Continuation);
             }
         }
 
@@ -255,6 +273,7 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
+            long applyT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             ClearPlaceholders();
             List<FeedRow> reuse = null;
             if (!fresh)
@@ -262,6 +281,7 @@ namespace ForgeTube.Ui
                 // The first network page replaces the cached rows (keeping the focused row index, and the rows
                 // and cards that show the same thing).
                 fresh = true;
+                pendingShelves.Clear();
                 reuse = new List<FeedRow>(rows);
                 rows.Clear();
             }
@@ -278,12 +298,14 @@ namespace ForgeTube.Ui
             focus = Math.Min(focus, Math.Max(0, rows.Count - 1));
             status.Text = rows.Count == 0 ? T("No videos") : "";
             AfterChange();
+            double applyMs = (System.Diagnostics.Stopwatch.GetTimestamp() - applyT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            UiDiag.RecordSpan("ShelfList.OnPage", applyMs);
             MaybePrefetch();
         }
 
         private void MaybePrefetch()
         {
-            if (fresh && !loading && !string.IsNullOrEmpty(continuation) && focus >= rows.Count - 1 - PrefetchRows)
+            if (fresh && !loading && !string.IsNullOrEmpty(continuation) && focus >= rows.Count + pendingShelves.Count - 1 - PrefetchRows)
             {
                 UiGuard.Fire("ShelfList.Load", Load);
             }
@@ -336,6 +358,10 @@ namespace ForgeTube.Ui
                     return true;
                 case "Up":
                 case "Down":
+                    if (key == "Down" && focus >= rows.Count - 1 && pendingShelves.Count > 0)
+                    {
+                        MaterializeNextPendingShelf();
+                    }
                     int next = Math.Max(0, Math.Min(rows.Count - 1, focus + (key == "Up" ? -1 : 1)));
                     if (next != focus)
                     {
@@ -370,16 +396,46 @@ namespace ForgeTube.Ui
             UiWork.Request(pump);
         }
 
-        // One card filled per call, in the rows around the focus (see FillOrder).
+        private void MaterializeNextPendingShelf()
+        {
+            if (pendingShelves.Count == 0)
+            {
+                return;
+            }
+            int idx = rows.Count;
+            MaterializeShelf(pendingShelves.Dequeue());
+            LayoutRows();
+            if (idx < rows.Count)
+            {
+                bool show = idx >= focus - RowsAround && idx <= focus + RowsAround + 1;
+                rows[idx].SetShown(show);
+            }
+        }
+
+        // One card filled per call, in the rows around the focus (see FillOrder), or one queued off-screen shelf.
         private bool BuildNext()
         {
             if (Disposed || !Visibility)
             {
                 return false;   // a hidden feed (other menu entry): Wake() when shown again
             }
-            foreach (int d in FillOrder)
+            // Prioritize filling visible rows first (0, 1) before materializing off-screen shelves.
+            for (int f = 0; f < 2; f++)
             {
-                int i = focus + d;
+                int i = focus + FillOrder[f];
+                if (i >= 0 && i < rows.Count && rows[i].BuildNext())
+                {
+                    return true;
+                }
+            }
+            if (pendingShelves.Count > 0)
+            {
+                MaterializeNextPendingShelf();
+                return true;
+            }
+            for (int f = 2; f < FillOrder.Length; f++)
+            {
+                int i = focus + FillOrder[f];
                 if (i >= 0 && i < rows.Count && rows[i].BuildNext())
                 {
                     return true;
