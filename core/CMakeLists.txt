@@ -65,9 +65,10 @@ target_compile_options(omega_zlib PRIVATE -O3 -falign-loops=16 -falign-functions
 target_include_directories(omega_zlib PUBLIC ${OMEGA_ZLIB})
 
 # yyjson (static, PIC): fast arena-allocated JSON parser for InnerTube responses.
-set(OMEGA_YYJSON ${OMEGA_DEPS}/yyjson-0.12.0/src)
+set(OMEGA_YYJSON ${OMEGA_DEPS}/yyjson-0.13.0/src)
 add_library(omega_yyjson STATIC ${OMEGA_YYJSON}/yyjson.c)
 set_target_properties(omega_yyjson PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
+target_compile_definitions(omega_yyjson PUBLIC YYJSON_DISABLE_FILE=1)
 target_compile_options(omega_yyjson PRIVATE -O3 -falign-loops=16 -falign-functions=16 -falign-jumps=16 -w)
 target_include_directories(omega_yyjson PUBLIC ${OMEGA_YYJSON})
 
@@ -110,8 +111,8 @@ if(TARGET faad)
 endif()
 
 # The EJS solver bundles (embedded as C strings).
-file(READ ${OMEGA_DEPS}/ejs-0.8.0/lib.min.js OMEGA_EJS_LIB)
-file(READ ${OMEGA_DEPS}/ejs-0.8.0/core.min.js OMEGA_EJS_CORE)
+file(READ ${OMEGA_DEPS}/ejs-0.9.0/lib.min.js OMEGA_EJS_LIB)
+file(READ ${OMEGA_DEPS}/ejs-0.9.0/core.min.js OMEGA_EJS_CORE)
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ejs.cpp
      "extern const char omega_ejs_lib[];\nconst char omega_ejs_lib[] = R\"EJS(${OMEGA_EJS_LIB})EJS\";\n"
      "extern const char omega_ejs_core[];\nconst char omega_ejs_core[] = R\"EJS(${OMEGA_EJS_CORE})EJS\";\n")

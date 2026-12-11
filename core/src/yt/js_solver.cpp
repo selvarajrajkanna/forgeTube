@@ -31,7 +31,7 @@ using Clock = std::chrono::steady_clock;
 constexpr const char* kTvPage = "https://www.youtube.com/tv";
 constexpr const char* kTvUserAgent =
     "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
-constexpr std::string_view kCacheTag = "-qjs0180-ejs080";
+constexpr std::string_view kCacheTag = "-qjs0180-ejs090";
 
 std::string exception_text(JSContext* ctx) {
     JSValue e = JS_GetException(ctx);
