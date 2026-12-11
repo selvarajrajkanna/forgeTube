@@ -106,10 +106,23 @@ namespace ForgeTube.Ui
 
         // Items already fetched (a home shelf): no first request; the loader only gives the next pages.
         // Called again with the network version of a cached shelf: cards of the same videos are kept.
-        public void Seed(List<VideoItem> newItems, string nextContinuation)
+        // When deferCards is true (off-screen shelf materialized incrementally), cards are built 1 per UiWork tick.
+        public void Seed(List<VideoItem> newItems, string nextContinuation, bool deferCards = false)
         {
             fresh = true;
             continuation = nextContinuation ?? "";
+            if (deferCards && activeCards.Count == 0 && !focused)
+            {
+                items.Clear();
+                items.AddRange(newItems);
+                FocusIndex = Math.Min(FocusIndex, Math.Max(0, items.Count - 1));
+                status.Text = items.Count == 0 ? T("No videos") : "";
+                if (Shown)
+                {
+                    RequestWork();
+                }
+                return;
+            }
             ReplaceItems(newItems);
             status.Text = items.Count == 0 ? T("No videos") : "";
             UpdateVisible();
@@ -245,6 +258,10 @@ namespace ForgeTube.Ui
             if (items.Count > 0)
             {
                 AcquireCard(FocusIndex).SetFocused(value);
+                if (value && activeCards.Count <= 1)
+                {
+                    UpdateVisible();
+                }
             }
         }
 

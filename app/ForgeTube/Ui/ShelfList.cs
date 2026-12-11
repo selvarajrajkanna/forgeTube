@@ -184,7 +184,7 @@ namespace ForgeTube.Ui
             rows.Clear();
         }
 
-        private void MaterializeShelf(Shelf s, List<FeedRow> reuse = null)
+        private void MaterializeShelf(Shelf s, List<FeedRow> reuse = null, bool deferCards = false)
         {
             string title = s.Title.Length > 0 ? s.Title : T("Recommended");
             int i = rows.Count;
@@ -205,7 +205,7 @@ namespace ForgeTube.Ui
                 content.Add(row);
             }
             rows.Add(row);
-            row.Seed(s.Items, s.Continuation);
+            row.Seed(s.Items, s.Continuation, deferCards);
         }
 
         // `reuse`: rows shown from the cache, recycled when the shelf at the same place has the same title.
@@ -403,7 +403,7 @@ namespace ForgeTube.Ui
                 return;
             }
             int idx = rows.Count;
-            MaterializeShelf(pendingShelves.Dequeue());
+            MaterializeShelf(pendingShelves.Dequeue(), null, deferCards: true);
             LayoutRows();
             if (idx < rows.Count)
             {

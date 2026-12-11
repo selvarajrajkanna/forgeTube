@@ -6,17 +6,18 @@ using System.Globalization;
 using System.Reflection;
 using System.Runtime;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Tizen.NUI;
-using Tizen.NUI.BaseComponents;
 
 namespace ForgeTube.Ui
 {
-    // Low-overhead UI, display, compositor refresh-rate, and GC diagnostics logged into omega.log
-    // so bug reports ("Attach the full log") show real TV refresh rate, frame cadence, and UI hitches.
+    // Low-overhead UI, display, compositor VSync, and GC diagnostics logged into omega.log
+    // so bug reports ("Attach the full log") show true TV VSync cadence and UI-thread hitches.
     public static class UiDiag
     {
         private const int ProbeDurationMs = 1200;
+        private const int ProbeTimeoutMs = 2000;
         private const int MaxProbeSamples = 320;
         private const long SummaryIntervalMs = 30000;
         private const long SlowLogMinGapMs = 1000;
@@ -35,7 +36,7 @@ namespace ForgeTube.Ui
         private static string maxKeyDesc = "-";
         private static long lastSlowKeyLogMs = -SlowLogMinGapMs;
 
-        // Scroll burst detector (triggers one render-cadence probe during real scrolling)
+        // Scroll burst detector (triggers one VSync probe during real scrolling)
         private static int scrollBurstCount;
         private static long scrollBurstStartMs;
         private static bool scrollProbeTriggered;
@@ -56,21 +57,61 @@ namespace ForgeTube.Ui
         private static double maxSpanMs;
         private static string maxSpanTag = "-";
         private static long lastSlowSpanLogMs = -500;
-        private static string lastIdleProbe = "-";
+        private static string lastDefaultProbe = "-";
+        private static string lastRr1Probe = "-";
         private static string lastScrollProbe = "-";
 
-        // Live DALi render-callback probe state (UI thread only)
+        // UpdateThread VSync probe state (arrays pre-allocated; UpdateThread writes only while probeActive == 1)
+        private sealed class VsyncProbe : FrameUpdateCallbackInterface
+        {
+            public VsyncProbe() : base(1u) { }
+
+            public override bool OnUpdate(FrameUpdateCallbackInterface obj, float elapsedSeconds)
+            {
+                if (Volatile.Read(ref probeActive) == 0)
+                {
+                    return false;
+                }
+                long now = Stopwatch.GetTimestamp();
+                if (probeStartTicks == 0)
+                {
+                    probeStartTicks = now;
+                    probeLastTicks = now;
+                    return true;
+                }
+                double wallDt = (now - probeLastTicks) * TicksToMs;
+                double daliDt = elapsedSeconds * 1000.0;
+                probeLastTicks = now;
+                int idx = probeCount;
+                if (idx < MaxProbeSamples)
+                {
+                    probeWallDeltas[idx] = wallDt;
+                    probeDaliDeltas[idx] = daliDt;
+                    probeCount = idx + 1;
+                }
+                double totalMs = (now - probeStartTicks) * TicksToMs;
+                if (totalMs >= ProbeDurationMs || probeCount >= MaxProbeSamples)
+                {
+                    Volatile.Write(ref probeActive, 0);
+                    Volatile.Write(ref probeDone, 1);
+                    return false;
+                }
+                return true;
+            }
+        }
+
         private static bool probeRunning;
         private static string probeLabel;
-        private static string probeMethodName;
-        private static MethodInfo probeRegisterMethod;
-        private static Delegate probeCallbackDelegate;
-        private static View probeView;
-        private static Animation probeAnim;
-        private static int probeNextId = 1;
+        private static int probeActive;
+        private static int probeDone;
         private static long probeStartTicks;
         private static long probeLastTicks;
-        private static readonly List<double> probeDeltas = new List<double>(MaxProbeSamples);
+        private static long probeWallStartMs;
+        private static int probeCount;
+        private static readonly double[] probeWallDeltas = new double[MaxProbeSamples];
+        private static readonly double[] probeDaliDeltas = new double[MaxProbeSamples];
+        private static VsyncProbe activeProbe;
+        private static Tizen.NUI.Timer probePollTimer;
         private static readonly List<string> pendingProbes = new List<string>();
 
         private static void Log(string msg)
@@ -118,10 +159,11 @@ namespace ForgeTube.Ui
                     }
                 });
 
-                // Measure live render/presentation cadence right after startup settles.
+                // Measure true UpdateThread VSync cadence before and after SetRenderRefreshRate(1) + MaxFrameRate(120).
                 if (window != null)
                 {
-                    QueueRenderProbes(window, "startup");
+                    QueueVsyncProbe("startup_default");
+                    QueueVsyncProbe("startup_rr1");
                 }
             }
             catch (Exception ex)
@@ -185,7 +227,6 @@ namespace ForgeTube.Ui
                         }
                     }
                     if (!match) continue;
-                    // Skip anything that looks like a credential or session token.
                     if (k.IndexOf("TOKEN", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         k.IndexOf("KEY", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         k.IndexOf("SECRET", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -299,7 +340,6 @@ namespace ForgeTube.Ui
             if (apis.Count > 0)
             {
                 apis.Sort(StringComparer.Ordinal);
-                // Keep log line readable even if DALi exposes many overloads.
                 int limit = Math.Min(apis.Count, 28);
                 Log($"nui diag: {tag} apis({apis.Count}): " + string.Join(" ", apis.GetRange(0, limit)));
             }
@@ -334,189 +374,171 @@ namespace ForgeTube.Ui
             return str.Length > 48 ? str.Substring(0, 48) + "..." : str;
         }
 
-        // ---- Live DALi frame-callback cadence probe (startup + first scroll burst) ----
+        // ---- True DALi UpdateThread VSync probe (FrameUpdateCallbackInterface) ----
 
-        private static void QueueRenderProbes(Window window, string phase)
+        private static void ApplyFullRefreshRate()
         {
-            if (window == null) return;
-            MethodInfo presented = FindFrameCallbackMethod(window.GetType(), "AddFramePresentedCallback");
-            MethodInfo rendered = FindFrameCallbackMethod(window.GetType(), "AddFrameRenderedCallback");
-            if (presented == null && rendered == null)
+            try
             {
-                Log($"nui render probe ({phase}): no AddFrameRenderedCallback/AddFramePresentedCallback(Delegate, int) on Window");
-                return;
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                Type adaptorType = typeof(Window).Assembly.GetType("Tizen.NUI.Adaptor");
+                if (adaptorType == null)
+                {
+                    Log("nui vsync: Adaptor type not found");
+                    return;
+                }
+                PropertyInfo instProp = adaptorType.GetProperty("Instance", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                object adaptor = instProp != null ? instProp.GetValue(null) : null;
+                if (adaptor == null)
+                {
+                    Log("nui vsync: Adaptor.Instance is null");
+                    return;
+                }
+                MethodInfo setRr = adaptorType.GetMethod("SetRenderRefreshRate", Flags, null, new[] { typeof(uint) }, null);
+                MethodInfo setMax = adaptorType.GetMethod("SetMaximumRenderFrameRate", Flags, null, new[] { typeof(float) }, null);
+                setRr?.Invoke(adaptor, new object[] { 1u });
+                setMax?.Invoke(adaptor, new object[] { 120f });
+                Log($"nui vsync: applied SetRenderRefreshRate(1)={setRr != null} SetMaximumRenderFrameRate(120)={setMax != null}");
             }
-            if (presented != null) pendingProbes.Add(phase + ":AddFramePresentedCallback");
-            if (rendered != null) pendingProbes.Add(phase + ":AddFrameRenderedCallback");
+            catch (Exception ex)
+            {
+                Log("nui vsync: ApplyFullRefreshRate error: " + ex.Message);
+            }
+        }
+
+        private static void QueueVsyncProbe(string label)
+        {
+            if (attachedWindow == null) return;
+            pendingProbes.Add(label);
             if (!probeRunning)
             {
-                StartNextRenderProbe();
+                StartNextVsyncProbe();
             }
         }
 
-        private static MethodInfo FindFrameCallbackMethod(Type windowType, string name)
-        {
-            const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            foreach (MethodInfo m in windowType.GetMethods(Flags))
-            {
-                if (m.Name != name) continue;
-                ParameterInfo[] ps = m.GetParameters();
-                if (ps.Length == 2 && typeof(Delegate).IsAssignableFrom(ps[0].ParameterType) && ps[1].ParameterType == typeof(int))
-                {
-                    MethodInfo invoke = ps[0].ParameterType.GetMethod("Invoke");
-                    ParameterInfo[] cbPs = invoke != null ? invoke.GetParameters() : null;
-                    if (cbPs != null && cbPs.Length == 1 && cbPs[0].ParameterType == typeof(int) && invoke.ReturnType == typeof(void))
-                    {
-                        return m;
-                    }
-                }
-            }
-            return null;
-        }
-
-        private static void StartNextRenderProbe()
+        private static void StartNextVsyncProbe()
         {
             if (probeRunning || pendingProbes.Count == 0 || attachedWindow == null)
             {
                 return;
             }
-            string item = pendingProbes[0];
+            probeLabel = pendingProbes[0];
             pendingProbes.RemoveAt(0);
-            int sep = item.IndexOf(':');
-            probeLabel = sep > 0 ? item.Substring(0, sep) : "probe";
-            probeMethodName = sep > 0 ? item.Substring(sep + 1) : item;
 
-            probeRegisterMethod = FindFrameCallbackMethod(attachedWindow.GetType(), probeMethodName);
-            if (probeRegisterMethod == null)
+            if (probeLabel == "startup_rr1")
             {
-                StartNextRenderProbe();
-                return;
+                ApplyFullRefreshRate();
             }
 
             try
             {
-                Type cbType = probeRegisterMethod.GetParameters()[0].ParameterType;
-                MethodInfo handler = typeof(UiDiag).GetMethod(nameof(OnProbeFrameCallback), BindingFlags.Static | BindingFlags.NonPublic);
-                probeCallbackDelegate = Delegate.CreateDelegate(cbType, handler);
-
                 probeRunning = true;
-                probeDeltas.Clear();
-                probeStartTicks = Stopwatch.GetTimestamp();
+                probeCount = 0;
+                probeStartTicks = 0;
                 probeLastTicks = 0;
+                probeWallStartMs = Clock.ElapsedMilliseconds;
+                Volatile.Write(ref probeDone, 0);
+                Volatile.Write(ref probeActive, 1);
 
-                // Tiny 1x1 near-invisible pixel moving across X=0..240 over 1.2s forces a genuine 1x1 dirty rect
-                // every VSync so DALI_DISABLE_PARTIAL_UPDATE=0 renders and presents every frame.
-                probeView = new View
-                {
-                    Size = new Size(1, 1),
-                    Position = new Position(0, 0),
-                    BackgroundColor = new Color(1f, 1f, 1f, 0.05f),
-                    Opacity = 0.05f,
-                };
-                attachedWindow.Add(probeView);
+                activeProbe = new VsyncProbe();
+                attachedWindow.AddFrameUpdateCallback(activeProbe);
+                attachedWindow.KeepRendering((ProbeDurationMs + 150) / 1000f);
 
-                ArmProbeCallback();
-
-                probeAnim = new Animation(ProbeDurationMs);
-                probeAnim.AnimateTo(probeView, "PositionX", 240f);
-                probeAnim.Finished += (s, e) => UiGuard.Run("UiDiag.probeEnd", FinishRenderProbe);
-                probeAnim.Play();
+                probePollTimer = new Tizen.NUI.Timer(120);
+                probePollTimer.Tick += OnProbePollTick;
+                probePollTimer.Start();
             }
             catch (Exception ex)
             {
-                Log($"nui render probe ({probeLabel}/{probeMethodName}) start failed: {ex.Message}");
+                Log($"nui vsync probe ({probeLabel}) start failed: {ex.Message}");
                 CleanupProbe();
-                StartNextRenderProbe();
+                StartNextVsyncProbe();
             }
         }
 
-        private static void ArmProbeCallback()
-        {
-            if (!probeRunning || attachedWindow == null || probeRegisterMethod == null || probeCallbackDelegate == null)
-            {
-                return;
-            }
-            int id = probeNextId++;
-            probeRegisterMethod.Invoke(attachedWindow, new object[] { probeCallbackDelegate, id });
-        }
-
-        private static void OnProbeFrameCallback(int frameId)
+        private static bool OnProbePollTick(object sender, Tizen.NUI.Timer.TickEventArgs e)
         {
             if (!probeRunning)
             {
-                return;
+                return false;
             }
-            long now = Stopwatch.GetTimestamp();
-            if (probeLastTicks != 0 && probeDeltas.Count < MaxProbeSamples)
+            if (Volatile.Read(ref probeDone) != 0 || Clock.ElapsedMilliseconds - probeWallStartMs >= ProbeTimeoutMs)
             {
-                probeDeltas.Add((now - probeLastTicks) * TicksToMs);
+                FinishVsyncProbe();
+                return false;
             }
-            probeLastTicks = now;
-            try
-            {
-                ArmProbeCallback();
-            }
-            catch (Exception)
-            {
-            }
+            return true;
         }
 
-        private static void FinishRenderProbe()
+        private static void FinishVsyncProbe()
         {
             string label = probeLabel;
-            string method = probeMethodName;
-            double totalMs = (Stopwatch.GetTimestamp() - probeStartTicks) * TicksToMs;
-            int n = probeDeltas.Count;
+            Volatile.Write(ref probeActive, 0);
+            long elapsedMs = Clock.ElapsedMilliseconds - probeWallStartMs;
+
+            // Remove callback before reading arrays so UpdateThread cannot race on them.
+            if (activeProbe != null)
+            {
+                try { attachedWindow?.RemoveFrameUpdateCallback(activeProbe); } catch (Exception) { }
+            }
+
+            int n = probeCount;
             string result;
             if (n >= 2)
             {
-                probeDeltas.Sort();
-                double min = probeDeltas[0];
-                double p50 = probeDeltas[n / 2];
-                double p95 = probeDeltas[Math.Min(n - 1, (int)(n * 0.95))];
-                double max = probeDeltas[n - 1];
-                double sum = 0;
+                double[] wall = new double[n];
+                double[] dali = new double[n];
+                Array.Copy(probeWallDeltas, wall, n);
+                Array.Copy(probeDaliDeltas, dali, n);
+                double wallSum = 0;
                 int over10 = 0, over20 = 0;
                 for (int i = 0; i < n; i++)
                 {
-                    double d = probeDeltas[i];
-                    sum += d;
+                    double d = wall[i];
+                    wallSum += d;
                     if (d > 10.0) over10++;
                     if (d > 20.0) over20++;
                 }
-                double hz = sum > 0 ? (n * 1000.0 / sum) : 0.0;
+                Array.Sort(wall);
+                Array.Sort(dali);
+                double hz = wallSum > 0 ? (n * 1000.0 / wallSum) : 0.0;
                 result = string.Format(
                     CultureInfo.InvariantCulture,
-                    "frames={0} hz={1:0.0} dt_ms={2:0.0}/{3:0.0}/{4:0.0}/{5:0.0} over10ms={6} over20ms={7} dur={8:0}ms",
-                    n, hz, min, p50, p95, max, over10, over20, totalMs);
+                    "frames={0} hz={1:F1} wall_ms={2:F1}/{3:F1}/{4:F1}/{5:F1} dali_ms={6:F1}/{7:F1}/{8:F1}/{9:F1} over10ms={10} over20ms={11} dur={12}ms",
+                    n, hz,
+                    wall[0], wall[n / 2], wall[Math.Min(n - 1, (int)(n * 0.95))], wall[n - 1],
+                    dali[0], dali[n / 2], dali[Math.Min(n - 1, (int)(n * 0.95))], dali[n - 1],
+                    over10, over20, elapsedMs);
             }
             else
             {
-                result = string.Format(CultureInfo.InvariantCulture, "frames={0} dur={1:0}ms", n, totalMs);
+                result = string.Format(CultureInfo.InvariantCulture, "frames={0} dur={1}ms", n, elapsedMs);
             }
-            Log($"nui render probe ({label}/{method}): {result}");
-            if (label == "startup") lastIdleProbe = method + ":" + result;
-            else lastScrollProbe = method + ":" + result;
+
+            Log($"nui vsync probe ({label}): {result}");
+            if (label == "startup_default") lastDefaultProbe = result;
+            else if (label == "startup_rr1") lastRr1Probe = result;
+            else lastScrollProbe = result;
 
             CleanupProbe();
-            StartNextRenderProbe();
+            StartNextVsyncProbe();
         }
 
         private static void CleanupProbe()
         {
             probeRunning = false;
-            if (probeAnim != null)
+            Volatile.Write(ref probeActive, 0);
+            if (probePollTimer != null)
             {
-                try { probeAnim.Stop(); probeAnim.Dispose(); } catch (Exception) { }
-                probeAnim = null;
+                try { probePollTimer.Stop(); probePollTimer.Dispose(); } catch (Exception) { }
+                probePollTimer = null;
             }
-            if (probeView != null)
+            if (activeProbe != null)
             {
-                try { attachedWindow?.Remove(probeView); probeView.Dispose(); } catch (Exception) { }
-                probeView = null;
+                try { attachedWindow?.RemoveFrameUpdateCallback(activeProbe); } catch (Exception) { }
+                try { activeProbe.Dispose(); } catch (Exception) { }
+                activeProbe = null;
             }
-            probeRegisterMethod = null;
-            probeCallbackDelegate = null;
         }
 
         // ---- Continuous UI-thread, scroll, and GC telemetry ----
@@ -537,11 +559,11 @@ namespace ForgeTube.Ui
             {
                 lastSlowKeyLogMs = now;
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui slow key: screen={0} key={1} ms={2:0.0} gc=+{3}/+{4}/+{5}",
+                    "nui slow key: screen={0} key={1} ms={2:F1} gc=+{3}/+{4}/+{5}",
                     screen, key, elapsedMs, dGc0, dGc1, dGc2));
             }
 
-            // Trigger one live render-cadence probe during the first real browsing scroll burst.
+            // Trigger one live VSync probe during the first real browsing scroll burst.
             if (!scrollProbeTriggered && attachedWindow != null && screen != "PlayerScreen" &&
                 (key == "Down" || key == "Up" || key == "Left" || key == "Right"))
             {
@@ -553,7 +575,7 @@ namespace ForgeTube.Ui
                 else if (++scrollBurstCount >= 5)
                 {
                     scrollProbeTriggered = true;
-                    QueueRenderProbes(attachedWindow, "scroll");
+                    QueueVsyncProbe("scroll");
                 }
             }
 
@@ -574,7 +596,7 @@ namespace ForgeTube.Ui
             {
                 lastSlowWorkLogMs = now;
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui slow tick: work={0:0.0}ms gap={1:0.0}ms units={2} moving={3}",
+                    "nui slow tick: work={0:F1}ms gap={1:F1}ms units={2} moving={3}",
                     workMs, tickGapMs, units, moving ? 1 : 0));
             }
 
@@ -593,14 +615,14 @@ namespace ForgeTube.Ui
             {
                 lastSlowSpanLogMs = now;
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui span: {0} ms={1:0.0}", tag, elapsedMs));
+                    "nui span: {0} ms={1:F1}", tag, elapsedMs));
             }
         }
 
         public static void RecordNav(string op, string screen, double elapsedMs, int dGc0, int dGc1, int dGc2)
         {
             Log(string.Format(CultureInfo.InvariantCulture,
-                "nui nav: op={0} screen={1} ms={2:0.0} gc=+{3}/+{4}/+{5}",
+                "nui nav: op={0} screen={1} ms={2:F1} gc=+{3}/+{4}/+{5}",
                 op, screen, elapsedMs, dGc0, dGc1, dGc2));
         }
 
@@ -628,13 +650,13 @@ namespace ForgeTube.Ui
                 try { wsMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0); } catch (Exception) { }
 
                 Log(string.Format(CultureInfo.InvariantCulture,
-                    "nui summary ({0}): keys={1} slow8={2} slow16={3} maxKey={4:0.0}ms({5}) maxSpan={6:0.0}ms({7}) workTicks={8} units={9} workOver12={10} gapOver35={11} maxWork={12:0.0}ms maxGap={13:0.0}ms gc=+{14}/+{15}/+{16} gcPause=+{17:0.0}ms heap={18:0.0}MB ws={19:0.0}MB",
+                    "nui summary ({0}): keys={1} slow8={2} slow16={3} maxKey={4:F1}ms({5}) maxSpan={6:F1}ms({7}) workTicks={8} units={9} workOver12={10} gapOver35={11} maxWork={12:F1}ms maxGap={13:F1}ms gc=+{14}/+{15}/+{16} gcPause=+{17:F1}ms heap={18:F1}MB ws={19:F1}MB",
                     reason, keyCount, slowKey8Count, slowKey16Count, maxKeyMs, maxKeyDesc, maxSpanMs, maxSpanTag,
                     workTicks, workUnits, workOver12Count, workGapOver35Count, maxWorkMs, maxWorkGapMs,
                     g0 - baseGc0, g1 - baseGc1, g2 - baseGc2, pauseMs - baseGcPauseMs, heapMb, wsMb));
                 if (reason == "report")
                 {
-                    Log($"nui probes: startup=[{lastIdleProbe}] scroll=[{lastScrollProbe}]");
+                    Log($"nui probes: default=[{lastDefaultProbe}] rr1=[{lastRr1Probe}] scroll=[{lastScrollProbe}]");
                 }
 
                 // Reset rolling window counters so each summary reflects recent activity.

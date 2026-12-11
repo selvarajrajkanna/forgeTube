@@ -23,9 +23,9 @@ namespace ForgeTube.Ui
         private const int RowsBefore = 2, RowsAfter = 4;   // rows kept shown around the focused one
         private const int PrefetchRows = 5;           // next page asked when the focus is this close to the end
 
-        public int Count => items.Count + highlights.Count;
+        public int Count => items.Count + hlItems.Count;
         public bool ShowingPlaceholders => placeholderView != null;
-        public VideoItem FocusedItem => inHighlights ? highlights[hlFocus].Item : items.Count > 0 ? items[focus] : null;
+        public VideoItem FocusedItem => inHighlights ? hlItems[hlFocus] : items.Count > 0 ? items[focus] : null;
         public event Action InitialLoadFinished;
         private bool initialLoadNotified;
 
@@ -39,6 +39,7 @@ namespace ForgeTube.Ui
         private readonly Stack<Card> cardPool = new Stack<Card>();
         private readonly List<int> recycleScratch = new List<int>();
         private const int MaxPoolSize = 36;
+        private readonly List<VideoItem> hlItems = new List<VideoItem>();
         private readonly List<Card> highlights = new List<Card>();
         private Func<string, Task<FeedPage>> loader;
         private string continuation = "";
@@ -152,7 +153,7 @@ namespace ForgeTube.Ui
             }
             foreach (Card c in highlights)
             {
-                c.Unload(force: true);
+                c?.Unload(force: true);
             }
         }
 
@@ -245,28 +246,59 @@ namespace ForgeTube.Ui
         }
 
         // Cards of videos already shown are kept (network page after the cached one).
+        // Only the immediately visible highlight cards are instantiated synchronously; off-screen ones
+        // are materialized lazily in FillHighlights() / MoveInHighlights().
         private void SetHighlights(List<VideoItem> newItems)
         {
-            Dictionary<string, Card> old = Card.IndexById(highlights);
-            highlights.Clear();
-            foreach (VideoItem item in newItems)
+            var existing = new List<Card>(highlights.Count);
+            foreach (Card c in highlights)
             {
-                Card card = Card.Take(old, item) ?? new Card(item, cardW);
-                card.Position = new Position(Pad + highlights.Count * (cardW + GapX), 0);
-                if (card.GetParent() == null)
+                if (c != null) existing.Add(c);
+            }
+            Dictionary<string, Card> old = Card.IndexById(existing);
+            highlights.Clear();
+            hlItems.Clear();
+            hlItems.AddRange(newItems);
+            int immCount = Math.Min(hlItems.Count, Columns + 1);
+            for (int i = 0; i < hlItems.Count; i++)
+            {
+                Card card = Card.Take(old, hlItems[i]);
+                if (card == null && i < immCount)
                 {
-                    hlStrip.Add(card);
+                    card = new Card(hlItems[i], cardW);
+                }
+                if (card != null)
+                {
+                    card.Position = new Position(Pad + i * (cardW + GapX), 0);
+                    if (card.GetParent() == null)
+                    {
+                        hlStrip.Add(card);
+                    }
                 }
                 highlights.Add(card);
             }
             Card.Drop(old);
-            bool any = highlights.Count > 0;
+            bool any = hlItems.Count > 0;
             Widgets.SetVisible(hlHeading, any);
             Widgets.SetVisible(hlStrip, any);
             Widgets.SetVisible(gridHeading, any);
             gridTop = any ? 2 * HeadingH + rowStep : 0;
-            hlFocus = Math.Min(hlFocus, Math.Max(0, highlights.Count - 1));
+            hlFocus = Math.Min(hlFocus, Math.Max(0, hlItems.Count - 1));
             hlStrip.PositionX = 0;
+        }
+
+        private Card EnsureHighlight(int i)
+        {
+            Card card = highlights[i];
+            if (card != null)
+            {
+                return card;
+            }
+            card = new Card(hlItems[i], cardW);
+            card.Position = new Position(Pad + i * (cardW + GapX), 0);
+            hlStrip.Add(card);
+            highlights[i] = card;
+            return card;
         }
 
         // New items in place of the current ones, keeping active cards of videos still in the visible window.
@@ -446,7 +478,14 @@ namespace ForgeTube.Ui
             }
             for (int i = 0; i < highlights.Count; i++)
             {
-                highlights[i].SetFocused(focused && inHighlights && i == hlFocus);
+                if (highlights[i] != null)
+                {
+                    highlights[i].SetFocused(focused && inHighlights && i == hlFocus);
+                }
+                else if (focused && inHighlights && i == hlFocus)
+                {
+                    EnsureHighlight(i).SetFocused(true);
+                }
             }
             ScrollToFocus();
         }
@@ -465,7 +504,7 @@ namespace ForgeTube.Ui
         {
             if (inHighlights)
             {
-                return highlights.Count > 0 ? highlights[hlFocus] : null;
+                return hlItems.Count > 0 ? EnsureHighlight(hlFocus) : null;
             }
             return items.Count > 0 && focus >= 0 && focus < items.Count ? AcquireCard(focus) : null;
         }
@@ -474,7 +513,7 @@ namespace ForgeTube.Ui
         {
             foreach (Card c in highlights)
             {
-                c.UpdateProgress();
+                c?.UpdateProgress();
             }
             foreach (Card c in activeCards.Values)
             {
@@ -563,9 +602,9 @@ namespace ForgeTube.Ui
             }
             if (next != hlFocus)
             {
-                highlights[hlFocus].SetFocused(false);
+                highlights[hlFocus]?.SetFocused(false);
                 hlFocus = next;
-                highlights[hlFocus].SetFocused(true);
+                EnsureHighlight(hlFocus).SetFocused(true);
                 ScrollToFocus();
             }
             return true;
@@ -631,7 +670,7 @@ namespace ForgeTube.Ui
                 int first = Math.Max(0, hlFocus - (Columns - 1));
                 for (int i = 0; i < highlights.Count; i++)
                 {
-                    if (focusRow > RowsBefore + 1 || i < first - 2 || i > first + Columns + 2)
+                    if (highlights[i] != null && (focusRow > RowsBefore + 1 || i < first - 2 || i > first + Columns + 2))
                     {
                         highlights[i].Unload();
                     }
@@ -678,11 +717,12 @@ namespace ForgeTube.Ui
 
         private bool FillHighlights(int first)
         {
-            for (int i = Math.Max(0, first - 1); i < Math.Min(highlights.Count, first + Columns + 1); i++)
+            for (int i = Math.Max(0, first - 1); i < Math.Min(hlItems.Count, first + Columns + 1); i++)
             {
-                if (!highlights[i].Filled)
+                Card c = EnsureHighlight(i);
+                if (!c.Filled)
                 {
-                    highlights[i].Fill();
+                    c.Fill();
                     return true;
                 }
             }
