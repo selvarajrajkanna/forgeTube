@@ -216,9 +216,34 @@ bool JsSolver::preprocess(std::string&& player_js, std::string& preprocessed, st
         error = "quickjs: out of memory";
         return false;
     }
-    // lib.min.js defines `lib` (meriyah + astring); core.min.js expects them as globals.
-    static constexpr const char kAssignLib[] = "Object.assign(globalThis, lib);";
-    bool ok = eval_cstr(ctx, omega_ejs_lib, std::strlen(omega_ejs_lib), "ejs-lib", nullptr, error) &&
+    // Provide Web/CommonJS globals expected by yt-dlp-ejs >= 0.9.0 (esbuild IIFE + meriyah 7.4.2):
+    // - meriyah 7.4.2 calls structuredClone() on plain ESTree Identifier/Literal AST objects;
+    // - lib.min.js exports `{ __esModule: true, lib: { meriyah, astring } }`;
+    // - core.min.js loads external modules via `require("meriyah")` / `require("astring")` and exports
+    //   `jsc` as `{ __esModule: true, default: fn }` (or a plain function in 0.8.x).
+    static constexpr const char kPolyfills[] =
+        "if (typeof globalThis.structuredClone !== 'function') {"
+        "  globalThis.structuredClone = function _sc(v) {"
+        "    if (v === null || typeof v !== 'object') return v;"
+        "    if (Array.isArray(v)) return v.map(_sc);"
+        "    const o = {};"
+        "    for (const k in v) {"
+        "      if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = _sc(v[k]);"
+        "    }"
+        "    return o;"
+        "  };"
+        "}";
+    static constexpr const char kAssignLib[] =
+        "(() => {"
+        "  const mods = (lib && lib.lib) || lib;"
+        "  Object.assign(globalThis, mods);"
+        "  globalThis.require = (m) => {"
+        "    if (mods && Object.prototype.hasOwnProperty.call(mods, m)) return mods[m];"
+        "    throw new Error('Unknown module: ' + m);"
+        "  };"
+        "})();";
+    bool ok = eval_cstr(ctx, kPolyfills, sizeof(kPolyfills) - 1, "ejs-polyfill", nullptr, error) &&
+              eval_cstr(ctx, omega_ejs_lib, std::strlen(omega_ejs_lib), "ejs-lib", nullptr, error) &&
               eval_cstr(ctx, kAssignLib, sizeof(kAssignLib) - 1, "ejs-assign", nullptr, error) &&
               eval_cstr(ctx, omega_ejs_core, std::strlen(omega_ejs_core), "ejs-core", nullptr, error);
     if (ok) {
@@ -227,10 +252,11 @@ bool JsSolver::preprocess(std::string&& player_js, std::string& preprocessed, st
         // Extract preprocessed_player without compiling/executing the 2.5 MB player inside this temporary runtime.
         ok = eval_string(ctx,
                          "(() => { const p = _player; delete globalThis._player;"
-                         " const r = jsc({type: 'player', player: p, output_preprocessed: true, requests: []});"
+                         " const fn = typeof jsc === 'function' ? jsc : jsc.default;"
+                         " const r = fn({type: 'player', player: p, output_preprocessed: true, requests: []});"
                          " if (r && typeof r.preprocessed_player === 'string' && r.preprocessed_player.length > 0)"
                          "   return r.preprocessed_player;"
-                         " const r2 = jsc({type: 'player', player: p, output_preprocessed: true,"
+                         " const r2 = fn({type: 'player', player: p, output_preprocessed: true,"
                          "   requests: [{type: 'n', challenges: ['forgetubeprobe00']}]});"
                          " const n = r2.responses[0];"
                          " if (n.type !== 'result') throw new Error('n: ' + n.error);"
