@@ -1,6 +1,9 @@
 #include "omega/core.h"
 
 #include <dirent.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -141,6 +144,272 @@ int omega_log_tail(char* buf, int buf_size, int max_lines) {
     memcpy(buf, joined.data(), n);
     buf[n] = '\0';
     return static_cast<int>(n);
+}
+
+#ifdef __linux__
+namespace {
+
+struct WlInterface {
+    const char* name;
+    int version;
+    int method_count;
+    const void* methods;
+    int event_count;
+    const void* events;
+};
+
+struct WlOutputInfo {
+    uint32_t name = 0;
+    void* proxy = nullptr;
+    int32_t x = 0, y = 0, phys_w = 0, phys_h = 0, subpixel = 0, transform = 0, scale = 1;
+    std::string make, model;
+    struct Mode {
+        uint32_t flags = 0;
+        int32_t w = 0, h = 0, refresh_mhz = 0;
+    };
+    std::vector<Mode> modes;
+};
+
+struct WlRegistryListener {
+    void (*global)(void* data, void* registry, uint32_t name, const char* interface, uint32_t version);
+    void (*global_remove)(void* data, void* registry, uint32_t name);
+};
+
+struct WlOutputListener {
+    void (*geometry)(void* data, void* output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
+                     int32_t subpixel, const char* make, const char* model, int32_t transform);
+    void (*mode)(void* data, void* output, uint32_t flags, int32_t w, int32_t h, int32_t refresh);
+    void (*done)(void* data, void* output);
+    void (*scale)(void* data, void* output, int32_t factor);
+    void (*name)(void* data, void* output, const char* name);
+    void (*description)(void* data, void* output, const char* description);
+};
+
+struct WlProbeCtx {
+    using BindFn = void* (*)(void*, uint32_t, const WlInterface*, uint32_t, ...);
+    using AddListenerFn = int (*)(void*, void (**)(void), void*);
+    BindFn bind_fn = nullptr;
+    AddListenerFn add_listener = nullptr;
+    const WlInterface* output_iface = nullptr;
+    std::string globals;
+    std::vector<std::unique_ptr<WlOutputInfo>> outputs;
+};
+
+void on_wl_output_geometry(void* data, void*, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
+                           int32_t subpixel, const char* make, const char* model, int32_t transform) {
+    auto* o = static_cast<WlOutputInfo*>(data);
+    o->x = x;
+    o->y = y;
+    o->phys_w = phys_w;
+    o->phys_h = phys_h;
+    o->subpixel = subpixel;
+    o->transform = transform;
+    if (make) o->make = make;
+    if (model) o->model = model;
+}
+
+void on_wl_output_mode(void* data, void*, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
+    auto* o = static_cast<WlOutputInfo*>(data);
+    o->modes.push_back({flags, w, h, refresh});
+}
+
+void on_wl_output_done(void*, void*) {}
+
+void on_wl_output_scale(void* data, void*, int32_t factor) {
+    static_cast<WlOutputInfo*>(data)->scale = factor;
+}
+
+void on_wl_output_name(void*, void*, const char*) {}
+void on_wl_output_desc(void*, void*, const char*) {}
+
+const WlOutputListener kWlOutputListener = {
+    &on_wl_output_geometry,
+    &on_wl_output_mode,
+    &on_wl_output_done,
+    &on_wl_output_scale,
+    &on_wl_output_name,
+    &on_wl_output_desc,
+};
+
+bool is_interesting_wl_global(const char* iface) {
+    if (!iface) return false;
+    return strstr(iface, "output") != nullptr || strstr(iface, "present") != nullptr ||
+           strstr(iface, "tizen") != nullptr || strstr(iface, "compositor") != nullptr ||
+           strstr(iface, "dmabuf") != nullptr || strstr(iface, "tbm") != nullptr ||
+           strstr(iface, "drm") != nullptr || strstr(iface, "refresh") != nullptr ||
+           strstr(iface, "frame") != nullptr || strstr(iface, "policy") != nullptr;
+}
+
+void on_wl_global(void* data, void* registry, uint32_t name, const char* interface, uint32_t version) {
+    auto* ctx = static_cast<WlProbeCtx*>(data);
+    if (is_interesting_wl_global(interface)) {
+        if (!ctx->globals.empty()) ctx->globals += ' ';
+        ctx->globals += interface;
+        ctx->globals += 'v';
+        ctx->globals += std::to_string(version);
+    }
+    if (interface && strcmp(interface, "wl_output") == 0 && ctx->bind_fn && ctx->add_listener && ctx->output_iface) {
+        const uint32_t bind_ver = std::min<uint32_t>(version, 2u);
+        void* proxy = ctx->bind_fn(registry, 0u /* WL_REGISTRY_BIND */, ctx->output_iface, bind_ver, name,
+                                   ctx->output_iface->name, bind_ver, static_cast<void*>(nullptr));
+        if (proxy) {
+            auto info = std::make_unique<WlOutputInfo>();
+            info->name = name;
+            info->proxy = proxy;
+            ctx->add_listener(proxy, reinterpret_cast<void (**)(void)>(const_cast<WlOutputListener*>(&kWlOutputListener)),
+                              info.get());
+            ctx->outputs.push_back(std::move(info));
+        }
+    }
+}
+
+void on_wl_global_remove(void*, void*, uint32_t) {}
+
+const WlRegistryListener kWlRegistryListener = {
+    &on_wl_global,
+    &on_wl_global_remove,
+};
+
+void probe_drm_sysfs() {
+    DIR* dir = opendir("/sys/class/drm");
+    if (!dir) {
+        OLOG("ui probe: /sys/class/drm unreadable");
+        return;
+    }
+    std::string summary;
+    while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string base = std::string("/sys/class/drm/") + ent->d_name;
+        FILE* sf = fopen((base + "/status").c_str(), "r");
+        if (!sf) continue;
+        char st[64]{};
+        if (fgets(st, sizeof(st), sf)) {
+            st[strcspn(st, "\r\n")] = '\0';
+        }
+        fclose(sf);
+        if (strcmp(st, "connected") != 0) continue;
+        std::string modes;
+        if (FILE* mf = fopen((base + "/modes").c_str(), "r")) {
+            char line[64]{};
+            int count = 0;
+            while (count < 8 && fgets(line, sizeof(line), mf)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (!line[0]) continue;
+                if (!modes.empty()) modes += ',';
+                modes += line;
+                ++count;
+            }
+            fclose(mf);
+        }
+        if (!summary.empty()) summary += "; ";
+        summary += ent->d_name;
+        summary += '=';
+        summary += modes.empty() ? st : modes;
+    }
+    closedir(dir);
+    OLOG("ui probe: drm=%s", summary.empty() ? "none" : summary.c_str());
+}
+
+void probe_loaded_gfx_libs() {
+    static const char* kLibs[] = {
+        "libdali2-adaptor.so", "libdali2-adaptor.so.2", "libdali2-core.so",
+        "libdali2-core.so.2",  "libecore_wl2.so.1",     "libwayland-client.so.0",
+        "libEGL.so.1",         "libGLESv2.so.2",
+    };
+    std::string loaded;
+    for (const char* name : kLibs) {
+        void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD | RTLD_LOCAL);
+        if (h) {
+            if (!loaded.empty()) loaded += ' ';
+            loaded += name;
+            dlclose(h);
+        }
+    }
+    OLOG("ui probe: gfx_libs=%s", loaded.empty() ? "none" : loaded.c_str());
+}
+
+}  // namespace
+#endif
+
+void omega_ui_probe(void) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+#ifdef __linux__
+    probe_loaded_gfx_libs();
+    probe_drm_sysfs();
+
+    void* wl = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!wl) {
+        OLOG("ui probe: libwayland-client.so.0 dlopen failed: %s", dlerror());
+        return;
+    }
+    using ConnectFn = void* (*)(const char*);
+    using DisconnectFn = void (*)(void*);
+    using RoundtripFn = int (*)(void*);
+    using MarshalCtorFn = void* (*)(void*, uint32_t, const WlInterface*, ...);
+    using ProxyDestroyFn = void (*)(void*);
+
+    auto wl_connect = reinterpret_cast<ConnectFn>(dlsym(wl, "wl_display_connect"));
+    auto wl_disconnect = reinterpret_cast<DisconnectFn>(dlsym(wl, "wl_display_disconnect"));
+    auto wl_roundtrip = reinterpret_cast<RoundtripFn>(dlsym(wl, "wl_display_roundtrip"));
+    auto wl_ctor = reinterpret_cast<MarshalCtorFn>(dlsym(wl, "wl_proxy_marshal_constructor"));
+    auto wl_ctor_v = reinterpret_cast<WlProbeCtx::BindFn>(dlsym(wl, "wl_proxy_marshal_constructor_versioned"));
+    auto wl_add_listener = reinterpret_cast<WlProbeCtx::AddListenerFn>(dlsym(wl, "wl_proxy_add_listener"));
+    auto wl_proxy_destroy = reinterpret_cast<ProxyDestroyFn>(dlsym(wl, "wl_proxy_destroy"));
+    auto wl_reg_iface = reinterpret_cast<const WlInterface*>(dlsym(wl, "wl_registry_interface"));
+    auto wl_out_iface = reinterpret_cast<const WlInterface*>(dlsym(wl, "wl_output_interface"));
+
+    if (!wl_connect || !wl_disconnect || !wl_roundtrip || !wl_ctor || !wl_ctor_v || !wl_add_listener ||
+        !wl_proxy_destroy || !wl_reg_iface || !wl_out_iface) {
+        OLOG("ui probe: libwayland-client missing expected symbols");
+        dlclose(wl);
+        return;
+    }
+
+    void* disp = wl_connect(nullptr);
+    if (!disp) {
+        OLOG("ui probe: wl_display_connect(NULL) failed (WAYLAND_DISPLAY=%s)",
+             getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "unset");
+        dlclose(wl);
+        return;
+    }
+
+    void* reg = wl_ctor(disp, 1u /* WL_DISPLAY_GET_REGISTRY */, wl_reg_iface, static_cast<void*>(nullptr));
+    if (reg) {
+        WlProbeCtx ctx;
+        ctx.bind_fn = wl_ctor_v;
+        ctx.add_listener = wl_add_listener;
+        ctx.output_iface = wl_out_iface;
+        wl_add_listener(reg, reinterpret_cast<void (**)(void)>(const_cast<WlRegistryListener*>(&kWlRegistryListener)),
+                        &ctx);
+        wl_roundtrip(disp);  // discover globals & bind wl_output(s)
+        wl_roundtrip(disp);  // receive wl_output geometry/mode/scale events
+
+        OLOG("ui probe: wl_globals=%s", ctx.globals.empty() ? "none" : ctx.globals.c_str());
+        if (ctx.outputs.empty()) {
+            OLOG("ui probe: wl_outputs=0");
+        }
+        for (size_t i = 0; i < ctx.outputs.size(); ++i) {
+            const auto& o = *ctx.outputs[i];
+            OLOG("ui probe: wl_output#%zu id=%u pos=%d,%d phys=%dx%dmm scale=%d transform=%d make=%s model=%s",
+                 i, o.name, o.x, o.y, o.phys_w, o.phys_h, o.scale, o.transform,
+                 o.make.empty() ? "-" : o.make.c_str(), o.model.empty() ? "-" : o.model.c_str());
+            for (const auto& m : o.modes) {
+                OLOG("ui probe: wl_output#%zu mode=%dx%d refresh=%.2fHz (%dmHz) flags=0x%x%s%s", i, m.w, m.h,
+                     m.refresh_mhz / 1000.0, m.refresh_mhz, m.flags, (m.flags & 1u) ? " current" : "",
+                     (m.flags & 2u) ? " preferred" : "");
+            }
+            if (o.proxy) wl_proxy_destroy(o.proxy);
+        }
+        wl_proxy_destroy(reg);
+    } else {
+        OLOG("ui probe: wl_display_get_registry failed");
+    }
+    wl_disconnect(disp);
+    dlclose(wl);
+#else
+    OLOG("ui probe: non-linux host");
+#endif
 }
 
 namespace {

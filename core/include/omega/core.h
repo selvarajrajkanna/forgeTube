@@ -32,6 +32,9 @@ OMEGA_API void omega_log_init_udp(const char* host, int port);
 OMEGA_API void omega_log_line(const char* text);
 // Copies the last `max_lines` log lines, '\n'-separated, into buf. Returns the length written.
 OMEGA_API int omega_log_tail(char* buf, int buf_size, int max_lines);
+// Probes the TV's Wayland compositor outputs (wl_output modes & refresh mHz), globals, and loaded
+// graphics libraries once, logging results to omega.log. Safe to call from a background thread.
+OMEGA_API void omega_ui_probe(void);
 
 typedef struct omega_player omega_player;
 

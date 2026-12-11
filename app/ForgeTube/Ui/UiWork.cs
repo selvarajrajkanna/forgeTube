@@ -17,7 +17,9 @@ namespace ForgeTube.Ui
 
         private static readonly List<Func<bool>> pumps = new List<Func<bool>>();
         private static readonly Stopwatch clock = Stopwatch.StartNew();
+        private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
         private static long lastKey = -QuietMs;
+        private static long lastTickTicks;
         private static Timer timer;
         private static bool running;
         private static int next;
@@ -46,6 +48,7 @@ namespace ForgeTube.Ui
             if (!running)
             {
                 running = true;
+                lastTickTicks = 0;
                 timer.Start();
             }
         }
@@ -57,13 +60,23 @@ namespace ForgeTube.Ui
 
         private static bool Tick(object sender, Timer.TickEventArgs e)
         {
+            long tickStartTicks = Stopwatch.GetTimestamp();
+            double gapMs = lastTickTicks != 0 ? (tickStartTicks - lastTickTicks) * TicksToMs : 0.0;
+            lastTickTicks = tickStartTicks;
+
             long start = clock.ElapsedMilliseconds;
             bool moving = Moving;
+            int units = 0;
             do
             {
                 if (pumps.Count == 0)
                 {
                     running = false;
+                    lastTickTicks = 0;
+                    if (units > 0 || gapMs > 0.0)
+                    {
+                        UiDiag.RecordUiWork(gapMs, (Stopwatch.GetTimestamp() - tickStartTicks) * TicksToMs, units, moving);
+                    }
                     return false;
                 }
                 next %= pumps.Count;
@@ -78,6 +91,7 @@ namespace ForgeTube.Ui
                     UiGuard.Report("UiWork", ex);
                     more = false;
                 }
+                units++;
                 if (more)
                 {
                     next++;
@@ -88,6 +102,7 @@ namespace ForgeTube.Ui
                 }
             }
             while (!moving && clock.ElapsedMilliseconds - start < BudgetMs);
+            UiDiag.RecordUiWork(gapMs, (Stopwatch.GetTimestamp() - tickStartTicks) * TicksToMs, units, moving);
             return true;
         }
     }
