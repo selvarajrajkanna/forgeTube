@@ -103,7 +103,7 @@ private:
         std::atomic<bool> demux_ready{false};
         std::atomic<bool> ready_to_feed{false};
         std::atomic<bool> packet_fed{false};
-        std::atomic<bool> waiting_clock{false};  // feed_loop is blocked on position_ms_ advancing
+        std::atomic<int64_t> wake_pos_ms{INT64_MAX};  // feed_loop is blocked until position_ms_ >= wake_pos_ms
         std::atomic<bool> active{true};  // cleared to stop this track's threads (seek)
         std::atomic<bool> reconnecting{false};
         std::vector<media::Segment> segments;

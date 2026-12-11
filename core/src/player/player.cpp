@@ -1176,13 +1176,14 @@ void Player::feed_loop(Track& t) {
         // Pace submission on the playback clock so ESPlayer never holds more than feed_ahead_ms
         // (keeps memory bounded and makes seeks / quality switches cheap). Paused => clock frozen => we wait.
         if (s.pts_ms > position_ms_.load(std::memory_order_relaxed) + cfg_.feed_ahead_ms) {
+            const int64_t need_pos = s.pts_ms - cfg_.feed_ahead_ms;
             std::unique_lock<std::mutex> lock(t.mutex);
-            t.waiting_clock.store(true, std::memory_order_seq_cst);
+            t.wake_pos_ms.store(need_pos, std::memory_order_seq_cst);
             t.cv.wait(lock, [&] {
                 return !running_ || !t.active ||
-                       s.pts_ms <= position_ms_.load(std::memory_order_seq_cst) + cfg_.feed_ahead_ms;
+                       position_ms_.load(std::memory_order_seq_cst) >= need_pos;
             });
-            t.waiting_clock.store(false, std::memory_order_relaxed);
+            t.wake_pos_ms.store(INT64_MAX, std::memory_order_relaxed);
         }
         if (!running_ || !t.active) break;
         if (s.pts_ms < 0) continue;
@@ -1292,7 +1293,7 @@ void Player::control_loop() {
             int64_t new_pos = static_cast<int64_t>(pos);
             if (new_pos != position_ms_.exchange(new_pos, std::memory_order_seq_cst)) {
                 for (Track* t : {&video_, &audio_}) {
-                    if (t->waiting_clock.load(std::memory_order_seq_cst)) notify_track(*t);
+                    if (new_pos >= t->wake_pos_ms.load(std::memory_order_seq_cst)) notify_track(*t);
                 }
             }
             if (!paused_ && !eos_ && have_poll_pos) {

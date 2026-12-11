@@ -114,6 +114,37 @@ namespace ForgeTube.Ui
                 }
             }
 
+            public bool TryGetStats(out NativeCore.PlayerStats result)
+            {
+                IntPtr p;
+                lock (gate)
+                {
+                    if (closing || destroyed || ptr == IntPtr.Zero)
+                    {
+                        result = default;
+                        return false;
+                    }
+                    activeCalls++;
+                    p = ptr;
+                }
+                try
+                {
+                    NativeCore.PlayerGetStats(p, out result);
+                    return true;
+                }
+                finally
+                {
+                    lock (gate)
+                    {
+                        activeCalls--;
+                        if (activeCalls == 0)
+                        {
+                            System.Threading.Monitor.PulseAll(gate);
+                        }
+                    }
+                }
+            }
+
             public bool TryUse(Action<IntPtr> action)
             {
                 IntPtr p;
@@ -1199,8 +1230,18 @@ namespace ForgeTube.Ui
             Toast(subscribe ? T("Subscription added") : T("Subscription removed"));
         }
 
+        private bool loadingShown = true;
+        private Func<bool> tickCallback;
+
+        private bool TickStep()
+        {
+            OnTick();
+            return !closing;
+        }
+
         private void ShowLoading(string text, bool opaque)
         {
+            loadingShown = true;
             stateLabel.Text = text;
             stateLabel.Show();
             if (!spinner.Visibility)
@@ -1234,17 +1275,19 @@ namespace ForgeTube.Ui
                 tick.Dispose();
             }
             tickIntervalMs = ms;
+            tickCallback ??= TickStep;
             tick = new Timer(ms);
-            tick.Tick += (s, e) => UiGuard.Tick("PlayerScreen.OnTick", () => { OnTick(); return !closing; });
+            tick.Tick += (s, e) => UiGuard.Tick("PlayerScreen.OnTick", tickCallback);
             tick.Start();
         }
 
         private void HideLoading()
         {
-            if (!stateLabel.Visibility && !backdrop.Visibility)
+            if (!loadingShown)
             {
                 return;
             }
+            loadingShown = false;
             stateLabel.Hide();
             spinner.Hide();
             spin?.Stop();
@@ -1491,7 +1534,7 @@ namespace ForgeTube.Ui
             using var _prof = Util.Prof.Scope("ui.Player.OnTick");
             DateTime now = DateTime.Now;
             PlayerHandle h = playerHandle;
-            bool hasPlayer = h != null && h.TryUse(p => NativeCore.PlayerGetStats(p, out stats));
+            bool hasPlayer = h != null && h.TryGetStats(out stats);
             if (hasPlayer)
             {
                 if (stats.State < 0)
@@ -2056,7 +2099,7 @@ namespace ForgeTube.Ui
                 return;
             }
             NativeCore.PlayerStats now = default;
-            if (!h.TryUse(p => NativeCore.PlayerGetStats(p, out now)))
+            if (!h.TryGetStats(out now))
             {
                 return;
             }
