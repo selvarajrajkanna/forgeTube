@@ -17,6 +17,7 @@
 #include "net/http.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
+#include "util/prof.h"
 
 // The EJS solver bundles, embedded at build time (CMakeLists.txt).
 extern const char omega_ejs_lib[];
@@ -404,6 +405,7 @@ void Decipher::set_cache_dir(const std::string& dir) {
 }
 
 bool Decipher::ensure(std::string& error) {
+    OMEGA_PROF("decipher.ensure");
     net::CancelToken* caller_ct = net::CancelScope::current();
     std::string cache_dir;
     std::string known_id;

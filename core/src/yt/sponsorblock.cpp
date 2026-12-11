@@ -4,6 +4,7 @@
 
 #include "net/http.h"
 #include "util/log.h"
+#include "util/prof.h"
 #include "util/remote_config.h"
 #include "util/yjson.h"
 
@@ -35,6 +36,7 @@ std::string sha256_hex(const std::string& s) {
 }  // namespace
 
 bool sponsor_segments(const std::string& video_id, std::vector<SkipSegment>& out, std::string& error) {
+    OMEGA_PROF("yt.sponsorblock");
     out.clear();
     net::Request req;
     req.url = cfg::str({"sponsorblock", "api"}) + "/api/skipSegments/" + sha256_hex(video_id).substr(0, 4) +

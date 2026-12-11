@@ -18,6 +18,7 @@ namespace ForgeTube.Ui
         private static readonly List<Func<bool>> pumps = new List<Func<bool>>();
         private static readonly Stopwatch clock = Stopwatch.StartNew();
         private static long lastKey = -QuietMs;
+        private static long lastTickTicks;
         private static Timer timer;
         private static bool running;
         private static int next;
@@ -46,6 +47,7 @@ namespace ForgeTube.Ui
             if (!running)
             {
                 running = true;
+                lastTickTicks = 0;
                 timer.Start();
             }
         }
@@ -57,6 +59,12 @@ namespace ForgeTube.Ui
 
         private static bool Tick(object sender, Timer.TickEventArgs e)
         {
+            long tickT0 = Util.Prof.Now();
+            if (lastTickTicks != 0)
+            {
+                Util.Prof.RecordTicks("ui.UiWork.gap", lastTickTicks);
+            }
+            lastTickTicks = tickT0;
             long start = clock.ElapsedMilliseconds;
             bool moving = Moving;
             do
@@ -64,6 +72,8 @@ namespace ForgeTube.Ui
                 if (pumps.Count == 0)
                 {
                     running = false;
+                    lastTickTicks = 0;
+                    Util.Prof.RecordTicks("ui.UiWork.tick", tickT0);
                     return false;
                 }
                 next %= pumps.Count;
@@ -88,6 +98,7 @@ namespace ForgeTube.Ui
                 }
             }
             while (!moving && clock.ElapsedMilliseconds - start < BudgetMs);
+            Util.Prof.RecordTicks("ui.UiWork.tick", tickT0);
             return true;
         }
     }

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "util/log.h"
+#include "util/prof.h"
 
 extern const char omega_cacert_pem[];  // generated from the Mozilla CA bundle (see CMakeLists.txt)
 
@@ -520,7 +521,12 @@ int connect_tcp(const std::string& host, const std::string& port, bool large_rcv
     std::string key = host + ":" + port;
     auto cached = dns_cache().lookup(key);
     if (!cached.empty()) {
-        int fd = connect_addrs(cached, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
+        OMEGA_PROF_COUNT("http.dns_hit", 1);
+        int fd = -1;
+        {
+            OMEGA_PROF("http.tcp_connect");
+            fd = connect_addrs(cached, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
+        }
         if (fd >= 0) {
             // Persist promoted winning address order so slow/broken IPv6 isn't retried first.
             dns_cache().put(key, std::move(cached));
@@ -530,9 +536,18 @@ int connect_tcp(const std::string& host, const std::string& port, bool large_rcv
         dns_cache().invalidate(key);
     }
 
-    auto addrs = resolve_dns(host, port, error);
+    OMEGA_PROF_COUNT("http.dns_miss", 1);
+    std::vector<CachedAddr> addrs;
+    {
+        OMEGA_PROF("http.dns");
+        addrs = resolve_dns(host, port, error);
+    }
     if (addrs.empty()) return -1;
-    int fd = connect_addrs(addrs, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
+    int fd = -1;
+    {
+        OMEGA_PROF("http.tcp_connect");
+        fd = connect_addrs(addrs, host, large_rcvbuf, aborted, error, register_fd, clear_fd);
+    }
     if (fd >= 0) dns_cache().put(key, std::move(addrs));
     return fd;
 }
@@ -664,6 +679,7 @@ public:
     }
 
     bool handshake(const std::string& host, const std::string& port, std::string& error) {
+        OMEGA_PROF("http.tls_handshake");
         TlsContext& ctx = tls();
         if (!ctx.ok) {
             error = "tls unavailable";
@@ -1290,6 +1306,7 @@ bool read_compressed(Connection& conn, bool gzip, std::string& out, size_t limit
 }
 
 Response fetch(const Request& req, size_t max_body) {
+    OMEGA_PROF("http.fetch");
     Response res;
     Url first_url;
     std::string initial_key;
@@ -1368,6 +1385,7 @@ RangeReader::RangeReader(std::string url, Headers headers, uint64_t chunk_size, 
 }
 
 bool RangeReader::open_next() {
+    OMEGA_PROF("range.open_next");
     if (total_ >= 0 && static_cast<int64_t>(pos_) >= total_) {
         eof_ = true;
         return false;
@@ -1523,6 +1541,7 @@ size_t RangeReader::read(void* dst, size_t n) {
         }
         total += got;
         pos_ += got;
+        OMEGA_PROF_COUNT("net.media_bytes", got);
     }
     return total;
 }

@@ -178,6 +178,21 @@ namespace ForgeTube
                 sb.Append("=== crash ===\n").Append(Redact(crash)).Append("\n\n");
             }
             sb.Append("=== this session ===\n").Append(RedactLog(LogFile("omega.log"))).Append('\n');
+            sb.Append("=== profiler (managed) ===\n").Append(Util.Prof.DumpManaged()).Append('\n');
+            if (CoreLoaded)
+            {
+                try
+                {
+                    string nativeProf = NativeCore.ProfDump();
+                    if (!string.IsNullOrEmpty(nativeProf))
+                    {
+                        sb.Append("=== profiler (native) ===\n").Append(nativeProf).Append('\n');
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
             sb.Append("=== previous session ===\n").Append(RedactLog(LogFile("omega.log.prev")));
             return sb.ToString();
         }

@@ -312,8 +312,12 @@ namespace ForgeTube.Ui
         private CaptionCue shownCue0, shownCue1;
         private bool captionsAutoPicked;
 
+        private readonly long createdTicks;
+
         public PlayerScreen(App app, VideoItem item, long startMs = -1, int maxHeight = 0) : base(app)
         {
+            createdTicks = Util.Prof.Now();
+            using var _prof = Util.Prof.Scope("ui.PlayerScreen.ctor");
             this.item = item;
             this.maxHeight = maxHeight > 0 ? maxHeight : app.Config.Player.MaxHeight;
             audioTrack = app.Config.Player.AudioLang;
@@ -1377,6 +1381,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            using var _prof = Util.Prof.Scope("ui.Player.OnTick");
             DateTime now = DateTime.Now;
             PlayerHandle h = playerHandle;
             bool hasPlayer = h != null && h.TryUse(p => NativeCore.PlayerGetStats(p, out stats));
@@ -1414,6 +1419,7 @@ namespace ForgeTube.Ui
                 if (stats.State == 3 && !playbackStarted)
                 {
                     playbackStarted = true;
+                    Util.Prof.RecordTicks("ui.Player.ClickToPlay", createdTicks);
                     chromeUntil = now.AddSeconds(App.Config.Player.OsdTimeoutSeconds);
                 }
                 if (stats.State == 3 && (now - lastSave).TotalSeconds > 10)

@@ -19,6 +19,7 @@ namespace ForgeTube
 
         protected override void OnCreate()
         {
+            long onCreateT0 = Util.Prof.Now();
             base.OnCreate();
             BugReport.Init(DirectoryInfo.Data);
             UiGuard.Init(this);
@@ -30,9 +31,11 @@ namespace ForgeTube
             MediaKeyGrabber.GrabMediaKeys(window);
 
             string crash = BugReport.TakeCrash();
+            long splashT0 = Util.Prof.Now();
             splash = new Splash(() => Home != null && Home.HasContent);
             splash.Closed += () => UiGuard.Run("splash closed", () =>
             {
+                Util.Prof.RecordTicks("app.Splash.visible", splashT0);
                 splash = null;
                 if (crash != null && !ShowingReport)
                 {
@@ -43,6 +46,7 @@ namespace ForgeTube
 
             string resDir = DirectoryInfo.Resource;
             string dataDir = DirectoryInfo.Data;
+            Util.Prof.RecordTicks("app.OnCreate", onCreateT0);
             UiGuard.Fire("startup", () => StartAppAsync(window, resDir, dataDir));
         }
 
@@ -50,20 +54,27 @@ namespace ForgeTube
         {
             try
             {
-                await System.Threading.Tasks.Task.Run(() =>
+                using (Util.Prof.Scope("app.StartAsync.coreInit"))
                 {
-                    // Managed first: the UI language for the report screen if the core does not load.
-                    Config = AppConfig.Load(dataDir);
-                    Ui.Widgets.ClearQrCache();
-                    NativeCore.EnsureLoaded();
-                    EnableDevLog(resDir);
-                    NativeCore.Init(dataDir);
-                    BugReport.CoreLoaded = true;
-                    LocalStore.Init(dataDir);
-                    NativeCore.SetLocale(Config.Language, Config.Region);
-                });
+                    await System.Threading.Tasks.Task.Run(() =>
+                    {
+                        // Managed first: the UI language for the report screen if the core does not load.
+                        Config = AppConfig.Load(dataDir);
+                        Ui.Widgets.ClearQrCache();
+                        NativeCore.EnsureLoaded();
+                        EnableDevLog(resDir);
+                        NativeCore.Init(dataDir);
+                        BugReport.CoreLoaded = true;
+                        LocalStore.Init(dataDir);
+                        NativeCore.SetLocale(Config.Language, Config.Region);
+                    });
+                }
                 EcoreWindow = GetEcoreWindow(window);
-                Home = new HomeScreen(this);
+                Util.Prof.AttachWindow(window);
+                using (Util.Prof.Scope("ui.HomeScreen.ctor"))
+                {
+                    Home = new HomeScreen(this);
+                }
                 Home.InitialFeedLoaded += () => UiGuard.Fire("remote config", RefreshRemote);
                 Push(Home);
                 splash?.RaiseToTop();
@@ -124,6 +135,7 @@ namespace ForgeTube
 
         public void Push(Screen screen)
         {
+            long t0 = Util.Prof.Now();
             Screen top = stack.Count > 0 ? stack[stack.Count - 1] : null;
             if (top != null)
             {
@@ -155,6 +167,7 @@ namespace ForgeTube
                 }
                 throw;
             }
+            Util.Prof.RecordTicks("ui.Push." + screen.GetType().Name, t0);
         }
 
         private bool ShowingReport => stack.Count > 0 && (stack[stack.Count - 1] is ReportScreen || stack[stack.Count - 1] is SafeErrorScreen);
@@ -384,21 +397,25 @@ namespace ForgeTube
             {
                 return;
             }
+            long t0 = Util.Prof.Now();
             string key = e.Key.KeyPressedName;
             if (e.Key.KeyCode == 65376 && string.IsNullOrEmpty(key))
             {
                 key = "Done";
             }
+            string screenName = stack[stack.Count - 1].GetType().Name;
             UiWork.KeyPressed();   // deferred card filling yields to navigation
             if (dialog != null)
             {
                 dialog.OnKey(key);
-                return;
             }
-            if (!stack[stack.Count - 1].OnKey(key) && (key == "XF86Back" || key == "Escape"))
+            else if (!stack[stack.Count - 1].OnKey(key) && (key == "XF86Back" || key == "Escape"))
             {
                 Pop();
             }
+            Util.Prof.RecordTicks("ui.key", t0);
+            Util.Prof.RecordTicks("ui.key." + screenName, t0);
+            Util.Prof.OnNavigationKey(key ?? "", screenName);
         }
 
         protected override void OnResume()

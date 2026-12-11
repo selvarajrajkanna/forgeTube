@@ -109,6 +109,7 @@ namespace ForgeTube.Ui
         // When deferCards is true (off-screen shelf materialized incrementally), cards are built 1 per UiWork tick.
         public void Seed(List<VideoItem> newItems, string nextContinuation, bool deferCards = false)
         {
+            using var _prof = Util.Prof.Scope("ui.FeedRow.Seed");
             fresh = true;
             continuation = nextContinuation ?? "";
             if (deferCards && activeCards.Count == 0 && !focused)
@@ -341,6 +342,7 @@ namespace ForgeTube.Ui
         // True view-pool virtualization: only cards around FocusIndex exist in activeCards; far ones recycle.
         private void UpdateVisible()
         {
+            using var _prof = Util.Prof.Scope("ui.FeedRow.UpdateVis");
             int keepMin = Math.Max(0, FocusIndex - 3);
             int keepMax = Math.Min(items.Count - 1, FocusIndex + VisibleAhead + 2);
             recycleScratch.Clear();

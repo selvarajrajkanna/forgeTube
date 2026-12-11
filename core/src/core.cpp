@@ -25,6 +25,7 @@
 #include "player/player.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
+#include "util/prof.h"
 #include "util/remote_config.h"
 #include "util/yjson.h"
 #include "yt/auth.h"
@@ -140,6 +141,14 @@ int omega_log_tail(char* buf, int buf_size, int max_lines) {
     memcpy(buf, joined.data(), n);
     buf[n] = '\0';
     return static_cast<int>(n);
+}
+
+char* omega_prof_dump(void) {
+    std::string text = omega::prof::dump();
+    char* out = static_cast<char*>(malloc(text.size() + 1));
+    if (!out) return nullptr;
+    memcpy(out, text.data(), text.size() + 1);
+    return out;
 }
 
 namespace {
@@ -386,6 +395,7 @@ void omega_yt_preload(const char* video_id) {
 omega_player* omega_player_create_youtube(void* window, int width, int height, const char* video_id,
                                           int max_height, const char* codecs, int64_t start_ms,
                                           const char* audio_track) {
+    OMEGA_PROF("play.create_youtube");
     const uint64_t create_gen = g_player_create_gen.load(std::memory_order_acquire);
     auto cancel_tok = std::make_shared<omega::net::CancelToken>();
     {
@@ -443,6 +453,9 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
         st.entry.video_id.clear();
     }
     if (is_cancelled()) return return_cancelled();
+    if (used_preload) {
+        OMEGA_PROF_COUNT("play.preload_hit", 1);
+    }
     if (!used_preload && !client.player(vid, info, error)) {
         bool recovered = false;
         if (!skipped_clients.empty() && !is_cancelled()) {
@@ -1140,6 +1153,7 @@ char* omega_sb_segments(const char* video_id) {
 }
 
 void omega_init(const char* data_dir) {
+    OMEGA_PROF("core.init");
     std::string dir = data_dir ? data_dir : "";
     if (!dir.empty() && dir.back() != '/') dir += '/';
     if (!dir.empty()) {

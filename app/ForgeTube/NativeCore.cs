@@ -51,6 +51,7 @@ namespace ForgeTube
         }
 
         private static void* Export(string name) => (void*)NativeLibrary.GetExport(libHandle, name);
+        private static void* TryExport(string name) => NativeLibrary.TryGetExport(libHandle, name, out IntPtr addr) ? (void*)addr : null;
 
         // app/ForgeTube/lib/libomegacore.so at runtime: a sibling of the resource folder.
         internal static string CorePath()
@@ -86,7 +87,7 @@ namespace ForgeTube
         private static delegate* unmanaged[Cdecl, SuppressGCTransition]<double, void> _setDefaultPlaybackRate;
         private static delegate* unmanaged[Cdecl, SuppressGCTransition]<void> _playerCancelPending;
 
-        private static delegate* unmanaged[Cdecl]<IntPtr> _playerLastError, _configRefresh, _authStatus, _authBegin, _authAccount, _authAccounts;
+        private static delegate* unmanaged[Cdecl]<IntPtr> _playerLastError, _configRefresh, _authStatus, _authBegin, _authAccount, _authAccounts, _profDump;
         private static delegate* unmanaged[Cdecl]<int> _reportAvailable, _btAudioDelayMs;
         private static delegate* unmanaged[Cdecl]<void> _authSignOut, _ytPrewarmDecipher, _ytPrewarmVisitor, _cancelLeave;
         private static delegate* unmanaged[Cdecl]<IntPtr> _cancelCreate;
@@ -120,6 +121,7 @@ namespace ForgeTube
             _logInitUdp = (delegate* unmanaged[Cdecl]<byte*, int, void>)Export("omega_log_init_udp");
             _logLine = (delegate* unmanaged[Cdecl]<byte*, void>)Export("omega_log_line");
             _logTail = (delegate* unmanaged[Cdecl]<byte*, int, int, int>)Export("omega_log_tail");
+            _profDump = (delegate* unmanaged[Cdecl]<IntPtr>)TryExport("omega_prof_dump");
             _tlsInfo = (delegate* unmanaged[Cdecl]<byte*, int, int>)Export("omega_tls_info");
             _playerCreateYouTube = (delegate* unmanaged[Cdecl]<IntPtr, int, int, byte*, int, byte*, long, byte*, IntPtr>)Export("omega_player_create_youtube");
             _ytPreload = (delegate* unmanaged[Cdecl]<byte*, void>)Export("omega_yt_preload");
@@ -423,6 +425,21 @@ namespace ForgeTube
         public static void Free(IntPtr p) => _free(p);
 
         public static string Version => Marshal.PtrToStringUTF8((IntPtr)_version()) ?? "";
+
+        public static string ProfDump()
+        {
+            if (_profDump == null) return "";
+            IntPtr p = _profDump();
+            if (p == IntPtr.Zero) return "";
+            try
+            {
+                return Marshal.PtrToStringUTF8(p) ?? "";
+            }
+            finally
+            {
+                Free(p);
+            }
+        }
 
         public static string TlsInfo()
         {

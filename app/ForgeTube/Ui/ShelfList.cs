@@ -186,6 +186,7 @@ namespace ForgeTube.Ui
 
         private void MaterializeShelf(Shelf s, List<FeedRow> reuse = null, bool deferCards = false)
         {
+            using var _prof = Util.Prof.Scope("ui.ShelfList.MatShelf");
             string title = s.Title.Length > 0 ? s.Title : T("Recommended");
             int i = rows.Count;
             FeedRow row = reuse != null && i < reuse.Count && reuse[i]?.Title == title ? reuse[i] : null;
@@ -273,30 +274,33 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
-            ClearPlaceholders();
-            List<FeedRow> reuse = null;
-            if (!fresh)
+            using (Util.Prof.Scope("ui.ShelfList.OnPage"))
             {
-                // The first network page replaces the cached rows (keeping the focused row index, and the rows
-                // and cards that show the same thing).
-                fresh = true;
-                pendingShelves.Clear();
-                reuse = new List<FeedRow>(rows);
-                rows.Clear();
-            }
-            continuation = page.Continuation;
-            AddShelves(page.Shelves, reuse);
-            foreach (FeedRow r in reuse ?? new List<FeedRow>())
-            {
-                if (r != null)
+                ClearPlaceholders();
+                List<FeedRow> reuse = null;
+                if (!fresh)
                 {
-                    content.Remove(r);
-                    r.Dispose();
+                    // The first network page replaces the cached rows (keeping the focused row index, and the rows
+                    // and cards that show the same thing).
+                    fresh = true;
+                    pendingShelves.Clear();
+                    reuse = new List<FeedRow>(rows);
+                    rows.Clear();
                 }
+                continuation = page.Continuation;
+                AddShelves(page.Shelves, reuse);
+                foreach (FeedRow r in reuse ?? new List<FeedRow>())
+                {
+                    if (r != null)
+                    {
+                        content.Remove(r);
+                        r.Dispose();
+                    }
+                }
+                focus = Math.Min(focus, Math.Max(0, rows.Count - 1));
+                status.Text = rows.Count == 0 ? T("No videos") : "";
+                AfterChange();
             }
-            focus = Math.Min(focus, Math.Max(0, rows.Count - 1));
-            status.Text = rows.Count == 0 ? T("No videos") : "";
-            AfterChange();
             MaybePrefetch();
         }
 

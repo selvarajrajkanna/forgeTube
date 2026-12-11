@@ -177,6 +177,8 @@ private:
     std::mutex refresh_mutex_;
     Clock::time_point last_refresh_{};
     std::atomic<int64_t> started_at_ms_{0};
+    std::atomic<int64_t> prepare_started_us_{0};
+    std::atomic<int64_t> seek_started_us_{0};
 };
 
 }  // namespace omega

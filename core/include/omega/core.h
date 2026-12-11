@@ -32,6 +32,8 @@ OMEGA_API void omega_log_init_udp(const char* host, int port);
 OMEGA_API void omega_log_line(const char* text);
 // Copies the last `max_lines` log lines, '\n'-separated, into buf. Returns the length written.
 OMEGA_API int omega_log_tail(char* buf, int buf_size, int max_lines);
+// Returns a malloc'ed UTF-8 profiling report (native timings, counters, per-thread CPU & RSS). Free with omega_free().
+OMEGA_API char* omega_prof_dump(void);
 
 typedef struct omega_player omega_player;
 

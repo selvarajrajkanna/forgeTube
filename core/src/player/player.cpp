@@ -13,6 +13,7 @@
 
 #include "net/http.h"
 #include "util/log.h"
+#include "util/prof.h"
 
 namespace omega {
 namespace {
@@ -239,12 +240,22 @@ bool Player::start() {
             src.http->set_hooks(std::move(hooks));
         }
         net::StreamSource* http = src.http.get();
-        src.reader = media::open_demuxer([http](void* dst, size_t n) { return http->read(dst, n); });
-        if (!src.reader->read_header()) {
-            results[idx].refused = http->refused();
-            results[idx].error = std::string(stream_name(t.type)) + " demux: " + src.reader->error() +
-                                 (http->error().empty() ? "" : " / http: " + http->error());
-            return;
+        {
+            const auto hdr_t0 = Clock::now();
+            src.reader = media::open_demuxer([http](void* dst, size_t n) { return http->read(dst, n); });
+            const bool hdr_ok = src.reader->read_header();
+            const auto hdr_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - hdr_t0).count();
+            if (t.type == esp::STREAM_VIDEO) {
+                OMEGA_PROF_US("demux.video.header", hdr_us);
+            } else {
+                OMEGA_PROF_US("demux.audio.header", hdr_us);
+            }
+            if (!hdr_ok) {
+                results[idx].refused = http->refused();
+                results[idx].error = std::string(stream_name(t.type)) + " demux: " + src.reader->error() +
+                                     (http->error().empty() ? "" : " / http: " + http->error());
+                return;
+            }
         }
         t.info = src.reader->track();
         t.segments = src.reader->take_segments();
@@ -296,6 +307,7 @@ bool Player::start() {
         if (cached != 0) {
             const int init_bits = cached > 0 ? cached : 32;
             dsp = std::make_unique<audio::Pipeline>();
+            OMEGA_PROF("dsp.init");
             if (dsp->init(audio_.info, cfg_.has_audio_loudness, cfg_.audio_loudness_db, init_bits)) {
                 if (cached > 0) {
                     audio_candidates = {cached, 0};
@@ -672,6 +684,9 @@ bool Player::start() {
             start_track(t, src.reader.release(), src.http.release());
         }
 
+        prepare_started_us_.store(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
         rc = api_->prepare_async(handle_);
         if (rc != 0) {
             OLOG("esp prepare_async -> %d", rc);
@@ -865,6 +880,7 @@ void Player::stop_track(Track& t) {
 }
 
 bool Player::seek(int64_t ms) {
+    OMEGA_PROF("play.seek");
     std::lock_guard<std::mutex> lock(seek_mutex_);
     if (!running_.load() || stopped_.load() || !prepared_ || video_.segments.empty()) return false;
     ms = std::max<int64_t>(0, std::min<int64_t>(ms, duration_ms_ > 0 ? duration_ms_ - 1000 : ms));
@@ -906,6 +922,9 @@ bool Player::seek(int64_t ms) {
             seek_pending_ = false;
             return false;
         }
+        seek_started_us_.store(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
         rc = api_->seek(handle_, static_cast<uint64_t>(target));
     }
     if (rc != 0) seek_pending_ = false;
@@ -1003,7 +1022,18 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
         }
         if (!running_ || !t.active) break;
         fragment.clear();
-        if (!reader->read_fragment(fragment)) {
+        bool got_frag = false;
+        {
+            const auto frag_t0 = Clock::now();
+            got_frag = reader->read_fragment(fragment);
+            const auto frag_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - frag_t0).count();
+            if (t.type == esp::STREAM_VIDEO) {
+                OMEGA_PROF_US("demux.video.frag", frag_us);
+            } else {
+                OMEGA_PROF_US("demux.audio.frag", frag_us);
+            }
+        }
+        if (!got_frag) {
             if (!running_ || !t.active) break;
             if (!reader->error().empty() || !source->error().empty()) {
                 OLOG("%s demux error at byte %llu/%lld (%s%s%s)", stream_name(t.type),
@@ -1162,7 +1192,12 @@ void Player::feed_loop(Track& t) {
             const int64_t from_ms = feed_from_ms_.load();
             if (s.pts_ms + 120 < from_ms) continue;
             const bool emit = (s.pts_ms >= from_ms);
-            if (!audio_dsp_->process(s.data.data(), s.data.size(), s.pts_ms, emit, pcm_out)) {
+            bool dsp_ok = false;
+            {
+                OMEGA_PROF("dsp.process");
+                dsp_ok = audio_dsp_->process(s.data.data(), s.data.size(), s.pts_ms, emit, pcm_out);
+            }
+            if (!dsp_ok) {
                 OLOG("audio dsp: frame error at pts=%lld", static_cast<long long>(s.pts_ms));
                 continue;
             }
@@ -1210,6 +1245,7 @@ void Player::control_loop() {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
         if (!handle_ || !running_) return;
         rc = api_->start(handle_);
+        if (rc == 0) OMEGA_PROF_COUNT("play.started", 1);
         const double init_rate = playback_rate_.load(std::memory_order_relaxed);
         if (rc == 0 && init_rate > 0.0 && init_rate != 1.0) {
             int rate_rc = api_->set_playback_rate(handle_, init_rate, false);
@@ -1400,7 +1436,16 @@ void Player::on_ready_to_prepare(esp::StreamType type, void* self) {
 void Player::on_prepare_done(bool ok, void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
-    if (!ok) OLOG("esp prepare_done ok=0");
+    if (ok) {
+        const int64_t t0 = p->prepare_started_us_.exchange(0, std::memory_order_relaxed);
+        if (t0 > 0) {
+            const int64_t now_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+            OMEGA_PROF_US("play.esp_prepare", now_us - t0);
+        }
+    } else {
+        OLOG("esp prepare_done ok=0");
+    }
     {
         std::lock_guard<std::mutex> lock(p->state_mutex_);
         (ok ? p->prepared_ : p->prepare_failed_) = true;
@@ -1423,6 +1468,12 @@ void Player::on_ready_to_seek(esp::StreamType type, uint64_t, void* self) {
 void Player::on_seek_done(void* self) {
     auto* p = static_cast<Player*>(self);
     if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
+    const int64_t t0 = p->seek_started_us_.exchange(0, std::memory_order_relaxed);
+    if (t0 > 0) {
+        const int64_t now_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        OMEGA_PROF_US("play.seek_to_done", now_us - t0);
+    }
     p->seek_pending_ = false;
     for (Track* t : {&p->video_, &p->audio_}) {
         {

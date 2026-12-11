@@ -16,6 +16,7 @@
 
 #include "util/log.h"
 #include "util/no_destroy.h"
+#include "util/prof.h"
 #include "util/remote_config.h"
 #include "util/yjson.h"
 #include "yt/auth.h"
@@ -67,12 +68,16 @@ std::shared_ptr<const net::Response> fetch_watch_next_cached(const std::string& 
                             c.entries.end());
             auto it = std::find_if(c.entries.begin(), c.entries.end(), [&](const WatchNextEntry& e) { return e.key == key; });
             if (it != c.entries.end()) {
-                if (it->ready) return it->response;
+                if (it->ready) {
+                    OMEGA_PROF_COUNT("yt.watch_next_hit", 1);
+                    return it->response;
+                }
                 if (it->in_flight) {
                     c.cv.wait_for(lock, std::chrono::milliseconds(100));
                     continue;
                 }
             }
+            OMEGA_PROF_COUNT("yt.watch_next_miss", 1);
             if (c.entries.size() >= 2) {
                 auto victim = std::find_if(c.entries.begin(), c.entries.end(), [](const WatchNextEntry& e) { return !e.in_flight; });
                 if (victim != c.entries.end()) c.entries.erase(victim);
@@ -1023,6 +1028,7 @@ net::Headers Client::stream_headers() const { return {{"User-Agent", cfg::str({"
 
 bool Client::player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client,
                     bool prefer_auth) {
+    OMEGA_PROF("yt.player");
     refusal_ = {};
     std::string visitor, web_ver, visitor_err;
     const bool have_visitor = ensure_visitor(visitor, web_ver, visitor_err);
@@ -1339,6 +1345,7 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
 }
 
 bool Client::search(const std::string& query, const std::string& continuation, Feed& out, std::string& error) {
+    OMEGA_PROF("yt.search");
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
@@ -1447,6 +1454,7 @@ bool Client::playlist_page(const std::string& playlist_id, const std::string& co
 
 bool Client::related(const std::string& video_id, const std::string& continuation, const std::string& access_token,
                      Feed& out, std::string& error) {
+    OMEGA_PROF("yt.related");
     // Signed in: TV "next" gives personalized suggestions (current video + account history).
     // Read singleColumnWatchNextResults.results in order (not the whole JSON tree), and promote
     // YouTube's organic autoplay pick to index 0 for Up Next.
@@ -1858,6 +1866,7 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
 
 bool Client::channel(const std::string& channel_id, const std::string& continuation, Feed& out, ChannelInfo& header,
                      std::string& error) {
+    OMEGA_PROF("yt.channel");
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
@@ -2139,6 +2148,7 @@ void apply_votes(net::Response& res, CommentPage& page) {
 
 bool Client::comments(const std::string& video_id, const std::string& continuation, const std::string& access_token,
                       CommentPage& out, std::string& error) {
+    OMEGA_PROF("yt.comments");
     std::string visitor, web_ver;
     if (!ensure_visitor(visitor, web_ver, error)) return false;
     ClientDef def = client_def("search", visitor, web_ver);
@@ -2249,6 +2259,7 @@ bool Client::warm_visitor(std::string& error) {
 
 bool Client::browse(const std::string& browse_id, const std::string& continuation, const std::string& access_token,
                     Feed& out, std::string& error) {
+    OMEGA_PROF("yt.browse");
     ClientDef def = client_def("browse", "");
     net::Request req;
     req.method = "POST";
@@ -2262,21 +2273,25 @@ bool Client::browse(const std::string& browse_id, const std::string& continuatio
         return false;
     }
     record_response(res.body);
-    YDoc doc = yparse(res.body);
-    if (!doc) {
-        error = "browse: invalid json";
-        return false;
-    }
-    seed_visitor_from_response(doc.root());
-    out = Feed{};
-    if (browse_id == "FEwhat_to_watch") {
-        // Home: rows by topic (next pages bring more rows).
-        collect_shelves(doc.root(), out);
-    } else {
-        // Subscriptions "Tous" tab: a titled "most relevant" shelf, then untitled shelves in date order.
-        Feed picked;
-        collect(doc.root(), out, browse_id == "FEsubscriptions" && continuation.empty() ? &picked : nullptr);
-        out.highlights = std::move(picked.items);
+    YDoc doc;
+    {
+        OMEGA_PROF("yt.browse.parse");
+        doc = yparse(res.body);
+        if (!doc) {
+            error = "browse: invalid json";
+            return false;
+        }
+        seed_visitor_from_response(doc.root());
+        out = Feed{};
+        if (browse_id == "FEwhat_to_watch") {
+            // Home: rows by topic (next pages bring more rows).
+            collect_shelves(doc.root(), out);
+        } else {
+            // Subscriptions "Tous" tab: a titled "most relevant" shelf, then untitled shelves in date order.
+            Feed picked;
+            collect(doc.root(), out, browse_id == "FEsubscriptions" && continuation.empty() ? &picked : nullptr);
+            out.highlights = std::move(picked.items);
+        }
     }
     return true;
 }

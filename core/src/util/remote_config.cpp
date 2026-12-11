@@ -7,6 +7,7 @@
 #include "net/http.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
+#include "util/prof.h"
 #include "util/yjson.h"
 
 extern const char omega_remote_config_default[];  // generated from ../remote-config.json (CMakeLists.txt)
@@ -122,6 +123,7 @@ void init() {
 }
 
 bool refresh(std::string& error) {
+    OMEGA_PROF("cfg.refresh");
     std::string repo = str({"updates", "repo"});
     if (repo.empty()) {
         error = "no repo configured";

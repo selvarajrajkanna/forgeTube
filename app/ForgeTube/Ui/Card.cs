@@ -33,6 +33,7 @@ namespace ForgeTube.Ui
 
         public Card(VideoItem item, int width = Theme.CardWidth)
         {
+            using var _prof = Util.Prof.Scope("ui.Card.ctor");
             Item = item;
             this.width = width;
             thumbH = Theme.ThumbHeight(width);
@@ -99,6 +100,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            using var _prof = Util.Prof.Scope("ui.Card.Fill");
             Filled = true;
             string badge = Item.Live ? T("LIVE") : Item.Duration;
             if (!string.IsNullOrEmpty(badge))
@@ -251,6 +253,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            using var _prof = Util.Prof.Scope("ui.Card.SetFocused");
             this.focused = focused;
             ApplyFocusColors();
             Widgets.SetVisible(focusBack, focused);

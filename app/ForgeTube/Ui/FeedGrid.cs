@@ -438,21 +438,24 @@ namespace ForgeTube.Ui
                 }
                 return;
             }
-            ClearPlaceholders();
-            if (!fresh)
+            using (Util.Prof.Scope("ui.FeedGrid.OnPage"))
             {
-                fresh = true;
-                SetHighlights(page.Highlights);   // first: it moves the grid (gridTop)
-                ReplaceItems(page.Items);
-                focus = Math.Min(focus, Math.Max(0, items.Count - 1));
+                ClearPlaceholders();
+                if (!fresh)
+                {
+                    fresh = true;
+                    SetHighlights(page.Highlights);   // first: it moves the grid (gridTop)
+                    ReplaceItems(page.Items);
+                    focus = Math.Min(focus, Math.Max(0, items.Count - 1));
+                }
+                else
+                {
+                    items.AddRange(page.Items);
+                }
+                continuation = page.Continuation;
+                status.Text = Count == 0 ? T("No videos") : "";
+                AfterChange();
             }
-            else
-            {
-                items.AddRange(page.Items);
-            }
-            continuation = page.Continuation;
-            status.Text = Count == 0 ? T("No videos") : "";
-            AfterChange();
             MaybePrefetch();
         }
 
@@ -639,6 +642,7 @@ namespace ForgeTube.Ui
         // True view-pool virtualization: recycles far off-screen cards back to cardPool and keeps activeCards O(1).
         private void UpdateVisibleRows()
         {
+            using var _prof = Util.Prof.Scope("ui.FeedGrid.UpdateVis");
             int focusRow = inHighlights ? 0 : focus / Columns;
             int keepMinRow = Math.Max(0, focusRow - RowsBefore - 1);
             int keepMaxRow = focusRow + RowsAfter + 1;
