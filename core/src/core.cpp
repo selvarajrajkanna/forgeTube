@@ -342,12 +342,12 @@ struct PreloadedVideo {
     omega::yt::VideoInfo info;
     uint64_t auth_gen = 0;
     std::chrono::steady_clock::time_point ts;
-    std::string in_flight;  // video id being resolved by omega_yt_preload right now
 };
 struct PreloadState {
     std::mutex mutex;
     std::condition_variable cv;
-    PreloadedVideo entry;
+    std::vector<PreloadedVideo> entries;
+    std::string in_flight;  // video id being resolved by omega_yt_preload right now
 };
 
 PreloadState& preload_state() {
@@ -355,12 +355,21 @@ PreloadState& preload_state() {
     return *s;
 }
 constexpr auto kPreloadTtl = std::chrono::seconds(45);
+constexpr size_t kPreloadSlots = 6;
+
+void prune_preloads(PreloadState& st, std::chrono::steady_clock::time_point now, uint64_t auth_gen) {
+    st.entries.erase(
+        std::remove_if(st.entries.begin(), st.entries.end(),
+                       [&](const PreloadedVideo& e) {
+                           return e.auth_gen != auth_gen || e.info.formats.empty() || now - e.ts >= kPreloadTtl;
+                       }),
+        st.entries.end());
+}
 
 void clear_preload() {
     PreloadState& st = preload_state();
     std::lock_guard<std::mutex> lock(st.mutex);
-    st.entry.info = omega::yt::VideoInfo{};
-    st.entry.video_id.clear();
+    st.entries.clear();
 }
 
 }  // namespace
@@ -372,13 +381,15 @@ void omega_yt_preload(const char* video_id) {
     PreloadState& st = preload_state();
     {
         std::lock_guard<std::mutex> lock(st.mutex);
-        if (st.entry.in_flight == vid) return;
-        if (st.entry.video_id == vid && st.entry.auth_gen == auth_gen && !st.entry.info.formats.empty() &&
-            std::chrono::steady_clock::now() - st.entry.ts < kPreloadTtl) {
+        prune_preloads(st, std::chrono::steady_clock::now(), auth_gen);
+        if (st.in_flight == vid) return;
+        if (std::any_of(st.entries.begin(), st.entries.end(),
+                        [&](const PreloadedVideo& e) { return e.video_id == vid; })) {
             return;
         }
-        st.entry.in_flight = vid;
+        st.in_flight = vid;
     }
+    OMEGA_PROF_COUNT("play.preload_run", 1);
     bool ok = false;
     {
         omega::yt::Client client;
@@ -388,12 +399,13 @@ void omega_yt_preload(const char* video_id) {
         ok = client.player(vid, info, error) && !info.formats.empty();
         {
             std::lock_guard<std::mutex> lock(st.mutex);
-            if (st.entry.in_flight == vid) st.entry.in_flight.clear();
+            if (st.in_flight == vid) st.in_flight.clear();
             if (ok && g_auth_gen.load(std::memory_order_acquire) == auth_gen) {
-                st.entry.video_id = vid;
-                st.entry.info = std::move(info);
-                st.entry.auth_gen = auth_gen;
-                st.entry.ts = std::chrono::steady_clock::now();
+                st.entries.erase(std::remove_if(st.entries.begin(), st.entries.end(),
+                                                [&](const PreloadedVideo& e) { return e.video_id == vid; }),
+                                 st.entries.end());
+                st.entries.push_back(PreloadedVideo{vid, std::move(info), auth_gen, std::chrono::steady_clock::now()});
+                if (st.entries.size() > kPreloadSlots) st.entries.erase(st.entries.begin());
             }
         }
     }
@@ -450,15 +462,15 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
         std::unique_lock<std::mutex> lock(st.mutex);
         // A preload of this very video still resolving: wait for it instead of resolving it twice, or abort on cancel.
         st.cv.wait_for(lock, std::chrono::seconds(4),
-                       [&] { return st.entry.in_flight != vid || is_cancelled(); });
-        if (!is_cancelled() && st.entry.video_id == vid && st.entry.auth_gen == auth_gen &&
-            !st.entry.info.formats.empty() && std::chrono::steady_clock::now() - st.entry.ts < kPreloadTtl) {
-            info = std::move(st.entry.info);
+                       [&] { return st.in_flight != vid || is_cancelled(); });
+        prune_preloads(st, std::chrono::steady_clock::now(), auth_gen);
+        auto it = std::find_if(st.entries.begin(), st.entries.end(),
+                               [&](const PreloadedVideo& e) { return e.video_id == vid; });
+        if (!is_cancelled() && it != st.entries.end()) {
+            info = std::move(it->info);
+            st.entries.erase(it);
             used_preload = true;
         }
-        // Single use; a stale entry for another video is dropped too.
-        st.entry.info = omega::yt::VideoInfo{};
-        st.entry.video_id.clear();
     }
     if (is_cancelled()) return return_cancelled();
     if (used_preload) {

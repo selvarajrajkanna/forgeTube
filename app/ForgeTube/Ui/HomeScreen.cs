@@ -34,7 +34,7 @@ namespace ForgeTube.Ui
         private const int EmbedX = Theme.RailWidth;
         private const float EmbedScale = (1920f - EmbedX) / 1920f;
         private static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(5);
-        private const int PrewarmIdleMs = 1500;   // remote untouched that long: build one entry ahead
+        private const int PrewarmIdleMs = 600;    // remote untouched that long: build one entry ahead
         private const int MaxCachedFeeds = 4;     // LRU cap on retained feed views
 
         private readonly List<Section> sections = new List<Section>();
@@ -356,6 +356,7 @@ namespace ForgeTube.Ui
 
         private void ShowSection(int index)
         {
+            using var _prof = Util.Prof.Scope("ui.Home.ShowSection");
             openTimer?.Stop();
             current = index;
             Section s = sections[index];
@@ -449,6 +450,7 @@ namespace ForgeTube.Ui
                 TouchFeedLru(s.Key);
                 return v;
             }
+            using var _prof = Util.Prof.Scope("ui.Home.FeedBuild");
             int shelfTop = GridTop - 20;
             bool rows = s.Loader != null && s.Shelves;
             if (rows)
@@ -479,6 +481,7 @@ namespace ForgeTube.Ui
         {
             if (!embedded.TryGetValue(s.Key, out Screen screen))
             {
+                using var _prof = Util.Prof.Scope("ui.Home.Embed." + s.Key);
                 screen = s.Embed();
                 embedded[s.Key] = screen;
                 Host(screen);
@@ -495,7 +498,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
-            prewarmTimer = new Timer(500);
+            prewarmTimer = new Timer(300);
             prewarmTimer.Tick += (sender, e) => UiGuard.Tick("HomeScreen.prewarm", () =>
             {
                 if (!UiWork.IdleFor(PrewarmIdleMs))
@@ -689,7 +692,10 @@ namespace ForgeTube.Ui
                 VideoItem item = Feed?.FocusedItem;
                 if (item != null)
                 {
-                    App.Play(item);
+                    using (Util.Prof.Scope("ui.Home.Play"))
+                    {
+                        App.Play(item);
+                    }
                 }
                 return true;
             }

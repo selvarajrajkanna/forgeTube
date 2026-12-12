@@ -31,12 +31,53 @@ namespace ForgeTube.Ui
         private bool thumbLoaded;
         private string loadedThumbUrl;
 
-        private const int PreloadDwellMs = 650;
+        private const int PreloadDwellMs = 1000;
+        private const long PreloadClientTtlMs = 40000;
+        private const int MaxRecentPreloads = 8;
         private static Tizen.NUI.Timer preloadTimer;
         private static Card pendingPreloadCard;
-        private static string lastPreloadedId;
-        private static long lastPreloadedAtMs;
+        private static readonly Dictionary<string, long> recentPreloads = new Dictionary<string, long>(12);
+        private static long lastNavAtMs;
         private static int preloadInFlight;
+
+        public static void NoteNavigation()
+        {
+            lastNavAtMs = Environment.TickCount64;
+        }
+
+        private static bool IsRecentlyPreloaded(string id, long nowMs)
+        {
+            return recentPreloads.TryGetValue(id, out long ts) && nowMs - ts < PreloadClientTtlMs;
+        }
+
+        private static void RememberPreload(string id, long nowMs)
+        {
+            List<string> expired = null;
+            string oldestKey = null;
+            long oldestTs = long.MaxValue;
+            foreach (KeyValuePair<string, long> kv in recentPreloads)
+            {
+                if (nowMs - kv.Value >= PreloadClientTtlMs)
+                {
+                    if (expired == null) expired = new List<string>(4);
+                    expired.Add(kv.Key);
+                }
+                else if (kv.Value < oldestTs)
+                {
+                    oldestTs = kv.Value;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (expired != null)
+            {
+                foreach (string k in expired) recentPreloads.Remove(k);
+            }
+            if (recentPreloads.Count >= MaxRecentPreloads && !recentPreloads.ContainsKey(id) && oldestKey != null)
+            {
+                recentPreloads.Remove(oldestKey);
+            }
+            recentPreloads[id] = nowMs;
+        }
 
         public static void CancelPendingPreload()
         {
@@ -47,6 +88,12 @@ namespace ForgeTube.Ui
         private static void SchedulePreload(Card card)
         {
             if (card?.Item == null || string.IsNullOrEmpty(card.Item.Id) || card.Item.Kind == "playlist")
+            {
+                CancelPendingPreload();
+                return;
+            }
+            long nowMs = Environment.TickCount64;
+            if (lastNavAtMs <= 0 || nowMs - lastNavAtMs > 1500 || IsRecentlyPreloaded(card.Item.Id, nowMs))
             {
                 CancelPendingPreload();
                 return;
@@ -78,7 +125,7 @@ namespace ForgeTube.Ui
                 return false;
             }
             long nowMs = Environment.TickCount64;
-            if (id == lastPreloadedId && nowMs - lastPreloadedAtMs < 35000)
+            if (IsRecentlyPreloaded(id, nowMs))
             {
                 return false;
             }
@@ -86,8 +133,7 @@ namespace ForgeTube.Ui
             {
                 return false;
             }
-            lastPreloadedId = id;
-            lastPreloadedAtMs = nowMs;
+            RememberPreload(id, nowMs);
             System.Threading.Tasks.Task.Run(() =>
             {
                 try

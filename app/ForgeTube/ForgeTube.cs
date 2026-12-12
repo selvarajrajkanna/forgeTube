@@ -406,6 +406,10 @@ namespace ForgeTube
             }
             string screenName = stack[stack.Count - 1].GetType().Name;
             UiWork.KeyPressed();   // deferred card filling yields to navigation
+            if (key == "Up" || key == "Down" || key == "Left" || key == "Right")
+            {
+                Card.NoteNavigation();
+            }
             if (dialog != null)
             {
                 dialog.OnKey(key);
