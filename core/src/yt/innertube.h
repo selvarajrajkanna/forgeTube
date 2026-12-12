@@ -91,9 +91,12 @@ struct VideoInfo {
     double audio_loudness_db = 0.0;  // playerConfig.audioConfig.loudnessDb relative to -14 LUFS target
     std::string user_agent;  // of the client that resolved the formats (stream requests must send it)
     std::string client;      // its clientName
+    std::string client_id;   // ClientConfig::effective_id() (distinguishes TVHTML5 profiles)
     std::string client_version;
     bool used_auth = false;
     bool deciphered = false;
+    int ad_wait_ms = 0;      // pre-roll ad wait period during which googlevideo 403-gates byte 0
+    std::chrono::steady_clock::time_point resolved_at{};
     std::string tracking_playback;   // populated when resolved signed-in (skips a second /player call for watch history)
     std::string tracking_watchtime;
     std::vector<Format> formats;  // directly playable adaptive formats only
@@ -149,6 +152,7 @@ public:
                 bool prefer_auth = false);
     // Leaves that client out of the following player() calls (its streams were refused).
     void skip_client(const std::string& name) { skipped_clients_.push_back(name); }
+    void set_skipped_clients(std::vector<std::string> names) { skipped_clients_ = std::move(names); }
     // HTTP headers the googlevideo stream requests must carry (same User-Agent as the player request).
     net::Headers stream_headers() const;
 

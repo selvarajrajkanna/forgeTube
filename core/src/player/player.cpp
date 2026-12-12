@@ -236,6 +236,8 @@ bool Player::start() {
             if (!cfg_.live) {
                 hooks.refresh_url = [this, &t] { return fresh_url(t); };
                 hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
+                hooks.startup_no_refresh_ms = cfg_.startup_no_refresh_ms;
+                hooks.startup_ad_wait_ms = cfg_.startup_ad_wait_ms;
             }
             src.http->set_hooks(std::move(hooks));
         }
@@ -327,6 +329,8 @@ bool Player::start() {
             if (!cfg_.live) {
                 hooks.refresh_url = [this, &t] { return fresh_url(t); };
                 hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
+                hooks.startup_no_refresh_ms = cfg_.startup_no_refresh_ms;
+                hooks.startup_ad_wait_ms = cfg_.startup_ad_wait_ms;
             }
             src.set_hooks(std::move(hooks));
         };
@@ -793,6 +797,8 @@ void Player::attach_hooks(Track& t, net::StreamSource& source) {
     hooks.on_recovering = [&t](bool on) { t.reconnecting = on; };
     hooks.fast_fail_refusal = [this] { return !prepared_.load(std::memory_order_relaxed); };
     hooks.refusal_budget_ms = cfg_.refusal_budget_ms;
+    hooks.startup_no_refresh_ms = cfg_.startup_no_refresh_ms;
+    hooks.startup_ad_wait_ms = cfg_.startup_ad_wait_ms;
     source.set_hooks(std::move(hooks));
 }
 

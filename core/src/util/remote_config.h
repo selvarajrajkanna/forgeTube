@@ -8,6 +8,7 @@ namespace omega::cfg {
 
 // One InnerTube client entry as described by remote-config.json (innertube.playerClients / browse / search).
 struct ClientConfig {
+    std::string id;            // unique entry id for skip/only matching (defaults to client_name)
     std::string client_name;
     std::string client_version;
     int client_name_id = 0;
@@ -16,6 +17,8 @@ struct ClientConfig {
     std::string auth = "never";
     bool enabled = true;
     bool decipher = false;
+    bool sts_v8 = false;       // true: use 8-digit STS tv-player-ias-tcl.js solver (Cobalt/downgraded TVHTML5)
+    const std::string& effective_id() const { return id.empty() ? client_name : id; }
 };
 
 // Runtime parameters that track YouTube changes (InnerTube clients, OAuth fallback, endpoints).

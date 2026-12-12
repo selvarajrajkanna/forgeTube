@@ -142,6 +142,8 @@ public:
         // still refused after that is YouTube blocking us (bot flag): retrying for minutes only keeps the
         // spinner up.
         int refusal_budget_ms = 0;
+        int startup_no_refresh_ms = 0;  // minimum byte-0 403 wait before refresh_url() (avoids resetting pre-roll ad timer)
+        int startup_ad_wait_ms = 0;     // known remaining pre-roll ad lock window for paced probing
         std::function<bool()> fast_fail_refusal;  // when set, refusal_budget_ms applies only while this returns true
     };
     virtual ~StreamSource() = default;

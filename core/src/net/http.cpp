@@ -1515,7 +1515,9 @@ bool RangeReader::recover() {
     conn_.close();
     bool got_new_url = false;
     const bool startup_wait_url = (refusal && use_budget && pos_ == 0);
-    const int refresh_after_ms = std::min(1500, hooks_.refusal_budget_ms / 2);
+    const int refresh_after_ms = hooks_.startup_no_refresh_ms > 0
+                                     ? hooks_.startup_no_refresh_ms
+                                     : std::min(1500, hooks_.refusal_budget_ms / 2);
     const bool want_refresh = refusal && hooks_.refresh_url &&
                               (!startup_wait_url || (!startup_url_refreshed_ && refusal_elapsed_ms_ >= refresh_after_ms));
     if (want_refresh) {
@@ -1527,14 +1529,20 @@ bool RangeReader::recover() {
         }
     }
     // Refusals: short waits, a refused stream sometimes opens a few seconds later (seen with TVHTML5 URLs).
-    // At startup, keep the just-minted URL and poll in short steps; reset after a mid-range partial read
-    // reconnects immediately without backoff.
+    // At startup, keep the just-minted URL across the pre-roll ad gate and poll in paced steps; reset after
+    // a mid-range partial read reconnects immediately without backoff.
     int wait_ms = idle_partial_reset ? 0 : std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
     if (refusal && use_budget) {
         if (got_new_url) {
             wait_ms = 0;
+        } else if (startup_wait_url && hooks_.startup_ad_wait_ms > 0 &&
+                   refusal_elapsed_ms_ + 400 < hooks_.startup_ad_wait_ms) {
+            wait_ms = std::min(1200, hooks_.startup_ad_wait_ms - refusal_elapsed_ms_ - 150);
+            wait_ms = std::max(wait_ms, 250);
         } else {
-            wait_ms = (refusals_ == 1) ? 250 : 350;
+            const bool near_ad_unlock = startup_wait_url && hooks_.startup_ad_wait_ms > 0 &&
+                                        refusal_elapsed_ms_ <= hooks_.startup_ad_wait_ms + 1000;
+            wait_ms = (refusals_ == 1 || near_ad_unlock) ? 250 : (refusals_ <= 3 ? 350 : 500);
             const int remaining_ms = hooks_.refusal_budget_ms - refusal_elapsed_ms_;
             if (remaining_ms >= 0) {
                 wait_ms = std::min(wait_ms, remaining_ms + 100);

@@ -193,21 +193,39 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.start_ms = info.is_live ? 0 : start_ms;
     cfg.is_hdr = (video->hdr_mode != omega::yt::HdrMode::None);
     cfg.hdr_mode = (video->hdr_mode == omega::yt::HdrMode::HLG) ? 2 : (cfg.is_hdr ? 1 : 0);
-    cfg.refusal_budget_ms = (info.used_auth || info.deciphered) ? 5000 : 1500;
     // Expired URLs (403/410): ask InnerTube again and keep the same formats (and audio language).
-    std::string id = info.id, audio_track = audio->audio_track_id, client_name = info.client;
+    int age_ms = 0;
+    if (info.resolved_at != std::chrono::steady_clock::time_point{}) {
+        age_ms = static_cast<int>(std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - info.resolved_at)
+                   .count()));
+    }
+    const int rem_ad_ms = std::max(0, info.ad_wait_ms - age_ms);
+    if (info.used_auth || info.deciphered) {
+        const int default_gate_ms = std::max(0, 6500 - age_ms);
+        cfg.startup_ad_wait_ms = rem_ad_ms;
+        cfg.startup_no_refresh_ms = rem_ad_ms > 0 ? (rem_ad_ms + 1500) : std::max(1500, default_gate_ms);
+        cfg.refusal_budget_ms = std::clamp(std::max(9500 - std::min(age_ms, 3000), rem_ad_ms + 4500), 6500, 22000);
+    } else {
+        cfg.startup_ad_wait_ms = rem_ad_ms;
+        cfg.startup_no_refresh_ms = rem_ad_ms > 0 ? (rem_ad_ms + 750) : 750;
+        cfg.refusal_budget_ms = rem_ad_ms > 0 ? std::min(15000, rem_ad_ms + 2500) : 1500;
+    }
+    std::string id = info.id, audio_track = audio->audio_track_id,
+                client_id = info.client_id.empty() ? info.client : info.client_id;
     int video_itag = video->itag, audio_itag = audio->itag;
     bool used_auth = info.used_auth;
-    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_name, used_auth,
+    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_id, used_auth,
                         skipped_clients](std::string& v, std::string& a) {
         omega::yt::Client fresh_client;
         for (const auto& name : skipped_clients) fresh_client.skip_client(name);
         omega::yt::VideoInfo fresh;
         std::string err;
         bool ok = false;
-        if (!client_name.empty() &&
-            std::find(skipped_clients.begin(), skipped_clients.end(), client_name) == skipped_clients.end()) {
-            ok = fresh_client.player(id, fresh, err, client_name, used_auth);
+        if (!client_id.empty() &&
+            std::find(skipped_clients.begin(), skipped_clients.end(), client_id) == skipped_clients.end()) {
+            ok = fresh_client.player(id, fresh, err, client_id, used_auth);
         }
         if (!ok) ok = fresh_client.player(id, fresh, err, "", used_auth);
         if (!ok) {
@@ -453,7 +471,9 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
     std::string error;
     std::string vid = video_id ? video_id : "";
     // Clients that were refused recently go straight to the back of the line (see remember_refused_client).
-    std::vector<std::string> skipped_clients = recent_refused_clients();
+    std::vector<std::string> cooldown_clients = recent_refused_clients();
+    std::vector<std::string> skipped_clients = cooldown_clients;
+    std::vector<std::string> refused_this_video;
     for (const auto& name : skipped_clients) client.skip_client(name);
     bool used_preload = false;
     if (!vid.empty()) {
@@ -485,6 +505,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             std::string fresh_error;
             if (fresh.player(vid, info, fresh_error)) {
                 recovered = true;
+                cooldown_clients.clear();
                 skipped_clients.clear();
             } else {
                 error = fresh_error;
@@ -626,17 +647,36 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             set_play_error("player", "", "", last_start_error);
             return nullptr;
         }
-        OLOG("youtube %s: streams refused for %s, trying another player client", video_id, info.client.c_str());
-        const std::string refused_client = info.client;
-        skipped_clients.push_back(refused_client);
-        client.skip_client(refused_client);
+        const std::string refused_id = info.client_id.empty() ? info.client : info.client_id;
+        OLOG("youtube %s: streams refused for %s, trying another player client", video_id, refused_id.c_str());
+        if (std::find(refused_this_video.begin(), refused_this_video.end(), refused_id) == refused_this_video.end()) {
+            refused_this_video.push_back(refused_id);
+        }
+        if (std::find(skipped_clients.begin(), skipped_clients.end(), refused_id) == skipped_clients.end()) {
+            skipped_clients.push_back(refused_id);
+            client.skip_client(refused_id);
+        }
         if (is_cancelled()) return nullptr;
-        if (!client.player(video_id, info, error)) {
+        bool resolved_next = client.player(vid, info, error);
+        if (!resolved_next && !cooldown_clients.empty() && !is_cancelled()) {
+            // Cooldown clients from earlier videos haven't been tried on this video yet: give them a chance before failing.
+            skipped_clients = refused_this_video;
+            cooldown_clients.clear();
+            client.set_skipped_clients(skipped_clients);
+            std::string retry_err;
+            if (client.player(vid, info, retry_err)) {
+                resolved_next = true;
+            } else {
+                error = retry_err;
+            }
+        }
+        if (!resolved_next) {
+            if (is_cancelled()) return return_cancelled();
             OLOG("youtube %s: %s", video_id, error.c_str());
             std::string refused_list;
-            for (size_t i = 0; i < skipped_clients.size(); ++i) {
+            for (size_t i = 0; i < refused_this_video.size(); ++i) {
                 if (i > 0) refused_list += ", ";
-                refused_list += skipped_clients[i];
+                refused_list += refused_this_video[i];
             }
             std::string detail = "Streams refused (403/410) for: " + refused_list;
             if (!error.empty()) detail += " | Fallback: " + error;
@@ -644,7 +684,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             set_play_error("login", "STREAM_REFUSED", "", detail);
             return nullptr;
         }
-        remember_refused_client(refused_client);
+        remember_refused_client(refused_id);
     }
 }
 
@@ -1199,7 +1239,11 @@ void omega_init(const char* data_dir) {
     }
     omega::cfg::init();
     omega::yt::shared_auth().init(dir + "accounts.json");  // migrates a legacy auth.json
-    if (!dir.empty()) omega::yt::shared_decipher().set_cache_dir(dir.substr(0, dir.size() - 1));
+    if (!dir.empty()) {
+        std::string cache_dir = dir.substr(0, dir.size() - 1);
+        omega::yt::shared_decipher(false).set_cache_dir(cache_dir);
+        omega::yt::shared_decipher(true).set_cache_dir(cache_dir);
+    }
     std::thread([] {
         omega::net::warmup();
         if (omega::yt::shared_auth().signed_in()) {

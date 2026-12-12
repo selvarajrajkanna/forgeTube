@@ -473,6 +473,9 @@ bool Decipher::ensure(std::string& error) {
     net::CancelScope shared_scope(nullptr);
     std::string id, url;
     if (!find_player(id, url, error)) return had_solver && !(caller_ct && caller_ct->is_aborted());
+    if (sts_v8_) {
+        url = "https://www.youtube.com/s/player/" + id + "/tv-player-ias-tcl.vflset/tv-player-ias-tcl.js";
+    }
     const auto now = Clock::now();
     if (had_solver && id == known_id) {
         {
@@ -486,7 +489,8 @@ bool Decipher::ensure(std::string& error) {
         return true;
     }
 
-    const std::string tag(kCacheTag);
+    const std::string base_tag(kCacheTag);
+    const std::string tag = sts_v8_ ? ("-tcl" + base_tag) : base_tag;
     const std::string bc_path = cache_dir.empty() ? "" : (cache_dir + "/player-" + id + tag + ".bc");
     const std::string sts_path = cache_dir.empty() ? "" : (cache_dir + "/player-" + id + tag + ".sts");
     int sts = 0;
@@ -534,12 +538,15 @@ bool Decipher::ensure(std::string& error) {
             if (!write_file(bc_path, bytecode) || !write_file(sts_path, std::to_string(sts))) {
                 OLOG("decipher: could not cache %s", bc_path.c_str());
             } else {
-                const std::string keep_bc = "player-" + id + tag + ".bc";
-                const std::string keep_sts = "player-" + id + tag + ".sts";
+                const std::string keep_v5_bc = "player-" + id + base_tag + ".bc";
+                const std::string keep_v5_sts = "player-" + id + base_tag + ".sts";
+                const std::string keep_v8_bc = "player-" + id + "-tcl" + base_tag + ".bc";
+                const std::string keep_v8_sts = "player-" + id + "-tcl" + base_tag + ".sts";
                 if (DIR* dir = opendir(cache_dir.c_str())) {
                     while (dirent* ent = readdir(dir)) {
                         std::string name(ent->d_name);
-                        if (name.rfind("player-", 0) == 0 && name != keep_bc && name != keep_sts) {
+                        if (name.rfind("player-", 0) == 0 && name != keep_v5_bc && name != keep_v5_sts &&
+                            name != keep_v8_bc && name != keep_v8_sts) {
                             std::remove((cache_dir + "/" + name).c_str());
                         }
                     }
@@ -630,9 +637,10 @@ bool Decipher::stream_url(const std::string& url, const std::string& signature_c
     return true;
 }
 
-Decipher& shared_decipher() {
-    static omega::NoDestroy<Decipher> d;
-    return *d;
+Decipher& shared_decipher(bool sts_v8) {
+    static omega::NoDestroy<Decipher> d_v5(false);
+    static omega::NoDestroy<Decipher> d_v8(true);
+    return sts_v8 ? *d_v8 : *d_v5;
 }
 
 }  // namespace omega::yt

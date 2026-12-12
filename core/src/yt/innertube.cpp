@@ -617,6 +617,72 @@ void parse_captions(yyjson_val* captions, VideoInfo& out) {
     }
 }
 
+int parse_preroll_ad_wait_ms(yyjson_val* root) {
+    if (!yyjson_is_obj(root)) return 0;
+    int64_t total_ms = 0;
+    std::vector<std::string> seen_ids;
+
+    std::function<void(yyjson_val*)> add_instream_ads = [&](yyjson_val* node) {
+        if (!node) return;
+        if (yyjson_is_obj(node)) {
+            if (yyjson_val* iva = yobj(node, "instreamVideoAdRenderer")) {
+                std::string ext_id = ystr(iva, "externalVideoId");
+                if (!ext_id.empty()) {
+                    if (std::find(seen_ids.begin(), seen_ids.end(), ext_id) != seen_ids.end()) return;
+                    seen_ids.push_back(std::move(ext_id));
+                }
+                if (yyjson_obj_get(iva, "skipOffsetMilliseconds") != nullptr) {
+                    total_ms += std::max<int64_t>(0, yint(iva, "skipOffsetMilliseconds"));
+                } else {
+                    std::string_view pv = ysv(yyjson_obj_get(iva, "playerVars"));
+                    size_t pos = 0;
+                    while ((pos = pv.find("length_seconds=", pos)) != std::string_view::npos) {
+                        if (pos == 0 || pv[pos - 1] == '&') {
+                            std::string_view val = pv.substr(pos + 15);
+                            int64_t sec = 0;
+                            if (std::from_chars(val.data(), val.data() + val.size(), sec).ec == std::errc{} && sec > 0) {
+                                total_ms += sec * 1000;
+                            }
+                            break;
+                        }
+                        pos += 15;
+                    }
+                }
+                return;
+            }
+            yyjson_obj_iter it = yyjson_obj_iter_with(node);
+            while (yyjson_val* k = yyjson_obj_iter_next(&it)) {
+                add_instream_ads(yyjson_obj_iter_get_val(k));
+            }
+        } else if (yyjson_is_arr(node)) {
+            yyjson_arr_iter it = yyjson_arr_iter_with(node);
+            while (yyjson_val* v = yyjson_arr_iter_next(&it)) add_instream_ads(v);
+        }
+    };
+
+    if (yyjson_val* placements = yarr(root, "adPlacements")) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(placements);
+        while (yyjson_val* p = yyjson_arr_iter_next(&it)) {
+            yyjson_val* apr = yobj(p, "adPlacementRenderer");
+            if (ysv(yyjson_obj_get(yobj(yobj(apr, "config"), "adPlacementConfig"), "kind")) ==
+                "AD_PLACEMENT_KIND_START") {
+                add_instream_ads(yobj(apr, "renderer"));
+            }
+        }
+    }
+    if (yyjson_val* slots = yarr(root, "adSlots")) {
+        yyjson_arr_iter it = yyjson_arr_iter_with(slots);
+        while (yyjson_val* s = yyjson_arr_iter_next(&it)) {
+            yyjson_val* asr = yobj(s, "adSlotRenderer");
+            if (ysv(yyjson_obj_get(yobj(asr, "adSlotMetadata"), "triggerEvent")) ==
+                "SLOT_TRIGGER_EVENT_BEFORE_CONTENT") {
+                add_instream_ads(yobj(asr, "fulfillmentContent"));
+            }
+        }
+    }
+    return static_cast<int>(std::clamp<int64_t>(total_ms, 0, 30000));
+}
+
 // `url` without its `name` query parameter.
 std::string drop_param(const std::string& url, const std::string& name) {
     size_t mark = url.find('?');
@@ -1075,7 +1141,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
     bool has_auth_client = false;
     for (const auto& c : clients) {
         if (c.auth != "never" &&
-            std::find(skipped_clients_.begin(), skipped_clients_.end(), c.client_name) == skipped_clients_.end()) {
+            std::find(skipped_clients_.begin(), skipped_clients_.end(), c.effective_id()) == skipped_clients_.end()) {
             has_auth_client = true;
             break;
         }
@@ -1090,9 +1156,9 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
             return false;
         }
         const cfg::ClientConfig& c = clients[i];
-        const std::string& name = c.client_name;
-        if (!only_client.empty() && name != only_client) continue;
-        if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
+        const std::string& cid = c.effective_id();
+        if (!only_client.empty() && cid != only_client) continue;
+        if (std::find(skipped_clients_.begin(), skipped_clients_.end(), cid) != skipped_clients_.end()) continue;
         if (!have_visitor && c.auth == "never") continue;
         if (c.auth == "never" && only_client.empty() && signed_in && has_auth_client &&
             (skip_unauth || prior_auth_needed)) {
@@ -1101,17 +1167,18 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
         }
         std::string err;
         if (try_client(c, video_id, visitor, out, err, prior_auth_needed)) {
-            out.client = name;
+            out.client = c.client_name;
+            out.client_id = cid;
             if (saw_bot_login_on_unauth && out.used_auth) mark_unauth_bot_cooldown();
-            if (i > 0) OLOG("yt: %s played through %s", video_id.c_str(), name.c_str());
+            if (i > 0) OLOG("yt: %s played through %s", video_id.c_str(), cid.c_str());
             return true;
         }
         if (c.auth == "never" && is_bot_login_refusal(refusal_.status, refusal_.reason)) {
             saw_bot_login_on_unauth = true;
         }
         if (refusal_.status == "LOGIN_REQUIRED" || refusal_.status.rfind("AGE_", 0) == 0) prior_auth_needed = true;
-        OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
-        errors += (errors.empty() ? "" : "; ") + name + ": " + err;
+        OLOG("yt: %s via %s: %s", video_id.c_str(), cid.c_str(), err.c_str());
+        errors += (errors.empty() ? "" : "; ") + cid + ": " + err;
     }
     if (skipped_any_unauth) {
         clear_unauth_bot_cooldown();
@@ -1122,16 +1189,17 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
             }
             const cfg::ClientConfig& c = clients[i];
             if (c.auth != "never" || !have_visitor) continue;
-            const std::string& name = c.client_name;
-            if (std::find(skipped_clients_.begin(), skipped_clients_.end(), name) != skipped_clients_.end()) continue;
+            const std::string& cid = c.effective_id();
+            if (std::find(skipped_clients_.begin(), skipped_clients_.end(), cid) != skipped_clients_.end()) continue;
             std::string err;
             if (try_client(c, video_id, visitor, out, err, false)) {
-                out.client = name;
-                OLOG("yt: %s played through %s", video_id.c_str(), name.c_str());
+                out.client = c.client_name;
+                out.client_id = cid;
+                OLOG("yt: %s played through %s", video_id.c_str(), cid.c_str());
                 return true;
             }
-            OLOG("yt: %s via %s: %s", video_id.c_str(), name.c_str(), err.c_str());
-            errors += (errors.empty() ? "" : "; ") + name + ": " + err;
+            OLOG("yt: %s via %s: %s", video_id.c_str(), cid.c_str(), err.c_str());
+            errors += (errors.empty() ? "" : "; ") + cid + ": " + err;
         }
     }
     error = errors.empty() ? (have_visitor ? "no player client" : visitor_err) : errors;
@@ -1143,7 +1211,7 @@ bool Client::player(const std::string& video_id, VideoInfo& out, std::string& er
 bool Client::try_client(const cfg::ClientConfig& c, const std::string& video_id, const std::string& visitor,
                         VideoInfo& out, std::string& error, bool prefer_auth) {
     const bool decipher = c.decipher;
-    if (decipher && !shared_decipher().ensure(error)) return false;
+    if (decipher && !shared_decipher(c.sts_v8).ensure(error)) return false;
     const std::string& auth = c.auth;
     std::string token;
     if (auth != "never" && shared_auth().signed_in()) {
@@ -1186,7 +1254,7 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
     md.add_bool(body, "racyCheckOk", true);
     yyjson_mut_val* cpc = md.obj();
     md.add_str(cpc, "html5Preference", "HTML5_PREF_WANTS");
-    if (decipher) md.add_int(cpc, "signatureTimestamp", shared_decipher().signature_timestamp());
+    if (decipher) md.add_int(cpc, "signatureTimestamp", shared_decipher(c.sts_v8).signature_timestamp());
     yyjson_mut_val* caps = md.obj();
     md.add_bool(caps, "supportsAv1", true);
     md.add_bool(caps, "supportsVp9", true);
@@ -1244,9 +1312,13 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
     parse_captions(yobj(r, "captions"), out);
     out.formats.clear();
     out.user_agent = def.user_agent;
+    out.client = def.name;
+    out.client_id = c.effective_id();
     out.client_version = def.version;
     out.used_auth = !access_token.empty();
     out.deciphered = decipher;
+    out.ad_wait_ms = parse_preroll_ad_wait_ms(r);
+    out.resolved_at = std::chrono::steady_clock::now();
     out.tracking_playback.clear();
     out.tracking_watchtime.clear();
     if (!access_token.empty()) {
@@ -1256,6 +1328,7 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
         }
     }
     size_t failed = 0;
+    size_t drm_skipped = 0;
     size_t total_adaptive = 0;
     std::string first_err;
     if (yyjson_val* af = yarr(yobj(r, "streamingData"), "adaptiveFormats")) {
@@ -1269,12 +1342,17 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
         while (yyjson_val* f = yyjson_arr_iter_next(&it)) {
             if (!yyjson_is_obj(f)) continue;
             ++total_adaptive;
+            if (yyjson_val* drm = yarr(f, "drmFamilies"); drm && yyjson_arr_size(drm) > 0) {
+                ++drm_skipped;
+                continue;
+            }
+            if (ysv(yyjson_obj_get(f, "type")) == "FORMAT_STREAM_TYPE_OTF") continue;
             Format fmt;
             if (decipher) {
                 std::string err;
                 std::string sc = ystr(f, "signatureCipher");
                 if (sc.empty()) sc = ystr(f, "cipher");
-                if (!shared_decipher().stream_url(ystr(f, "url"), sc, fmt.url, err)) {
+                if (!shared_decipher(c.sts_v8).stream_url(ystr(f, "url"), sc, fmt.url, err)) {
                     if (failed++ == 0) {
                         first_err = err;
                         OLOG("yt: decipher itag %lld: %s", static_cast<long long>(yint(f, "itag")), err.c_str());
@@ -1406,6 +1484,9 @@ bool Client::player_with(const cfg::ClientConfig& c, const std::string& video_id
     if (out.formats.empty()) {
         if (total_adaptive == 0) {
             error = "no adaptiveFormats in streamingData";
+        } else if (drm_skipped > 0 && failed == 0) {
+            error = "0 usable of " + std::to_string(total_adaptive) + " adaptiveFormats (" +
+                    std::to_string(drm_skipped) + " DRM)";
         } else if (failed > 0) {
             error = std::to_string(failed) + "/" + std::to_string(total_adaptive) + " decipher failed: " + first_err;
         } else {

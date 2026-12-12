@@ -85,12 +85,15 @@ ClientConfig parse_client_cfg(yyjson_mut_val* obj) {
     ClientConfig out;
     if (!yyjson_mut_is_obj(obj)) return out;
     out.client_name = mstr(obj, "clientName");
+    out.id = mstr(obj, "id", out.client_name);
+    if (out.id.empty()) out.id = out.client_name;
     out.client_version = mstr(obj, "clientVersion");
     out.client_name_id = mint(obj, "clientNameId", 0);
     out.user_agent = mstr(obj, "userAgent");
     out.auth = mstr(obj, "auth", "never");
     out.enabled = mbool(obj, "enabled", true);
     out.decipher = mbool(obj, "decipher", false);
+    out.sts_v8 = mbool(obj, "stsV8", false);
     if (yyjson_mut_val* ctx = yyjson_mut_obj_get(obj, "context"); yyjson_mut_is_obj(ctx)) {
         size_t len = 0;
         char* raw = yyjson_mut_val_write(ctx, 0, &len);

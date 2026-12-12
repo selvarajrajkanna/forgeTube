@@ -41,6 +41,7 @@ private:
 // stream URLs. Thread-safe.
 class Decipher {
 public:
+    explicit Decipher(bool sts_v8 = false) : sts_v8_(sts_v8) {}
     // Directory for the cached QuickJS bytecode (app data). Empty: no disk cache.
     void set_cache_dir(const std::string& dir);
     // Makes sure the solver matches the current player (re-checked at most hourly).
@@ -53,6 +54,7 @@ public:
 private:
     bool solve_cached(const char* type, const std::string& challenge, std::string& out, std::string& error);
 
+    bool sts_v8_ = false;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool loading_ = false;
@@ -64,6 +66,6 @@ private:
     std::map<std::string, std::string> n_cache_;  // same n across all formats of a response
 };
 
-Decipher& shared_decipher();
+Decipher& shared_decipher(bool sts_v8 = false);
 
 }  // namespace omega::yt

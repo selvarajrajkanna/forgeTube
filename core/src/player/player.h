@@ -48,6 +48,8 @@ struct PlayerConfig {
     int64_t feed_ahead_ms = 6000;   // how far ahead of the playback clock we submit to ESPlayer
     double playback_rate = 1.0;     // initial playback speed applied right after esplusplayer_start()
     int refusal_budget_ms = 1500;   // startup 403/410 retry budget before switching player client
+    int startup_no_refresh_ms = 0;  // minimum byte-0 403 wait before refresh_url()
+    int startup_ad_wait_ms = 0;     // known remaining pre-roll ad lock window
     std::function<bool()> cancel_check;  // true: the caller no longer wants this player (aborts start())
 };
 

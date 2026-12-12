@@ -1,6 +1,6 @@
 {
   "_comment": "Fetched by the app at startup from the main branch; also embedded at build time as the offline default. Edit it to adapt to YouTube changes without shipping a new build.",
-  "version": 2,
+  "version": 3,
   "innertube": {
     "player": {
       "_comment": "Pre-playerClients builds only (kept for installed versions reading this file from main).",
@@ -62,6 +62,7 @@
       },
       {
         "_comment": "URLs deciphered with the TV player JS (QuickJS + yt-dlp EJS). Accepts the account's token: asked again signed in on LOGIN_REQUIRED / AGE_*.",
+        "id": "TVHTML5",
         "clientName": "TVHTML5",
         "clientVersion": "5.20260707",
         "clientNameId": 7,
@@ -74,6 +75,20 @@
           "osVersion": "2.4.0"
         },
         "decipher": true,
+        "auth": "retry"
+      },
+      {
+        "_comment": "Authenticated/fallback Cobalt TVHTML5 profile (yt-dlp tv_downgraded, 8-digit tcl STS). Avoids tv_samsung DRM experiments and serves as a second signed-in TVHTML5 fallback.",
+        "id": "TVHTML5_COBALT",
+        "clientName": "TVHTML5",
+        "clientVersion": "5.20260707",
+        "clientNameId": 7,
+        "userAgent": "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        "context": {
+          "userAgent": "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        },
+        "decipher": true,
+        "stsV8": true,
         "auth": "retry"
       },
       {
