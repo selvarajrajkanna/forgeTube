@@ -68,12 +68,68 @@ jobs:
           for f in scripts/*.sh; do bash -n "$f"; done
           shellcheck -S error scripts/*.sh
 
+  rust:
+    name: Rust (fmt, clippy, test, armv7 check)
+    needs: [checks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustup component add rustfmt clippy
+          rustup target add armv7-unknown-linux-gnueabi
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            core/rust/target
+          key: rust-check-v1-${{ hashFiles('rust-toolchain.toml', 'core/rust/Cargo.toml', 'core/rust/Cargo.lock') }}
+          restore-keys: |
+            rust-check-v1-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Format check
+        working-directory: core/rust
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: core/rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        working-directory: core/rust
+        run: cargo test
+
+      - name: Cross-check (armv7-unknown-linux-gnueabi)
+        working-directory: core/rust
+        run: cargo check --release --target armv7-unknown-linux-gnueabi
+
   core-host:
     name: Core + PC tools (native build)
     needs: [checks]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Rust build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/host/rust-target
+          key: rust-host-v1-${{ hashFiles('rust-toolchain.toml', 'core/rust/Cargo.toml', 'core/rust/Cargo.lock') }}
+          restore-keys: |
+            rust-host-v1-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Cache third-party sources
         uses: actions/cache@v6
@@ -114,6 +170,17 @@ jobs:
           path: build/deps
           key: deps-v1-${{ hashFiles('scripts/fetch-deps.sh') }}
 
+      - name: Cache Cargo registry (TV build)
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/cargo-home/registry/index
+            build/cargo-home/registry/cache
+            build/cargo-home/git/db
+          key: rust-tv-v1-${{ hashFiles('rust-toolchain.toml', 'core/rust/Cargo.toml', 'core/rust/Cargo.lock') }}
+          restore-keys: |
+            rust-tv-v1-${{ hashFiles('rust-toolchain.toml') }}-
+
       - name: Fetch third-party sources
         run: scripts/fetch-deps.sh
 
@@ -130,7 +197,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [checks, core-host, tpk]
+    needs: [checks, rust, core-host, tpk]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:

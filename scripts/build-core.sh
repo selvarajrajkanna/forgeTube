@@ -13,8 +13,9 @@ case "$ARCH" in
 esac
 OUT="build/core-$ARCH"
 
+mkdir -p build/cargo-home
 docker build -q -t forgetube-toolchain toolchain/ >/dev/null
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src forgetube-toolchain sh -c "
+docker run --rm -u "$(id -u):$(id -g)" -e CARGO_HOME=/src/build/cargo-home -v "$PWD:/src" -w /src forgetube-toolchain sh -c "
   cmake -S core -B $OUT -DCMAKE_TOOLCHAIN_FILE=/src/toolchain/$TOOLCHAIN.cmake -DCMAKE_BUILD_TYPE=Release >/dev/null &&
   cmake --build $OUT -- -j\"\$(nproc)\" &&
   $STRIP $OUT/libomegacore.so &&

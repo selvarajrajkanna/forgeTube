@@ -157,8 +157,43 @@ set_target_properties(omegacore PROPERTIES CXX_VISIBILITY_PRESET hidden)
 # Safe hardware math flags & 16B A72 fetch-block alignment for audio DSP (ARMv8 vfma & vsqrt without -ffast-math hazards).
 set_source_files_properties(src/audio/dsp.cpp PROPERTIES COMPILE_OPTIONS "-fno-math-errno;-ffp-contract=fast;-falign-loops=16;-falign-functions=16;-falign-jumps=16")
 
+# Rust core static library (Path A: net + yt, Rust 1.100 / Edition 2024).
+find_program(OMEGA_CARGO cargo REQUIRED)
+set(OMEGA_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust")
+set(OMEGA_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
+set(OMEGA_RUST_TARGET "")
+if(CMAKE_CROSSCOMPILING)
+    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm")
+        set(OMEGA_RUST_TARGET "armv7-unknown-linux-gnueabi")
+    elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "i686")
+        set(OMEGA_RUST_TARGET "i686-unknown-linux-gnu")
+    elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+        set(OMEGA_RUST_TARGET "x86_64-unknown-linux-gnu")
+    endif()
+endif()
+set(OMEGA_CARGO_ARGS build --release --target-dir "${OMEGA_RUST_TARGET_DIR}")
+if(OMEGA_RUST_TARGET)
+    list(APPEND OMEGA_CARGO_ARGS --target "${OMEGA_RUST_TARGET}")
+    set(OMEGA_RUST_LIB "${OMEGA_RUST_TARGET_DIR}/${OMEGA_RUST_TARGET}/release/libomega_rust.a")
+else()
+    set(OMEGA_RUST_LIB "${OMEGA_RUST_TARGET_DIR}/release/libomega_rust.a")
+endif()
+add_custom_target(omega_rust_build ALL
+    COMMAND "${OMEGA_CARGO}" ${OMEGA_CARGO_ARGS}
+    WORKING_DIRECTORY "${OMEGA_RUST_DIR}"
+    BYPRODUCTS "${OMEGA_RUST_LIB}"
+    COMMENT "Building omega_rust (${OMEGA_RUST_TARGET})"
+    VERBATIM
+)
+add_library(omega_rust STATIC IMPORTED GLOBAL)
+set_target_properties(omega_rust PROPERTIES
+    IMPORTED_LOCATION "${OMEGA_RUST_LIB}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OMEGA_RUST_DIR}/include"
+)
+add_dependencies(omega_rust omega_rust_build)
+
 find_package(Threads REQUIRED)
-target_link_libraries(omegacore PRIVATE mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson opus faad Threads::Threads m ${CMAKE_DL_LIBS})
+target_link_libraries(omegacore PRIVATE omega_rust mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson opus faad Threads::Threads m ${CMAKE_DL_LIBS})
 
 # The TV ships its own libstdc++; link ours statically so we never depend on its version.
 target_link_libraries(omegacore PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--gc-sections)
@@ -179,7 +214,7 @@ if(OMEGA_HOST_TOOLS)
                    ${CMAKE_CURRENT_BINARY_DIR}/remote_config_default.cpp)
     target_include_directories(ytcheck PRIVATE src ${OMEGA_DEPS})
     target_compile_options(ytcheck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions>)
-    target_link_libraries(ytcheck PRIVATE mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson Threads::Threads)
+    target_link_libraries(ytcheck PRIVATE omega_rust mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson Threads::Threads m ${CMAKE_DL_LIBS})
 endif()
 
 # Link-Time Optimization (Release builds only, verified against the active cross/host toolchain).

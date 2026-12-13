@@ -828,34 +828,22 @@ CancelScope::~CancelScope() { g_tls_cancel_token = prev_; }
 CancelToken* CancelScope::current() { return g_tls_cancel_token; }
 
 bool Url::parse(std::string_view url, Url& out) {
-    size_t at;
-    if (url.starts_with("https://")) {
-        out.tls = true;
-        at = 8;
-    } else if (url.starts_with("http://")) {
-        out.tls = false;
-        at = 7;
+    OmegaRustUrlView v{};
+    if (!omega_rust_http_parse_url(url.data(), url.size(), &v)) return false;
+    out.tls = v.tls;
+    out.host.assign(url.substr(v.host_off, v.host_len));
+    if (v.has_explicit_port) {
+        out.port.assign(url.substr(v.port_off, v.port_len));
     } else {
-        return false;
-    }
-    size_t slash = url.find_first_of("/?", at);
-    std::string_view authority = url.substr(at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
-    if (slash == std::string_view::npos) {
-        out.path = "/";
-    } else if (url[slash] == '?') {
-        out.path.assign("/");
-        out.path.append(url.substr(slash));
-    } else {
-        out.path.assign(url.substr(slash));
-    }
-    size_t colon = authority.rfind(':');
-    out.host.assign(authority.substr(0, colon));
-    if (colon == std::string_view::npos) {
         out.port = out.tls ? "443" : "80";
-    } else {
-        out.port.assign(authority.substr(colon + 1));
     }
-    return !out.host.empty();
+    if (v.path_needs_leading_slash) {
+        out.path.assign("/");
+        if (v.path_len > 0) out.path.append(url.substr(v.path_off, v.path_len));
+    } else {
+        out.path.assign(url.substr(v.path_off, v.path_len));
+    }
+    return true;
 }
 
 Connection::Connection() : buf_(16 * 1024) {}

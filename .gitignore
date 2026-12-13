@@ -1,4 +1,5 @@
 build/
+core/rust/target/
 bin/
 obj/
 app/ForgeTube/lib/*.so
