@@ -502,12 +502,12 @@ int main(int argc, char** argv) {
         omega::net::RangeReader probe(f.url, {}, 1024 * 1024);
         // Test hook: an ".../expired..." URL is "re-resolved" to the same URL without that marker.
         omega::net::RangeReader::Hooks hooks;
-        hooks.refresh_url = [&f] {
+        hooks.refresh_url = [&f]() -> omega::net::StreamSource::RefreshedUrl {
             std::string u = f.url;
             size_t at = u.find("/expired");
             if (at != std::string::npos) u.erase(at, 8);
             printf("refresh_url -> %s\n", u.c_str());
-            return u;
+            return {std::move(u), {}};
         };
         hooks.on_recovering = [](bool on) { printf("recovering=%d\n", on); };
         probe.set_hooks(hooks);
