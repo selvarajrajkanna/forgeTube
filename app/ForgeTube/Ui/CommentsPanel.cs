@@ -303,7 +303,6 @@ namespace ForgeTube.Ui
         {
             CloseEntry();
             mode = Mode.Chapters;
-            onSelectChapter = onSelect;
             countLabel.Text = T("Chapters");
             sortButton.Hide();
             form.Hide();
@@ -311,6 +310,7 @@ namespace ForgeTube.Ui
             list.Hide();
             descView.Hide();
             ClearChapters();
+            onSelectChapter = onSelect;
 
             if (items != null && items.Count > 0)
             {
@@ -484,6 +484,10 @@ namespace ForgeTube.Ui
 
         public void ClosePanel()
         {
+            if (closed)
+            {
+                return;
+            }
             CloseEntry();
             Hide();
             if (entries.Count > 30)
