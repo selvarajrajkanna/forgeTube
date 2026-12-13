@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod fetch;
 pub mod http_parse;
+pub mod innertube;
 pub mod net_core;
 pub mod remote_config;
 pub mod sponsorblock;
@@ -73,7 +74,7 @@ unsafe fn bytes_from_raw<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]>
 }
 
 #[inline]
-unsafe fn str_from_raw(ptr: *const c_char, len: usize) -> String {
+pub(crate) unsafe fn str_from_raw(ptr: *const c_char, len: usize) -> String {
     // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
     let bytes = unsafe { bytes_from_raw(ptr, len) }.unwrap_or(&[]);
     String::from_utf8_lossy(bytes).into_owned()
@@ -834,7 +835,7 @@ pub unsafe extern "C" fn omega_rust_live_free(reader: *mut LiveReader) {
 pub type StrSinkFn = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
 
 #[inline]
-unsafe fn emit_str(sink: Option<StrSinkFn>, ctx: *mut c_void, s: &str) {
+pub(crate) unsafe fn emit_str(sink: Option<StrSinkFn>, ctx: *mut c_void, s: &str) {
     if let Some(cb) = sink {
         // SAFETY: Caller guarantees `cb` and `ctx` are valid for the duration of the FFI call.
         unsafe { cb(ctx, s.as_ptr().cast::<c_char>(), s.len()) };

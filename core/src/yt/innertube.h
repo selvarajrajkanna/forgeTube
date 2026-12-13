@@ -10,6 +10,8 @@
 #include "net/http.h"
 #include "util/remote_config.h"
 
+struct OmegaRustYtClient;
+
 namespace omega::yt {
 
 enum class VideoCodec { Unknown, H264, VP9, AV1 };
@@ -146,13 +148,18 @@ struct CommentPage {
 // non-throttled) stream URLs without PO token. See tools/yt-probe/probe.py to re-check.
 class Client {
 public:
+    Client();
+    ~Client();
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
     // Tries the player clients of remote-config innertube.playerClients in order, like yt-dlp's client list;
     // only_client: that clientName alone; prefer_auth: try signed-in first when the client supports auth.
     bool player(const std::string& video_id, VideoInfo& out, std::string& error, const std::string& only_client = "",
                 bool prefer_auth = false);
     // Leaves that client out of the following player() calls (its streams were refused).
-    void skip_client(const std::string& name) { skipped_clients_.push_back(name); }
-    void set_skipped_clients(std::vector<std::string> names) { skipped_clients_ = std::move(names); }
+    void skip_client(const std::string& name);
+    void set_skipped_clients(std::vector<std::string> names);
     // HTTP headers the googlevideo stream requests must carry (same User-Agent as the player request).
     net::Headers stream_headers() const;
 
@@ -194,27 +201,17 @@ public:
     struct Refusal {
         std::string status, reason;
     };
-    const Refusal& refusal() const { return refusal_; }
+    const Refusal& refusal() const;
 
     // Raw JSON of the last player/browse response (dev tooling: ytcheck --dump).
-    const std::string& last_response() const { return last_response_; }
-    void set_capture_response(bool v) { capture_response_ = v; }
+    const std::string& last_response() const;
+    void set_capture_response(bool v);
 
 private:
-    bool try_client(const cfg::ClientConfig& client, const std::string& video_id, const std::string& visitor,
-                    VideoInfo& out, std::string& error, bool prefer_auth = false);
-    bool player_with(const cfg::ClientConfig& client, const std::string& video_id, const std::string& visitor,
-                     VideoInfo& out, std::string& error, const std::string& access_token = "");
-    bool ensure_visitor(std::string& visitor_out, std::string& version_out, std::string& error);
-    void record_response(const std::string& body);
-    bool capture_response_ = false;
-    std::string last_response_;
-    Refusal refusal_;
-    std::vector<std::string> skipped_clients_;
-    std::mutex mutex_;  // guards the lazily fetched session data below
-    std::string cached_comments_video_id_;
-    std::string cached_comments_token_;
-    std::chrono::steady_clock::time_point cached_comments_at_{};
+    OmegaRustYtClient* raw_ = nullptr;
+    mutable std::mutex cache_mu_;
+    mutable Refusal refusal_;
+    mutable std::string last_response_;
 };
 
 // Playable video formats at or below max_height, best first: highest resolution, then fps, then the codec

@@ -1,0 +1,852 @@
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::fetch::{FetchResponse, fetch_blocking};
+use crate::net_core::{CancelHandle, log_msg};
+use crate::remote_config;
+
+use super::{
+    ChannelInfo, Feed, FeedItem, MAX_BODY_BYTES, ProfScope, Shelf, YtClient, client_def,
+    client_headers, dump_body, ensure_visitor, fetch_watch_next_cached, http_error,
+    is_ignored_branch, post_as_account, res_ok, seed_visitor_from_response, yarr, ybool,
+    ycontains_str, yfind, yobj, ystr, ystr_opt, ysv, ytext, ythumb, ywatched,
+};
+
+fn already_listed(out: &Feed, item: &FeedItem) -> bool {
+    out.items
+        .iter()
+        .any(|e| e.video_id == item.video_id && e.playlist_id == item.playlist_id)
+}
+
+fn playlist_kind(playlist_id: &str) -> String {
+    if playlist_id.starts_with("RD") {
+        "mix".to_owned()
+    } else {
+        "playlist".to_owned()
+    }
+}
+
+fn parse_video_renderer(v: &Value, out: &mut Feed) {
+    if !v.is_object() {
+        return;
+    }
+    let video_id = ystr(v, "videoId");
+    if video_id.is_empty() {
+        return;
+    }
+    let mut item = FeedItem::new_video();
+    item.title = ytext(yobj(v, "title"));
+    let owner = yobj(v, "ownerText").or_else(|| yobj(v, "longBylineText"));
+    item.channel = ytext(owner);
+    item.duration = ytext(yobj(v, "lengthText"));
+    let views_obj = yobj(v, "shortViewCountText").or_else(|| yobj(v, "viewCountText"));
+    item.views = ytext(views_obj);
+    item.published = ytext(yobj(v, "publishedTimeText"));
+    item.thumbnail = format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg");
+    if let Some(badges) = yarr(v, "badges")
+        && badges.iter().any(|b| ycontains_str(b, "LIVE"))
+    {
+        item.is_live = true;
+    }
+    if item.duration.is_empty()
+        && (item.views.contains("spectateur") || item.views.contains("watching"))
+    {
+        item.is_live = true;
+    }
+    item.watched_percent = ywatched(v.get("thumbnailOverlays"));
+    item.video_id = video_id;
+    out.items.push(item);
+}
+
+fn parse_playlist_video(v: &Value, out: &mut Feed) {
+    if !v.is_object() || !ybool(v, "isPlayable", true) {
+        return;
+    }
+    let video_id = ystr(v, "videoId");
+    if video_id.is_empty() {
+        return;
+    }
+    let mut item = FeedItem::new_video();
+    item.title = ytext(yobj(v, "title"));
+    item.channel = ytext(yobj(v, "shortBylineText"));
+    item.duration = ytext(yobj(v, "lengthText"));
+    if let Some(runs) = yobj(v, "videoInfo").and_then(|vi| yarr(vi, "runs")) {
+        if let Some(r0) = runs.first() {
+            item.views = ystr(r0, "text");
+        }
+        if let Some(r2) = runs.get(2) {
+            item.published = ystr(r2, "text");
+        }
+    }
+    item.thumbnail = format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg");
+    item.watched_percent = ywatched(v.get("thumbnailOverlays"));
+    item.video_id = video_id;
+    out.items.push(item);
+}
+
+fn parse_tile(t: &Value, out: &mut Feed) {
+    let Some(watch) = yobj(t, "onSelectCommand").and_then(|c| yobj(c, "watchEndpoint")) else {
+        return;
+    };
+    let video_id = ystr(watch, "videoId");
+    if video_id.is_empty() {
+        return;
+    }
+    let mut item = FeedItem::new_video();
+    item.video_id = video_id;
+    if ystr_opt(t, "contentType") == "TILE_CONTENT_TYPE_PLAYLIST" {
+        item.playlist_id = ystr(watch, "playlistId");
+        if item.playlist_id.is_empty() {
+            return;
+        }
+        item.kind = playlist_kind(&item.playlist_id);
+    }
+    if already_listed(out, &item) {
+        return;
+    }
+    let meta = yobj(t, "metadata").and_then(|m| yobj(m, "tileMetadataRenderer"));
+    let header = yobj(t, "header").and_then(|h| yobj(h, "tileHeaderRenderer"));
+    item.title = ytext(meta.and_then(|m| yobj(m, "title")));
+    if item.title.is_empty() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(lines) = meta.and_then(|m| yarr(m, "lines")) {
+        for line in lines {
+            if let Some(items) = yobj(line, "lineRenderer").and_then(|lr| yarr(lr, "items")) {
+                for li in items {
+                    let text =
+                        ytext(yobj(li, "lineItemRenderer").and_then(|lir| yobj(lir, "text")));
+                    if !text.is_empty() && text != "\u{2022}" && text != " \u{2022} " {
+                        parts.push(text);
+                    }
+                }
+            }
+        }
+    }
+    let mut it = parts.into_iter();
+    if let Some(ch) = it.next() {
+        item.channel = ch;
+    }
+    if let Some(vw) = it.next() {
+        item.views = vw;
+    }
+    if let Some(pb) = it.next() {
+        item.published = pb;
+    }
+    item.thumbnail = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id);
+    let overlays_val = header.and_then(|h| h.get("thumbnailOverlays"));
+    if let Some(overlays) = overlays_val.and_then(Value::as_array) {
+        for o in overlays {
+            if let Some(ts) = yobj(o, "thumbnailOverlayTimeStatusRenderer") {
+                item.duration = ytext(yobj(ts, "text"));
+                if ystr_opt(ts, "style") == "LIVE" {
+                    item.is_live = true;
+                }
+            }
+        }
+    }
+    item.watched_percent = ywatched(overlays_val);
+    out.items.push(item);
+}
+
+fn parse_lockup(l: &Value, out: &mut Feed) {
+    if !l.is_object() {
+        return;
+    }
+    let mut item = FeedItem::new_video();
+    match ystr_opt(l, "contentType") {
+        "LOCKUP_CONTENT_TYPE_PLAYLIST" => {
+            item.playlist_id = ystr(l, "contentId");
+            let Some(watch) = yfind(l, "watchEndpoint").filter(|w| w.is_object()) else {
+                return;
+            };
+            if item.playlist_id.is_empty() {
+                return;
+            }
+            item.video_id = ystr(watch, "videoId");
+            item.kind = playlist_kind(&item.playlist_id);
+        }
+        "LOCKUP_CONTENT_TYPE_VIDEO" => {
+            item.video_id = ystr(l, "contentId");
+        }
+        _ => return,
+    }
+    if item.video_id.len() != 11 || already_listed(out, &item) {
+        return;
+    }
+    let meta = yobj(l, "metadata").and_then(|m| yobj(m, "lockupMetadataViewModel"));
+    item.title = ytext(meta.and_then(|m| yobj(m, "title")));
+    if item.title.is_empty() {
+        return;
+    }
+    let mut parts = Vec::new();
+    if let Some(rows) = meta
+        .and_then(|m| yobj(m, "metadata"))
+        .and_then(|m| yobj(m, "contentMetadataViewModel"))
+        .and_then(|cm| yarr(cm, "metadataRows"))
+    {
+        for row in rows {
+            if let Some(mparts) = yarr(row, "metadataParts") {
+                for part in mparts {
+                    let text = ytext(yobj(part, "text"));
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+        }
+    }
+    let mut it = parts.into_iter();
+    if let Some(ch) = it.next() {
+        item.channel = ch;
+    }
+    if let Some(vw) = it.next() {
+        item.views = vw;
+    }
+    if let Some(pb) = it.next() {
+        item.published = pb;
+    }
+    item.thumbnail = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id);
+    let content_image = yobj(l, "contentImage");
+    if let Some(badge) = content_image.and_then(|ci| yfind(ci, "thumbnailBadgeViewModel"))
+        && let Some(txt) = yfind(badge, "text").and_then(Value::as_str)
+    {
+        txt.clone_into(&mut item.duration);
+        if item.duration == "LIVE" || item.duration == "EN DIRECT" {
+            item.is_live = true;
+        }
+    }
+    if item.kind == "mix" {
+        "MIX".clone_into(&mut item.duration);
+    }
+    if item.views == "Playlist" {
+        item.views.clear();
+    }
+    item.watched_percent = ywatched(content_image);
+    out.items.push(item);
+}
+
+pub(crate) fn collect(node: &Value, out: &mut Feed, mut highlights: Option<&mut Feed>) {
+    match node {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if is_ignored_branch(key)
+                    || key == "reelShelfRenderer"
+                    || key == "shortsLockupViewModel"
+                {
+                    continue;
+                }
+                match key.as_str() {
+                    "shelfRenderer" if val.is_object() => {
+                        if ystr_opt(val, "tvhtml5ShelfRendererType")
+                            == "TVHTML5_SHELF_RENDERER_TYPE_SHORTS"
+                        {
+                            continue;
+                        }
+                        if val.get("headerRenderer").is_some()
+                            && let Some(hl) = highlights.as_deref_mut()
+                        {
+                            collect(val, hl, None);
+                        } else {
+                            collect(val, out, highlights.as_deref_mut());
+                        }
+                    }
+                    "videoRenderer" | "compactVideoRenderer" => parse_video_renderer(val, out),
+                    "lockupViewModel" => parse_lockup(val, out),
+                    "playlistVideoRenderer" => parse_playlist_video(val, out),
+                    "tileRenderer" => parse_tile(val, out),
+                    "nextContinuationData" if out.continuation.is_empty() => {
+                        out.continuation = ystr(val, "continuation");
+                    }
+                    "continuationCommand"
+                        if out.continuation.is_empty()
+                            && val.is_object()
+                            && val.get("token").is_some() =>
+                    {
+                        out.continuation = ystr(val, "token");
+                    }
+                    _ => collect(val, out, highlights.as_deref_mut()),
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for e in arr {
+                collect(e, out, highlights.as_deref_mut());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_shelves(node: &Value, out: &mut Feed) {
+    match node {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if is_ignored_branch(key) {
+                    continue;
+                }
+                if key == "shelfRenderer" && val.is_object() {
+                    if ystr_opt(val, "tvhtml5ShelfRendererType")
+                        == "TVHTML5_SHELF_RENDERER_TYPE_SHORTS"
+                    {
+                        continue;
+                    }
+                    let title = val
+                        .get("headerRenderer")
+                        .and_then(|hdr| yfind(hdr, "title"))
+                        .map_or_else(String::new, |t| ytext(Some(t)));
+                    let mut row = Feed::default();
+                    if let Some(content) = yobj(val, "content") {
+                        collect(content, &mut row, None);
+                    }
+                    if row.items.is_empty() {
+                        continue;
+                    }
+                    out.shelves.push(Shelf {
+                        title,
+                        items: row.items,
+                        continuation: row.continuation,
+                    });
+                } else if key == "nextContinuationData" && out.continuation.is_empty() {
+                    out.continuation = ystr(val, "continuation");
+                } else {
+                    collect_shelves(val, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for e in arr {
+                collect_shelves(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn texts_under(node: &Value, key: &str, out: &mut Vec<String>) {
+    match node {
+        Value::Object(map) => {
+            for (k, val) in map {
+                if k == key
+                    && let Some(arr) = val.as_array()
+                {
+                    for part in arr {
+                        out.push(ytext(yobj(part, "text")));
+                    }
+                } else {
+                    texts_under(val, key, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for e in arr {
+                texts_under(e, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn contains_any(s: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| s.contains(w))
+}
+
+fn extract_autoplay_video_id(autoplay: &Value) -> String {
+    if let Some(sets) = yobj(autoplay, "autoplay").and_then(|a| yarr(a, "sets")) {
+        for st in sets {
+            if ystr_opt(st, "mode") == "NORMAL" {
+                return yobj(st, "autoplayVideoRenderer")
+                    .and_then(|avr| yfind(avr, "watchEndpoint"))
+                    .map_or_else(String::new, |we| ystr(we, "videoId"));
+            }
+        }
+    }
+    yfind(autoplay, "watchEndpoint").map_or_else(String::new, |we| ystr(we, "videoId"))
+}
+
+impl YtClient {
+    pub fn search(
+        &self,
+        query: &str,
+        continuation: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Feed, String> {
+        let _prof = ProfScope::new(c"yt.search");
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let headers = client_headers(&def, &visitor);
+        let body = if continuation.is_empty() {
+            dump_body(&def, &[("query", query)])
+        } else {
+            dump_body(&def, &[("continuation", continuation)])
+        };
+        let res = fetch_blocking(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            &headers,
+            &body,
+            MAX_BODY_BYTES,
+            cancel,
+        );
+        if !res_ok(&res) {
+            return Err(http_error("search", &res));
+        }
+        self.record_response(&res.body);
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("search: invalid json".to_owned());
+        };
+        let mut out = Feed::default();
+        collect(&root, &mut out, None);
+        Ok(out)
+    }
+
+    pub fn playlist(
+        &self,
+        video_id: &str,
+        playlist_id: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<(Feed, String), String> {
+        const WINDOW: usize = 25;
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let headers = client_headers(&def, &visitor);
+        let body = dump_body(&def, &[("videoId", video_id), ("playlistId", playlist_id)]);
+        let res = fetch_blocking(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+            &headers,
+            &body,
+            MAX_BODY_BYTES,
+            cancel,
+        );
+        if !res_ok(&res) {
+            return Err(http_error("playlist", &res));
+        }
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("playlist: no playlist panel".to_owned());
+        };
+        let Some(mut panel) = yfind(&root, "playlist") else {
+            return Err("playlist: no playlist panel".to_owned());
+        };
+        if let Some(inner) = yobj(panel, "playlist") {
+            panel = inner;
+        }
+        let Some(contents) = yarr(panel, "contents") else {
+            return Err("playlist: no playlist panel".to_owned());
+        };
+        let title = panel.get("title").map_or_else(String::new, |t| {
+            t.as_str().map_or_else(|| ytext(Some(t)), str::to_owned)
+        });
+        let mut all = Vec::new();
+        let mut after: usize = 0;
+        for c in contents {
+            let Some(v) = yobj(c, "playlistPanelVideoRenderer") else {
+                continue;
+            };
+            let vid = ystr(v, "videoId");
+            if vid.is_empty() {
+                continue;
+            }
+            let selected = ybool(v, "selected", false) || vid == video_id;
+            let mut item = FeedItem::new_video();
+            item.title = ytext(yobj(v, "title"));
+            item.channel = ytext(yobj(v, "shortBylineText"));
+            item.duration = ytext(yobj(v, "lengthText"));
+            item.thumbnail = format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg");
+            playlist_id.clone_into(&mut item.playlist_id);
+            item.video_id = vid;
+            if selected {
+                after = all.len() + 1;
+            }
+            all.push(item);
+        }
+        let first = after.min(all.len());
+        let end = all.len().min(first + WINDOW);
+        let out = Feed {
+            items: all[first..end].to_vec(),
+            ..Feed::default()
+        };
+        Ok((out, title))
+    }
+
+    pub fn playlist_page(
+        &self,
+        playlist_id: &str,
+        continuation: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<(Feed, String), String> {
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let vl = format!("VL{playlist_id}");
+        let headers = client_headers(&def, &visitor);
+        let body = if continuation.is_empty() {
+            dump_body(&def, &[("browseId", &vl)])
+        } else {
+            dump_body(&def, &[("continuation", continuation)])
+        };
+        let res = fetch_blocking(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            &headers,
+            &body,
+            MAX_BODY_BYTES,
+            cancel,
+        );
+        if !res_ok(&res) {
+            return Err(http_error("playlist", &res));
+        }
+        self.record_response(&res.body);
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("playlist: invalid json".to_owned());
+        };
+        let mut out = Feed::default();
+        collect(&root, &mut out, None);
+        for item in &mut out.items {
+            playlist_id.clone_into(&mut item.playlist_id);
+        }
+        let title =
+            yfind(&root, "playlistMetadataRenderer").map_or_else(String::new, |m| ystr(m, "title"));
+        Ok((out, title))
+    }
+
+    fn related_tv(
+        video_id: &str,
+        continuation: &str,
+        access_token: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<Feed>, String> {
+        let tv: Arc<FetchResponse> = if continuation.is_empty() {
+            let key = format!("tv:{video_id}:{access_token}");
+            fetch_watch_next_cached(&key, cancel, || {
+                post_as_account("next", &[("videoId", video_id)], access_token, None)
+            })
+        } else {
+            Arc::new(post_as_account(
+                "next",
+                &[("continuation", continuation)],
+                access_token,
+                cancel,
+            ))
+        };
+        if res_ok(&tv)
+            && let Ok(t) = serde_json::from_slice::<Value>(&tv.body)
+            && t.is_object()
+        {
+            seed_visitor_from_response(&t);
+            let mut out = Feed::default();
+            let sc = if continuation.is_empty() {
+                yobj(&t, "contents").and_then(|c| yobj(c, "singleColumnWatchNextResults"))
+            } else {
+                None
+            };
+            if let Some(sc) = sc {
+                if let Some(pivot) = sc.get("pivot") {
+                    collect(pivot, &mut out, None);
+                }
+                if out.items.is_empty()
+                    && let Some(results) = sc.get("results")
+                {
+                    collect(results, &mut out, None);
+                }
+                if let Some(autoplay) = sc.get("autoplay") {
+                    let next_id = extract_autoplay_video_id(autoplay);
+                    if !next_id.is_empty()
+                        && let Some(pos) = out.items.iter().position(|i| i.video_id == next_id)
+                        && pos > 0
+                    {
+                        out.items[..=pos].rotate_right(1);
+                    }
+                }
+            } else {
+                collect(&t, &mut out, None);
+            }
+            out.items.retain(|i| i.video_id != video_id);
+            if !out.items.is_empty() || !continuation.is_empty() {
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        let err = http_error("tv next", &tv);
+        log_msg(&format!("yt: related {video_id}: {err}"));
+        if !continuation.is_empty() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    pub fn related(
+        &self,
+        video_id: &str,
+        continuation: &str,
+        access_token: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Feed, String> {
+        let _prof = ProfScope::new(c"yt.related");
+        if !access_token.is_empty()
+            && let Some(feed) = Self::related_tv(video_id, continuation, access_token, cancel)?
+        {
+            return Ok(feed);
+        }
+
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let headers = client_headers(&def, &visitor);
+        let body = if continuation.is_empty() {
+            dump_body(&def, &[("videoId", video_id)])
+        } else {
+            dump_body(&def, &[("continuation", continuation)])
+        };
+        let res = if continuation.is_empty() {
+            let key = format!("web:{video_id}");
+            fetch_watch_next_cached(&key, cancel, || {
+                fetch_blocking(
+                    "POST",
+                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                    &headers,
+                    &body,
+                    MAX_BODY_BYTES,
+                    None,
+                )
+            })
+        } else {
+            Arc::new(fetch_blocking(
+                "POST",
+                "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                &headers,
+                &body,
+                MAX_BODY_BYTES,
+                cancel,
+            ))
+        };
+        if !res_ok(&res) {
+            return Err(http_error("next", &res));
+        }
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("next: invalid json".to_owned());
+        };
+        let mut out = Feed::default();
+        let secondary = yobj(&root, "contents")
+            .and_then(|c| yobj(c, "twoColumnWatchNextResults"))
+            .and_then(|t| yobj(t, "secondaryResults"));
+        collect(secondary.unwrap_or(&root), &mut out, None);
+        out.items.retain(|i| i.video_id != video_id);
+        Ok(out)
+    }
+
+    pub fn channel(
+        &self,
+        channel_id: &str,
+        continuation: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<(Feed, ChannelInfo), String> {
+        let _prof = ProfScope::new(c"yt.channel");
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let headers = client_headers(&def, &visitor);
+        let body = if continuation.is_empty() {
+            dump_body(
+                &def,
+                &[("browseId", channel_id), ("params", "EgZ2aWRlb3PyBgQKAjoA")],
+            )
+        } else {
+            dump_body(&def, &[("continuation", continuation)])
+        };
+        let res = fetch_blocking(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            &headers,
+            &body,
+            MAX_BODY_BYTES,
+            cancel,
+        );
+        if !res_ok(&res) {
+            return Err(http_error("channel", &res));
+        }
+        self.record_response(&res.body);
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("channel: invalid json".to_owned());
+        };
+        let mut out = Feed::default();
+        let mut header = ChannelInfo::default();
+        collect(&root, &mut out, None);
+        if let Some(meta) = yfind(&root, "channelMetadataRenderer") {
+            header.title = ystr(meta, "title");
+            header.avatar = ythumb(yobj(meta, "avatar"));
+        }
+        if let Some(page) = yfind(&root, "pageHeaderViewModel") {
+            let mut parts = Vec::new();
+            texts_under(page, "metadataParts", &mut parts);
+            for p in parts {
+                if contains_any(&p, &["abonn", "subscriber"]) {
+                    header.subscribers = p;
+                }
+            }
+        }
+        for item in &mut out.items {
+            if contains_any(&item.channel, &["vue", "view"]) {
+                item.published = std::mem::take(&mut item.views);
+                item.views = std::mem::take(&mut item.channel);
+            }
+            if item.channel.is_empty() {
+                item.channel.clone_from(&header.title);
+            }
+        }
+        Ok((out, header))
+    }
+
+    pub fn browse(
+        &self,
+        browse_id: &str,
+        continuation: &str,
+        access_token: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Feed, String> {
+        let _prof = ProfScope::new(c"yt.browse");
+        let def = client_def("browse", "", "");
+        let mut headers = client_headers(&def, "");
+        headers.push(("Authorization".to_owned(), format!("Bearer {access_token}")));
+        let body = if continuation.is_empty() {
+            dump_body(&def, &[("browseId", browse_id)])
+        } else {
+            dump_body(&def, &[("continuation", continuation)])
+        };
+        let res = fetch_blocking(
+            "POST",
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            &headers,
+            &body,
+            MAX_BODY_BYTES,
+            cancel,
+        );
+        if !res_ok(&res) {
+            return Err(http_error(&format!("browse {browse_id}"), &res));
+        }
+        self.record_response(&res.body);
+        let _parse_prof = ProfScope::new(c"yt.browse.parse");
+        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+            return Err("browse: invalid json".to_owned());
+        };
+        seed_visitor_from_response(&root);
+        let mut out = Feed::default();
+        if browse_id == "FEwhat_to_watch" {
+            collect_shelves(&root, &mut out);
+        } else if browse_id == "FEsubscriptions" && continuation.is_empty() {
+            let mut picked = Feed::default();
+            collect(&root, &mut out, Some(&mut picked));
+            out.highlights = picked.items;
+        } else {
+            collect(&root, &mut out, None);
+        }
+        Ok(out)
+    }
+}
+
+pub fn suggest(query: &str, cancel: Option<&CancelHandle>) -> Result<Vec<String>, String> {
+    let mut q = String::with_capacity(query.len());
+    for b in query.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            q.push(char::from(b));
+        } else {
+            let _ = write!(&mut q, "%{b:02X}");
+        }
+    }
+    let url = format!(
+        "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&ie=utf-8&oe=utf-8&hl={}&q={q}",
+        remote_config::language()
+    );
+    let res = fetch_blocking("GET", &url, &[], &[], 1024 * 1024, cancel);
+    if !res_ok(&res) {
+        return Err(http_error("suggest", &res));
+    }
+    let mut out = Vec::new();
+    if let Ok(Value::Array(root)) = serde_json::from_slice::<Value>(&res.body)
+        && let Some(Value::Array(arr)) = root.get(1)
+    {
+        for s in arr {
+            let text = ysv(s);
+            if s.is_string() {
+                out.push(text.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn collect_handles_video_tile_lockup_and_skips_shorts() {
+        let doc = json!({
+            "contents": [
+                {
+                    "shelfRenderer": {
+                        "tvhtml5ShelfRendererType": "TVHTML5_SHELF_RENDERER_TYPE_SHORTS",
+                        "content": { "videoRenderer": { "videoId": "shorts12345", "title": { "simpleText": "Skip" } } }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "dQw4w9WgXcQ",
+                        "title": { "simpleText": "Test Video" },
+                        "ownerText": { "runs": [{ "text": "Channel A" }] },
+                        "lengthText": { "simpleText": "3:33" },
+                        "thumbnailOverlays": [{ "percentDurationWatched": 42 }]
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "contentId": "RD12345",
+                        "watchEndpoint": { "videoId": "abcdefghijk" },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "My Mix" }
+                            }
+                        }
+                    }
+                },
+                { "nextContinuationData": { "continuation": "TOK1" } }
+            ]
+        });
+        let mut feed = Feed::default();
+        collect(&doc, &mut feed, None);
+        assert_eq!(feed.items.len(), 2);
+        assert_eq!(feed.items[0].video_id, "dQw4w9WgXcQ");
+        assert_eq!(feed.items[0].watched_percent, 42);
+        assert_eq!(feed.items[1].kind, "mix");
+        assert_eq!(feed.items[1].duration, "MIX");
+        assert_eq!(feed.continuation, "TOK1");
+    }
+
+    #[test]
+    fn collect_shelves_groups_rows_and_keeps_page_continuation() {
+        let doc = json!({
+            "items": [
+                {
+                    "shelfRenderer": {
+                        "headerRenderer": { "title": { "simpleText": "Recommended" } },
+                        "content": {
+                            "videoRenderer": { "videoId": "aaaaaaaaaaa", "title": { "simpleText": "V1" } },
+                            "nextContinuationData": { "continuation": "ROW_TOK" }
+                        }
+                    }
+                },
+                { "nextContinuationData": { "continuation": "PAGE_TOK" } }
+            ]
+        });
+        let mut feed = Feed::default();
+        collect_shelves(&doc, &mut feed);
+        assert_eq!(feed.shelves.len(), 1);
+        assert_eq!(feed.shelves[0].title, "Recommended");
+        assert_eq!(feed.shelves[0].items.len(), 1);
+        assert_eq!(feed.shelves[0].continuation, "ROW_TOK");
+        assert_eq!(feed.continuation, "PAGE_TOK");
+    }
+}

@@ -17,11 +17,12 @@ target_compile_options(omega_quickjs PRIVATE -O3 -falign-loops=16 -falign-functi
 target_include_directories(omega_quickjs PUBLIC ${OMEGA_QUICKJS})
 target_link_libraries(omega_quickjs PUBLIC m)
 
-# yyjson (static, PIC): fast arena-allocated JSON parser for InnerTube responses.
+# yyjson (static, PIC, writer-only): fast arena JSON serializer for C API responses to C#.
+# All untrusted JSON parsing (InnerTube, OAuth, SponsorBlock, remote-config) runs in Rust (`serde_json`).
 set(OMEGA_YYJSON ${OMEGA_DEPS}/yyjson-0.13.0/src)
 add_library(omega_yyjson STATIC ${OMEGA_YYJSON}/yyjson.c)
 set_target_properties(omega_yyjson PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
-target_compile_definitions(omega_yyjson PUBLIC YYJSON_DISABLE_FILE=1)
+target_compile_definitions(omega_yyjson PUBLIC YYJSON_DISABLE_FILE=1 YYJSON_DISABLE_READER=1)
 target_compile_options(omega_yyjson PRIVATE -O3 -falign-loops=16 -falign-functions=16 -falign-jumps=16 -w)
 target_include_directories(omega_yyjson PUBLIC ${OMEGA_YYJSON})
 
@@ -167,7 +168,7 @@ if(OMEGA_HOST_TOOLS)
                    ${CMAKE_CURRENT_BINARY_DIR}/remote_config_default.cpp)
     target_include_directories(ytcheck PRIVATE src ${OMEGA_DEPS})
     target_compile_options(ytcheck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions>)
-    target_link_libraries(ytcheck PRIVATE omega_rust omega_quickjs omega_yyjson Threads::Threads m ${CMAKE_DL_LIBS})
+    target_link_libraries(ytcheck PRIVATE omega_rust omega_quickjs Threads::Threads m ${CMAKE_DL_LIBS})
 endif()
 
 # Link-Time Optimization (Release builds only, verified against the active cross/host toolchain).

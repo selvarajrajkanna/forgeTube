@@ -76,67 +76,8 @@ inline std::string sanitize_utf8(std::string_view s) {
     return out;
 }
 
-// RAII wrapper for an immutable yyjson_doc.
-struct ReadDoc {
-    yyjson_doc* doc = nullptr;
-    ReadDoc() = default;
-    explicit ReadDoc(yyjson_doc* d) : doc(d) {}
-    ~ReadDoc() { reset(); }
-    ReadDoc(ReadDoc&& o) noexcept : doc(o.doc) { o.doc = nullptr; }
-    ReadDoc& operator=(ReadDoc&& o) noexcept {
-        if (this != &o) {
-            reset();
-            doc = o.doc;
-            o.doc = nullptr;
-        }
-        return *this;
-    }
-    ReadDoc(const ReadDoc&) = delete;
-    ReadDoc& operator=(const ReadDoc&) = delete;
-    yyjson_val* root() const { return doc ? yyjson_doc_get_root(doc) : nullptr; }
-    explicit operator bool() const { return doc != nullptr; }
-    void reset() {
-        if (doc) {
-            yyjson_doc_free(doc);
-            doc = nullptr;
-        }
-    }
-    static ReadDoc parse(std::string_view s) {
-        if (s.empty()) return {};
-        return ReadDoc(yyjson_read(s.data(), s.size(), 0));
-    }
-};
-
-// Safe immutable value getters (never throw or abort on type mismatch).
-inline std::string get_str(yyjson_val* obj, const char* key, std::string_view def = {}) {
-    if (!yyjson_is_obj(obj)) return std::string(def);
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (!yyjson_is_str(v)) return std::string(def);
-    const char* s = yyjson_get_str(v);
-    return s ? std::string(s, yyjson_get_len(v)) : std::string(def);
-}
-
-inline int64_t get_int64(yyjson_val* obj, const char* key, int64_t def = 0) {
-    if (!yyjson_is_obj(obj)) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    if (!v) return def;
-    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
-    if (yyjson_is_uint(v)) return static_cast<int64_t>(yyjson_get_uint(v));
-    if (yyjson_is_real(v)) return static_cast<int64_t>(yyjson_get_real(v));
-    return def;
-}
-
-inline int get_int(yyjson_val* obj, const char* key, int def = 0) {
-    return static_cast<int>(get_int64(obj, key, def));
-}
-
-inline bool get_bool(yyjson_val* obj, const char* key, bool def = false) {
-    if (!yyjson_is_obj(obj)) return def;
-    yyjson_val* v = yyjson_obj_get(obj, key);
-    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
-}
-
-// RAII wrapper for a mutable yyjson_mut_doc used to serialize JSON without nlohmann/json.
+// RAII wrapper for a mutable yyjson_mut_doc used to serialize C API JSON responses to C#.
+// JSON parsing lives exclusively in Rust (`serde_json`); yyjson is compiled with YYJSON_DISABLE_READER=1.
 struct MutDoc {
     yyjson_mut_doc* doc = nullptr;
     MutDoc() : doc(yyjson_mut_doc_new(nullptr)) {}
@@ -200,17 +141,6 @@ struct MutDoc {
     }
     void arr_append(yyjson_mut_val* a, yyjson_mut_val* v) { yyjson_mut_arr_append(a, v); }
     void arr_append_str(yyjson_mut_val* a, std::string_view v) { yyjson_mut_arr_append(a, str_val(v)); }
-
-    // Parse a JSON object string (e.g. ClientConfig::context_json) into a mutable object in this doc.
-    yyjson_mut_val* copy_obj_from_json(std::string_view raw) {
-        if (!raw.empty()) {
-            ReadDoc rd = ReadDoc::parse(raw);
-            if (yyjson_val* r = rd.root(); yyjson_is_obj(r)) {
-                if (yyjson_mut_val* cp = yyjson_val_mut_copy(doc, r)) return cp;
-            }
-        }
-        return yyjson_mut_obj(doc);
-    }
 
     std::string dump() const {
         if (!doc) return "{}";

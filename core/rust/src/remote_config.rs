@@ -24,6 +24,17 @@ pub struct ClientConfig {
     pub sts_v8: bool,
 }
 
+impl ClientConfig {
+    #[must_use]
+    pub fn effective_id(&self) -> &str {
+        if self.id.is_empty() {
+            &self.client_name
+        } else {
+            &self.id
+        }
+    }
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {

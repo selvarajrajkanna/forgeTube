@@ -32,6 +32,7 @@ typedef struct OmegaRustFetchResult OmegaRustFetchResult;
 typedef struct OmegaRustRangeReader OmegaRustRangeReader;
 typedef struct OmegaRustLiveReader OmegaRustLiveReader;
 typedef struct OmegaRustWatchReporter OmegaRustWatchReporter;
+typedef struct OmegaRustYtClient OmegaRustYtClient;
 
 typedef void (*OmegaRustLogFn)(const char* msg);
 typedef void (*OmegaRustProfUsFn)(const char* metric, int64_t us);
@@ -239,6 +240,292 @@ OmegaRustWatchReporter* omega_rust_watch_start(const char* video_id, size_t vide
                                                int64_t (*position_cb)(void*),
                                                int32_t (*sts_cb)(void*));
 void omega_rust_watch_free(OmegaRustWatchReporter* reporter);
+
+// InnerTube (Phase 4).
+typedef struct OmegaRustDecipherOps {
+    bool (*ensure)(bool sts_v8, OmegaRustStrSinkFn err_sink, void* err_ctx);
+    int32_t (*signature_timestamp)(bool sts_v8);
+    bool (*stream_url)(bool sts_v8, const char* url, size_t url_len, const char* sig_cipher,
+                       size_t sig_cipher_len, OmegaRustStrSinkFn out_sink, void* out_ctx,
+                       OmegaRustStrSinkFn err_sink, void* err_ctx);
+} OmegaRustDecipherOps;
+
+typedef struct OmegaRustFormat {
+    int32_t itag;
+    const char* url;
+    size_t url_len;
+    const char* mime;
+    size_t mime_len;
+    const char* codecs;
+    size_t codecs_len;
+    int32_t width;
+    int32_t height;
+    int32_t fps;
+    int64_t bitrate;
+    int64_t content_length;
+    int32_t audio_sample_rate;
+    int32_t audio_channels;
+    const char* audio_track_id;
+    size_t audio_track_id_len;
+    const char* audio_track_name;
+    size_t audio_track_name_len;
+    bool audio_default;
+    bool audio_original;
+    bool audio_auto_dubbed;
+    bool audio_descriptive;
+    int32_t codec;
+    int32_t hdr_mode;
+} OmegaRustFormat;
+
+typedef struct OmegaRustCaptionTrack {
+    const char* url;
+    size_t url_len;
+    const char* lang;
+    size_t lang_len;
+    const char* name;
+    size_t name_len;
+    bool automatic;
+    bool translatable;
+} OmegaRustCaptionTrack;
+
+typedef struct OmegaRustVideoInfoMeta {
+    const char* id;
+    size_t id_len;
+    const char* title;
+    size_t title_len;
+    const char* author;
+    size_t author_len;
+    const char* description;
+    size_t description_len;
+    const char* views;
+    size_t views_len;
+    const char* channel_id;
+    size_t channel_id_len;
+    int64_t length_s;
+    bool is_live;
+    bool has_audio_loudness;
+    double audio_loudness_db;
+    const char* user_agent;
+    size_t user_agent_len;
+    const char* client;
+    size_t client_len;
+    const char* client_id;
+    size_t client_id_len;
+    const char* client_version;
+    size_t client_version_len;
+    bool used_auth;
+    bool deciphered;
+    int32_t ad_wait_ms;
+    const char* tracking_playback;
+    size_t tracking_playback_len;
+    const char* tracking_watchtime;
+    size_t tracking_watchtime_len;
+} OmegaRustVideoInfoMeta;
+
+typedef struct OmegaRustVideoInfoSinks {
+    void* ctx;
+    void (*on_meta)(void* ctx, const OmegaRustVideoInfoMeta* meta);
+    void (*on_format)(void* ctx, const OmegaRustFormat* fmt);
+    void (*on_caption)(void* ctx, const OmegaRustCaptionTrack* cap);
+    void (*on_translation)(void* ctx, const char* code, size_t code_len, const char* name, size_t name_len);
+} OmegaRustVideoInfoSinks;
+
+typedef struct OmegaRustFeedItem {
+    const char* video_id;
+    size_t video_id_len;
+    const char* title;
+    size_t title_len;
+    const char* channel;
+    size_t channel_len;
+    const char* duration;
+    size_t duration_len;
+    const char* views;
+    size_t views_len;
+    const char* published;
+    size_t published_len;
+    const char* thumbnail;
+    size_t thumbnail_len;
+    const char* playlist_id;
+    size_t playlist_id_len;
+    const char* kind;
+    size_t kind_len;
+    bool is_live;
+    int32_t watched_percent;
+} OmegaRustFeedItem;
+
+typedef struct OmegaRustFeedSinks {
+    void* ctx;
+    void (*on_item)(void* ctx, const OmegaRustFeedItem* item);
+    void (*on_highlight)(void* ctx, const OmegaRustFeedItem* item);
+    void (*on_shelf_begin)(void* ctx, const char* title, size_t title_len, const char* cont, size_t cont_len);
+    void (*on_shelf_item)(void* ctx, const OmegaRustFeedItem* item);
+    OmegaRustStrSinkFn on_continuation;
+} OmegaRustFeedSinks;
+
+typedef struct OmegaRustVideoDetailsMeta {
+    const char* channel_id;
+    size_t channel_id_len;
+    const char* channel;
+    size_t channel_len;
+    const char* channel_avatar;
+    size_t channel_avatar_len;
+    const char* subscribers;
+    size_t subscribers_len;
+    const char* date;
+    size_t date_len;
+    const char* like_count;
+    size_t like_count_len;
+    int32_t subscribed;
+} OmegaRustVideoDetailsMeta;
+
+typedef struct OmegaRustChapter {
+    int64_t start_ms;
+    const char* title;
+    size_t title_len;
+} OmegaRustChapter;
+
+typedef struct OmegaRustChannelInfo {
+    const char* title;
+    size_t title_len;
+    const char* avatar;
+    size_t avatar_len;
+    const char* subscribers;
+    size_t subscribers_len;
+} OmegaRustChannelInfo;
+
+typedef struct OmegaRustComment {
+    const char* id;
+    size_t id_len;
+    const char* author;
+    size_t author_len;
+    const char* avatar;
+    size_t avatar_len;
+    const char* text;
+    size_t text_len;
+    const char* published;
+    size_t published_len;
+    const char* likes;
+    size_t likes_len;
+    const char* replies;
+    size_t replies_len;
+    bool pinned;
+    bool creator;
+    const char* reply_token;
+    size_t reply_token_len;
+    bool liked;
+    bool disliked;
+} OmegaRustComment;
+
+typedef struct OmegaRustCommentPageMeta {
+    const char* continuation;
+    size_t continuation_len;
+    const char* count;
+    size_t count_len;
+    const char* sort_top;
+    size_t sort_top_len;
+    const char* sort_newest;
+    size_t sort_newest_len;
+    const char* create_params;
+    size_t create_params_len;
+    bool disabled;
+} OmegaRustCommentPageMeta;
+
+typedef struct OmegaRustCaptionCue {
+    int64_t start_ms;
+    int64_t end_ms;
+    const char* text;
+    size_t text_len;
+} OmegaRustCaptionCue;
+
+typedef struct OmegaRustAccountInfo {
+    const char* name;
+    size_t name_len;
+    const char* handle;
+    size_t handle_len;
+    const char* photo;
+    size_t photo_len;
+} OmegaRustAccountInfo;
+
+OmegaRustYtClient* omega_rust_yt_client_new(void);
+void omega_rust_yt_client_free(OmegaRustYtClient* client);
+void omega_rust_yt_client_skip(const OmegaRustYtClient* client, const char* name, size_t name_len);
+void omega_rust_yt_client_clear_skipped(const OmegaRustYtClient* client);
+void omega_rust_yt_client_set_capture(const OmegaRustYtClient* client, bool v);
+void omega_rust_yt_client_last_response(const OmegaRustYtClient* client, OmegaRustStrSinkFn sink, void* ctx);
+void omega_rust_yt_client_refusal(const OmegaRustYtClient* client, OmegaRustStrSinkFn status_sink,
+                                  void* status_ctx, OmegaRustStrSinkFn reason_sink, void* reason_ctx);
+bool omega_rust_yt_client_warm_visitor(const OmegaRustYtClient* client, const OmegaRustCancel* cancel,
+                                       OmegaRustStrSinkFn err_sink, void* err_ctx);
+
+bool omega_rust_yt_player(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                          const char* only_client, size_t only_client_len, bool prefer_auth,
+                          const OmegaRustDecipherOps* decipher_ops, const OmegaRustCancel* cancel,
+                          const OmegaRustVideoInfoSinks* sinks, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_search(const OmegaRustYtClient* client, const char* query, size_t query_len,
+                          const char* continuation, size_t continuation_len, const OmegaRustCancel* cancel,
+                          const OmegaRustFeedSinks* sinks, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_playlist(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                            const char* playlist_id, size_t playlist_id_len, const OmegaRustCancel* cancel,
+                            const OmegaRustFeedSinks* sinks, OmegaRustStrSinkFn title_sink, void* title_ctx,
+                            OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_playlist_page(const OmegaRustYtClient* client, const char* playlist_id,
+                                 size_t playlist_id_len, const char* continuation, size_t continuation_len,
+                                 const OmegaRustCancel* cancel, const OmegaRustFeedSinks* sinks,
+                                 OmegaRustStrSinkFn title_sink, void* title_ctx,
+                                 OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_related(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                           const char* continuation, size_t continuation_len, const char* access_token,
+                           size_t access_token_len, const OmegaRustCancel* cancel,
+                           const OmegaRustFeedSinks* sinks, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_channel(const OmegaRustYtClient* client, const char* channel_id, size_t channel_id_len,
+                           const char* continuation, size_t continuation_len, const OmegaRustCancel* cancel,
+                           const OmegaRustFeedSinks* sinks,
+                           void (*header_sink)(void*, const OmegaRustChannelInfo*), void* header_ctx,
+                           OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_browse(const OmegaRustYtClient* client, const char* browse_id, size_t browse_id_len,
+                          const char* continuation, size_t continuation_len, const char* access_token,
+                          size_t access_token_len, const OmegaRustCancel* cancel,
+                          const OmegaRustFeedSinks* sinks, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_details(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                           const char* access_token, size_t access_token_len, const OmegaRustCancel* cancel,
+                           void (*meta_sink)(void*, const OmegaRustVideoDetailsMeta*),
+                           void (*chapter_sink)(void*, const OmegaRustChapter*), void* ctx,
+                           OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_comments(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                            const char* continuation, size_t continuation_len, const char* access_token,
+                            size_t access_token_len, const OmegaRustCancel* cancel,
+                            void (*meta_sink)(void*, const OmegaRustCommentPageMeta*),
+                            void (*item_sink)(void*, const OmegaRustComment*), void* ctx,
+                            OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_fetch_captions(const char* url, size_t url_len, const char* translate_to,
+                                  size_t translate_to_len, const OmegaRustCancel* cancel,
+                                  void (*cue_sink)(void*, const OmegaRustCaptionCue*), void* ctx,
+                                  OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_set_subscribed(const char* channel_id, size_t channel_id_len, bool subscribe,
+                                  const char* access_token, size_t access_token_len,
+                                  const OmegaRustCancel* cancel, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_post_comment(const char* create_params, size_t create_params_len, const char* text,
+                                size_t text_len, const char* access_token, size_t access_token_len,
+                                const OmegaRustCancel* cancel,
+                                void (*comment_sink)(void*, const OmegaRustComment*), void* ctx,
+                                OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_post_reply(const char* video_id, size_t video_id_len, const char* comment_id,
+                              size_t comment_id_len, const char* text, size_t text_len,
+                              const char* access_token, size_t access_token_len,
+                              const OmegaRustCancel* cancel,
+                              void (*comment_sink)(void*, const OmegaRustComment*), void* ctx,
+                              OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_comment_action(const char* video_id, size_t video_id_len, const char* comment_id,
+                                  size_t comment_id_len, const char* action, size_t action_len,
+                                  const char* access_token, size_t access_token_len,
+                                  const OmegaRustCancel* cancel, OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_account_info(const char* access_token, size_t access_token_len,
+                                const OmegaRustCancel* cancel,
+                                void (*info_sink)(void*, const OmegaRustAccountInfo*), void* ctx,
+                                OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_suggest(const char* query, size_t query_len, const OmegaRustCancel* cancel,
+                           OmegaRustStrSinkFn str_sink, void* ctx,
+                           OmegaRustStrSinkFn err_sink, void* err_ctx);
 
 #ifdef __cplusplus
 }
