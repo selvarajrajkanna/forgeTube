@@ -69,9 +69,10 @@ esp::AudioMime pcm_mime(int bits) {
     }
 }
 
-// Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe.
+// Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe,
+// while matching ~30 s of Opus (~max_queue_ms) per range to avoid excessive range round-trips and idle resets.
 constexpr uint64_t kVideoRangeBytes = 4 * 1024 * 1024;
-constexpr uint64_t kAudioRangeBytes = 256 * 1024;
+constexpr uint64_t kAudioRangeBytes = 512 * 1024;
 constexpr uint64_t kVideoResumeProbeBytes = 256 * 1024;
 constexpr uint64_t kAudioResumeProbeBytes = 64 * 1024;
 
@@ -91,8 +92,10 @@ std::atomic<int> g_cached_pcm_bits{-1};
 Player::Player(PlayerConfig cfg) : cfg_(std::move(cfg)) {
     video_.type = esp::STREAM_VIDEO;
     video_.url = cfg_.video_url;
+    video_.stream_headers = cfg_.stream_headers;
     audio_.type = esp::STREAM_AUDIO;
     audio_.url = cfg_.audio_url;
+    audio_.stream_headers = cfg_.stream_headers;
     audio_delay_ms_ = cfg_.audio_delay_ms;
     playback_rate_.store(cfg_.playback_rate > 0.0 ? cfg_.playback_rate : 1.0, std::memory_order_relaxed);
 }
@@ -220,12 +223,14 @@ bool Player::start() {
         Source& src = sources[idx];
         Track& t = *src.track;
         std::string init_url;
+        net::Headers init_headers;
         {
             std::lock_guard<std::mutex> lock(t.mutex);
             init_url = t.url;
+            init_headers = t.stream_headers;
         }
-        if (cfg_.live) src.http = std::make_unique<net::LiveReader>(init_url, cfg_.stream_headers, live_seq);
-        else src.http = std::make_unique<net::RangeReader>(init_url, cfg_.stream_headers, track_range_bytes(t.type), 0,
+        if (cfg_.live) src.http = std::make_unique<net::LiveReader>(init_url, init_headers, live_seq);
+        else src.http = std::make_unique<net::RangeReader>(init_url, init_headers, track_range_bytes(t.type), 0,
                                                            t.type == esp::STREAM_VIDEO,
                                                            cfg_.start_ms > 0 ? track_resume_probe_bytes(t.type) : 0);
         {
@@ -336,12 +341,19 @@ bool Player::start() {
         };
         for (size_t i = 0; i < sources.size(); ++i) {
             Track& t = *sources[i].track;
+            std::string url;
+            net::Headers headers;
+            {
+                std::lock_guard<std::mutex> lock(t.mutex);
+                url = t.url;
+                headers = t.stream_headers;
+            }
             if (cfg_.live) {
-                sources[i].http = std::make_unique<net::LiveReader>(t.url, cfg_.stream_headers, live_seq);
+                sources[i].http = std::make_unique<net::LiveReader>(url, headers, live_seq);
                 attach_open_hooks(t, *sources[i].http);
             } else if (!t.segments.empty()) {
                 const media::Segment& seg = t.segments.front();
-                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, track_range_bytes(t.type),
+                sources[i].http = std::make_unique<net::RangeReader>(url, headers, track_range_bytes(t.type),
                                                                      seg.offset, t.type == esp::STREAM_VIDEO);
                 attach_open_hooks(t, *sources[i].http);
                 net::StreamSource* http = sources[i].http.get();
@@ -350,7 +362,7 @@ bool Player::start() {
                     t.info, seg);
                 continue;
             } else {
-                sources[i].http = std::make_unique<net::RangeReader>(t.url, cfg_.stream_headers, track_range_bytes(t.type), 0,
+                sources[i].http = std::make_unique<net::RangeReader>(url, headers, track_range_bytes(t.type), 0,
                                                                      t.type == esp::STREAM_VIDEO);
                 attach_open_hooks(t, *sources[i].http);
             }
@@ -665,11 +677,16 @@ bool Player::start() {
                     seg = (it == t.segments.begin()) ? t.segments.front() : *std::prev(it);
                 }
                 std::string url = src.http->url();
-                t.url = url;
+                net::Headers headers;
+                {
+                    std::lock_guard<std::mutex> lt(t.mutex);
+                    t.url = url;
+                    headers = t.stream_headers;
+                }
                 if (!cfg_.live && src.http) {
                     static_cast<net::RangeReader*>(src.http.get())->seek_to(seg.offset);
                 } else {
-                    src.http = std::make_unique<net::RangeReader>(url, cfg_.stream_headers, track_range_bytes(t.type), seg.offset,
+                    src.http = std::make_unique<net::RangeReader>(url, headers, track_range_bytes(t.type), seg.offset,
                                                                   t.type == esp::STREAM_VIDEO);
                 }
                 net::StreamSource* http = src.http.get();
@@ -802,26 +819,38 @@ void Player::attach_hooks(Track& t, net::StreamSource& source) {
     source.set_hooks(std::move(hooks));
 }
 
-// Both tracks hit the expiry together: the first caller re-resolves, the second reuses the result.
-std::string Player::fresh_url(Track& t) {
+// Both tracks often expire together: the first caller re-resolves both (updating headers if a fallback client
+// was needed) and stamps each updated track so the second reuses the result without a duplicate InnerTube call.
+net::StreamSource::RefreshedUrl Player::fresh_url(Track& t) {
     std::lock_guard<std::mutex> lock(refresh_mutex_);
-    if (!cfg_.refresh_urls) return "";
-    if (last_refresh_ == Clock::time_point{} || Clock::now() - last_refresh_ > std::chrono::seconds(30)) {
+    if (!cfg_.refresh_urls) return {};
+    const auto now = Clock::now();
+    if (t.last_refresh == Clock::time_point{} || now - t.last_refresh > std::chrono::seconds(15)) {
         std::string v, a;
-        if (!cfg_.refresh_urls(v, a)) {
+        net::Headers headers;
+        if (!cfg_.refresh_urls(v, a, headers)) {
             OLOG("refresh: stream URLs could not be re-resolved");
-            return "";
+            return {};
         }
-        last_refresh_ = Clock::now();
+        const auto stamped = Clock::now();
         std::lock_guard<std::mutex> lv(video_.mutex), la(audio_.mutex);
-        video_.url = v;
-        audio_.url = a;
+        if (!v.empty()) {
+            video_.url = std::move(v);
+            if (!headers.empty()) video_.stream_headers = headers;
+            video_.last_refresh = stamped;
+        }
+        if (!a.empty()) {
+            audio_.url = std::move(a);
+            if (!headers.empty()) audio_.stream_headers = headers;
+            audio_.last_refresh = stamped;
+        }
     }
     std::lock_guard<std::mutex> lt(t.mutex);
-    return t.url;
+    return {t.url, t.stream_headers};
 }
 
 void Player::start_track(Track& t, media::Demuxer* reader, net::StreamSource* source) {
+    t.reconnecting.store(false, std::memory_order_relaxed);
     attach_hooks(t, *source);
     t.active = true;
     t.demux_thread = std::thread([this, &t, reader, source] { demux_loop(t, reader, source); });
@@ -867,6 +896,7 @@ void Player::stop_track(Track& t) {
     abort_track_source(t);
     if (t.feed_thread.joinable()) t.feed_thread.join();
     if (t.demux_thread.joinable()) t.demux_thread.join();
+    t.reconnecting.store(false, std::memory_order_relaxed);
     size_t freed_bytes = 0;
     {
         std::lock_guard<std::mutex> lock(t.mutex);
@@ -945,11 +975,13 @@ bool Player::seek(int64_t ms) {
             seg = (it == t.segments.begin()) ? t.segments.front() : *std::prev(it);
         }
         std::string url;
+        net::Headers headers;
         {
             std::lock_guard<std::mutex> lt(t.mutex);
             url = t.url;
+            headers = t.stream_headers;
         }
-        auto* http = new net::RangeReader(url, cfg_.stream_headers, track_range_bytes(t.type), seg.offset,
+        auto* http = new net::RangeReader(url, headers, track_range_bytes(t.type), seg.offset,
                                           t.type == esp::STREAM_VIDEO);
         auto reader = media::resume_demuxer(
             [http](void* dst, size_t n) { return http->read(dst, n); },
@@ -993,6 +1025,7 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
     struct SourceGuard {
         Track& t;
         ~SourceGuard() {
+            t.reconnecting.store(false, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lock(t.source_mu);
             t.active_source = nullptr;
         }
@@ -1050,6 +1083,10 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
                 OLOG("%s demux error at byte %llu/%lld (%s%s%s)", stream_name(t.type),
                      static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()),
                      reader->error().c_str(), source->error().empty() ? "" : ", http: ", source->error().c_str());
+            } else if (source->total_size() > 0 &&
+                       source->position() + 4096 < static_cast<uint64_t>(source->total_size())) {
+                OLOG("%s demux ended early at byte %llu/%lld", stream_name(t.type),
+                     static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()));
             }
             if (source->refused() && !prepared_.load(std::memory_order_relaxed)) {
                 stream_refused_.store(true, std::memory_order_relaxed);
@@ -1150,6 +1187,8 @@ void Player::feed_loop(Track& t) {
     uint64_t br_bytes = 0;
     int64_t br_dur_ms = 0;
     int64_t prev_pts_ms = -1;
+    int skipped_stale = 0;
+    bool need_dsp_reset = false;
     while (running_ && t.active) {
         media::Sample s;
         {
@@ -1193,6 +1232,38 @@ void Player::feed_loop(Track& t) {
         }
         if (!running_ || !t.active) break;
         if (s.pts_ms < 0) continue;
+        // If audio fell far behind the running video clock (e.g. after an audio-only network recovery),
+        // fast-forward past stale packets and re-prime the decoder cleanly at the live position.
+        if (t.type == esp::STREAM_AUDIO && prepared_.load(std::memory_order_relaxed) &&
+            !seek_pending_.load(std::memory_order_relaxed)) {
+            const int64_t delay = audio_delay_ms_.load(std::memory_order_relaxed);
+            const int64_t effective_pts = s.pts_ms + (delay < 0 ? -delay : 0);
+            const int64_t pos_now = position_ms_.load(std::memory_order_relaxed);
+            if (s.pts_ms >= feed_from_ms_.load(std::memory_order_relaxed) && pos_now > 1000 &&
+                effective_pts + (skipped_stale > 0 ? 120 : 1000) < pos_now) {
+                ++skipped_stale;
+                need_dsp_reset = true;
+                prev_pts_ms = s.pts_ms;
+                continue;
+            }
+            if (skipped_stale > 0) {
+                if (audio_dsp_ && need_dsp_reset) {
+                    audio_dsp_->reset();
+                    need_dsp_reset = false;
+                }
+                if (effective_pts < pos_now) {
+                    if (audio_dsp_) {
+                        OMEGA_PROF("dsp.process");
+                        audio_dsp_->process(s.data.data(), s.data.size(), s.pts_ms, false, pcm_out);
+                    }
+                    prev_pts_ms = s.pts_ms;
+                    continue;
+                }
+                OLOG("audio feed: caught up after skipping %d stale packets (pts=%lld pos=%lld ms)", skipped_stale,
+                     static_cast<long long>(s.pts_ms), static_cast<long long>(pos_now));
+                skipped_stale = 0;
+            }
+        }
         if (prev_pts_ms >= 0 && s.pts_ms - prev_pts_ms > 500) {
             OLOG("%s feed: pts gap %lld -> %lld ms (+%lld ms)", stream_name(t.type),
                  static_cast<long long>(prev_pts_ms), static_cast<long long>(s.pts_ms),

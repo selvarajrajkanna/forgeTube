@@ -153,6 +153,20 @@ char* omega_prof_dump(void) {
 
 namespace {
 
+omega::net::Headers make_stream_headers(const omega::yt::Client& client, const omega::yt::VideoInfo& info) {
+    omega::net::Headers headers = info.user_agent.empty()
+                                      ? client.stream_headers()
+                                      : omega::net::Headers{{"User-Agent", info.user_agent}};
+    if (info.client.rfind("TVHTML5", 0) == 0) {
+        headers.emplace_back("Origin", "https://www.youtube.com");
+        headers.emplace_back("Referer", "https://www.youtube.com/tv");
+    } else if (info.client.rfind("WEB", 0) == 0 || info.client == "MWEB") {
+        headers.emplace_back("Origin", "https://www.youtube.com");
+        headers.emplace_back("Referer", "https://www.youtube.com/");
+    }
+    return headers;
+}
+
 omega_player* start_youtube(void* window, int width, int height, omega::yt::Client& client,
                             const omega::yt::VideoInfo& info, const omega::yt::Format* video,
                             const omega::yt::Format* audio, int64_t start_ms,
@@ -169,15 +183,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     cfg.audio_url = audio->url;
     // Stream requests carry the User-Agent of the client that resolved them (primary or fallback),
     // plus Origin/Referer for HTML5 clients.
-    cfg.stream_headers = info.user_agent.empty() ? client.stream_headers()
-                                                 : omega::net::Headers{{"User-Agent", info.user_agent}};
-    if (info.client.rfind("TVHTML5", 0) == 0) {
-        cfg.stream_headers.emplace_back("Origin", "https://www.youtube.com");
-        cfg.stream_headers.emplace_back("Referer", "https://www.youtube.com/tv");
-    } else if (info.client.rfind("WEB", 0) == 0 || info.client == "MWEB") {
-        cfg.stream_headers.emplace_back("Origin", "https://www.youtube.com");
-        cfg.stream_headers.emplace_back("Referer", "https://www.youtube.com/");
-    }
+    cfg.stream_headers = make_stream_headers(client, info);
     cfg.fps = video->fps > 0 ? video->fps : 30;
     cfg.video_width = video->width;
     cfg.video_height = video->height;
@@ -217,7 +223,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     int video_itag = video->itag, audio_itag = audio->itag;
     bool used_auth = info.used_auth;
     cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_id, used_auth,
-                        skipped_clients](std::string& v, std::string& a) {
+                        skipped_clients](std::string& v, std::string& a, omega::net::Headers& headers) {
         omega::yt::Client fresh_client;
         for (const auto& name : skipped_clients) fresh_client.skip_client(name);
         omega::yt::VideoInfo fresh;
@@ -233,10 +239,30 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
             return false;
         }
         for (const auto& f : fresh.formats) {
-            if (f.itag == video_itag) v = f.url;
-            if (f.itag == audio_itag && f.audio_track_id == audio_track) a = f.url;
+            if (v.empty() && f.itag == video_itag) v = f.url;
+            if (a.empty() && f.itag == audio_itag && f.audio_track_id == audio_track) a = f.url;
         }
-        return !v.empty() && !a.empty();
+        if (a.empty()) {
+            // Fallback clients sometimes omit or renumber audio_track_id; keep the exact audio itag/codec.
+            std::string lang_prefix;
+            const size_t dot = audio_track.find('.');
+            if (dot != std::string::npos) lang_prefix = audio_track.substr(0, dot + 1);
+            const omega::yt::Format* fallback_audio = nullptr;
+            for (const auto& f : fresh.formats) {
+                if (f.itag != audio_itag) continue;
+                if (!lang_prefix.empty() && f.audio_track_id.rfind(lang_prefix, 0) == 0) {
+                    fallback_audio = &f;
+                    break;
+                }
+                if (!fallback_audio || f.audio_original || f.audio_default || f.audio_track_id.empty()) {
+                    fallback_audio = &f;
+                }
+            }
+            if (fallback_audio) a = fallback_audio->url;
+        }
+        if (v.empty() && a.empty()) return false;
+        headers = make_stream_headers(fresh_client, fresh);
+        return true;
     };
     cfg.app_id = "org.forgetube.app";
     cfg.app_version = kVersion;

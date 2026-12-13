@@ -88,6 +88,10 @@ public:
     bool is_reusable() const {
         return !aborted_.load(std::memory_order_acquire) && transport_ && reusable_ && body_done_;
     }
+    bool is_idle_longer_than(std::chrono::milliseconds max_idle) const {
+        return transport_ && last_activity_ != std::chrono::steady_clock::time_point{} &&
+               (std::chrono::steady_clock::now() - last_activity_) > max_idle;
+    }
     const std::string& host_key() const { return host_key_; }
     const std::string& error() const { return error_; }
 
@@ -116,6 +120,7 @@ private:
     bool chunk_first_ = true;
     int64_t remaining_ = -1;  // bytes left in body (or current chunk when chunked)
     bool body_done_ = true;
+    std::chrono::steady_clock::time_point last_activity_{};
     std::string error_;
 };
 
@@ -133,10 +138,14 @@ Response fetch(const Request& req, size_t max_body = 64 * 1024 * 1024);
 // Forward-only byte stream of a media track, as the demuxers consume it.
 class StreamSource {
 public:
+    struct RefreshedUrl {
+        std::string url;
+        Headers headers;  // when non-empty, replaces request headers (e.g. fallback client User-Agent/Origin)
+    };
     struct Hooks {
-        std::function<bool()> aborted;             // stop retrying (seek / player teardown)
-        std::function<std::string()> refresh_url;  // new URL for an expired one ("" = none)
-        std::function<void(bool)> on_recovering;  // true while retrying, false once data flows again
+        std::function<bool()> aborted;                  // stop retrying (seek / player teardown)
+        std::function<RefreshedUrl()> refresh_url;      // new URL (+ headers) for an expired/failing one (url="" = none)
+        std::function<void(bool)> on_recovering;        // true while retrying, false once data flows again
         // > 0: give up once 403/410 (fresh URLs included) have lasted that long. An expired URL is cured by
         // the first refresh; TVHTML5 URLs are often refused for ~10 s after being issued, then open; a stream
         // still refused after that is YouTube blocking us (bot flag): retrying for minutes only keeps the
@@ -186,6 +195,7 @@ private:
     bool recover();  // false: give up
 
     std::string url_;
+    std::string base_url_;  // pre-redirect URL for edge fallback on repeated errors
     Headers headers_;
     uint64_t chunk_size_;
     uint64_t first_chunk_size_ = 0;

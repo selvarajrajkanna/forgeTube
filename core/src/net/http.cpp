@@ -876,6 +876,7 @@ void Connection::close() {
     host_key_.clear();
     release_headers();
     buf_pos_ = buf_len_ = 0;
+    last_activity_ = {};
 }
 
 void Connection::abort() {
@@ -946,6 +947,7 @@ bool Connection::connect_to(const Url& url) {
         transport_ = std::move(t);
     }
     host_key_ = (url.tls ? "s:" : "p:") + url.host + ":" + url.port;
+    last_activity_ = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -1019,6 +1021,7 @@ size_t Connection::raw_read(void* dst, size_t n) {
             error_ = "recv error " + std::to_string(r);
             return 0;
         }
+        if (r > 0) last_activity_ = std::chrono::steady_clock::now();
         buf_pos_ = 0;
         buf_len_ = static_cast<size_t>(r);
         size_t got = std::min(n, buf_len_);
@@ -1033,6 +1036,7 @@ size_t Connection::raw_read(void* dst, size_t n) {
         error_ = "recv error " + std::to_string(r);
         return 0;
     }
+    if (r > 0) last_activity_ = std::chrono::steady_clock::now();
     return static_cast<size_t>(r);
 }
 
@@ -1111,6 +1115,7 @@ bool Connection::read_headers() {
         remaining_ = content_length_;
         if (remaining_ == 0) body_done_ = true;
     }
+    last_activity_ = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -1400,6 +1405,7 @@ Response fetch(const Request& req, size_t max_body) {
 RangeReader::RangeReader(std::string url, Headers headers, uint64_t chunk_size, uint64_t start, bool large_rcvbuf,
                          uint64_t first_chunk_size)
     : url_(std::move(url)),
+      base_url_(url_),
       headers_(std::move(headers)),
       chunk_size_(chunk_size),
       first_chunk_size_(first_chunk_size),
@@ -1413,6 +1419,11 @@ bool RangeReader::open_next() {
     if (total_ >= 0 && static_cast<int64_t>(pos_) >= total_) {
         eof_ = true;
         return false;
+    }
+    // Proactively recycle keep-alive sockets idle > 10 s (e.g. audio paused in backpressure)
+    // so we never write into a half-open CDN/NAT socket and stall for SO_RCVTIMEO (15 s).
+    if (conn_.is_idle_longer_than(std::chrono::seconds(10))) {
+        conn_.close();
     }
     Request req;
     req.url = url_;
@@ -1518,20 +1529,31 @@ bool RangeReader::recover() {
     const int refresh_after_ms = hooks_.startup_no_refresh_ms > 0
                                      ? hooks_.startup_no_refresh_ms
                                      : std::min(1500, hooks_.refusal_budget_ms / 2);
-    const bool want_refresh = refusal && hooks_.refresh_url &&
-                              (!startup_wait_url || (!startup_url_refreshed_ && refusal_elapsed_ms_ >= refresh_after_ms));
+    // On repeated non-403 failures against a redirected edge server, first drop back to the
+    // pre-redirect URL so YouTube can assign a healthy edge, then refresh URLs if failures persist.
+    if (!refusal && failures_ == 2 && !base_url_.empty() && url_ != base_url_) {
+        url_ = base_url_;
+    }
+    const bool want_refresh =
+        hooks_.refresh_url &&
+        ((refusal && (!startup_wait_url || (!startup_url_refreshed_ && refusal_elapsed_ms_ >= refresh_after_ms))) ||
+         (!refusal && failures_ >= 3 && (failures_ == 3 || (failures_ % 6) == 0)));
     if (want_refresh) {
         if (startup_wait_url) startup_url_refreshed_ = true;
-        std::string fresh = hooks_.refresh_url();
-        if (!fresh.empty() && fresh != url_) {
-            url_ = fresh;
+        StreamSource::RefreshedUrl fresh = hooks_.refresh_url();
+        if (!fresh.url.empty() &&
+            (fresh.url != url_ || (!fresh.headers.empty() && fresh.headers != headers_))) {
+            url_ = fresh.url;
+            base_url_ = fresh.url;
+            if (!fresh.headers.empty()) headers_ = std::move(fresh.headers);
             got_new_url = true;
         }
     }
     // Refusals: short waits, a refused stream sometimes opens a few seconds later (seen with TVHTML5 URLs).
     // At startup, keep the just-minted URL across the pre-roll ad gate and poll in paced steps; reset after
-    // a mid-range partial read reconnects immediately without backoff.
-    int wait_ms = idle_partial_reset ? 0 : std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
+    // a mid-range partial read or a freshly resolved URL reconnects immediately without backoff.
+    int wait_ms =
+        (idle_partial_reset || got_new_url) ? 0 : std::min(refusal ? 2000 : 5000, 250 << std::min(failures_, 5));
     if (refusal && use_budget) {
         if (got_new_url) {
             wait_ms = 0;
@@ -1603,6 +1625,7 @@ size_t RangeReader::read(void* dst, size_t n) {
 }
 
 void RangeReader::seek_to(uint64_t offset) {
+    if (failures_ > 0 && hooks_.on_recovering) hooks_.on_recovering(false);
     eof_ = false;
     error_.clear();
     failures_ = 0;
@@ -1689,6 +1712,9 @@ int64_t LiveReader::head_sequence(const std::string& url, const Headers& headers
 }
 
 bool LiveReader::open_segment() {
+    if (conn_.is_idle_longer_than(std::chrono::seconds(10))) {
+        conn_.close();
+    }
     Request req;
     req.url = url_ + (url_.find('?') == std::string::npos ? "?" : "&") + "sq=" + std::to_string(seq_);
     req.headers = headers_;
@@ -1720,8 +1746,11 @@ bool LiveReader::retry(int max_failures) {
         OLOG("live: %s, retry %d", error_.c_str(), failures_);
     conn_.close();
     if ((last_status_ == 403 || last_status_ == 410) && hooks_.refresh_url) {
-        std::string fresh = hooks_.refresh_url();
-        if (!fresh.empty()) url_ = fresh;
+        StreamSource::RefreshedUrl fresh = hooks_.refresh_url();
+        if (!fresh.url.empty()) {
+            url_ = std::move(fresh.url);
+            if (!fresh.headers.empty()) headers_ = std::move(fresh.headers);
+        }
     }
     // The server already held a 404 for several seconds; other errors back off.
     int wait_ms = last_status_ == 404 ? 1000 : std::min(5000, 250 << std::min(failures_, 5));
