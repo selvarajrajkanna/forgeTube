@@ -149,6 +149,8 @@ Response fetch(const Request& req, size_t max_body) {
     return res;
 }
 
+void ensure_init() { ensure_rust_net_init(); }
+
 void warmup() {
     ensure_rust_net_init();
     omega_rust_net_warmup();

@@ -31,10 +31,84 @@ typedef struct OmegaRustCancel OmegaRustCancel;
 typedef struct OmegaRustFetchResult OmegaRustFetchResult;
 typedef struct OmegaRustRangeReader OmegaRustRangeReader;
 typedef struct OmegaRustLiveReader OmegaRustLiveReader;
+typedef struct OmegaRustWatchReporter OmegaRustWatchReporter;
 
 typedef void (*OmegaRustLogFn)(const char* msg);
 typedef void (*OmegaRustProfUsFn)(const char* metric, int64_t us);
 typedef void (*OmegaRustProfCountFn)(const char* metric, uint64_t delta);
+typedef void (*OmegaRustStrSinkFn)(void* ctx, const char* data, size_t len);
+
+typedef struct OmegaRustClientConfig {
+    const char* id;
+    size_t id_len;
+    const char* client_name;
+    size_t client_name_len;
+    const char* client_version;
+    size_t client_version_len;
+    int32_t client_name_id;
+    const char* user_agent;
+    size_t user_agent_len;
+    const char* context_json;
+    size_t context_json_len;
+    const char* auth;
+    size_t auth_len;
+    bool enabled;
+    bool decipher;
+    bool sts_v8;
+} OmegaRustClientConfig;
+
+typedef void (*OmegaRustClientSinkFn)(void* ctx, const OmegaRustClientConfig* cfg);
+
+typedef void (*OmegaRustSkipSegmentSinkFn)(void* ctx, const char* category, size_t category_len,
+                                           double start_s, double end_s);
+
+typedef struct OmegaRustDeviceCode {
+    const char* device_code;
+    size_t device_code_len;
+    const char* user_code;
+    size_t user_code_len;
+    const char* verification_url;
+    size_t verification_url_len;
+    int32_t interval_s;
+    int32_t expires_in_s;
+} OmegaRustDeviceCode;
+
+typedef void (*OmegaRustDeviceCodeSinkFn)(void* ctx, const OmegaRustDeviceCode* code);
+
+typedef struct OmegaRustAccount {
+    const char* id;
+    size_t id_len;
+    const char* refresh_token;
+    size_t refresh_token_len;
+    const char* client_id;
+    size_t client_id_len;
+    const char* client_secret;
+    size_t client_secret_len;
+    const char* name;
+    size_t name_len;
+    const char* handle;
+    size_t handle_len;
+    const char* photo;
+    size_t photo_len;
+    const char* access_token;
+    size_t access_token_len;
+    int64_t access_expires_epoch;
+} OmegaRustAccount;
+
+typedef void (*OmegaRustAccountSinkFn)(void* ctx, const OmegaRustAccount* acc);
+
+typedef struct OmegaRustTrackingUrls {
+    const char* playback;
+    size_t playback_len;
+    const char* watchtime;
+    size_t watchtime_len;
+    const char* client_name;
+    size_t client_name_len;
+    const char* client_version;
+    size_t client_version_len;
+    const char* user_agent;
+    size_t user_agent_len;
+} OmegaRustTrackingUrls;
 
 typedef void (*OmegaRustRefreshSinkFn)(void* sink_ctx, const char* url, size_t url_len,
                                        const OmegaRustHeader* headers, size_t header_count);
@@ -112,6 +186,59 @@ int64_t omega_rust_live_sequence(const OmegaRustLiveReader* reader);
 const char* omega_rust_live_url(const OmegaRustLiveReader* reader, size_t* out_len);
 const char* omega_rust_live_error(const OmegaRustLiveReader* reader, size_t* out_len);
 void omega_rust_live_free(OmegaRustLiveReader* reader);
+
+// Remote config (remote-config.json).
+void omega_rust_cfg_init(const char* default_json, size_t len);
+bool omega_rust_cfg_refresh(OmegaRustStrSinkFn err_sink, void* err_ctx);
+void omega_rust_cfg_str(const char* const* path, size_t path_len,
+                        const char* fallback, size_t fallback_len,
+                        OmegaRustStrSinkFn out_sink, void* out_ctx);
+void omega_rust_cfg_client(const char* role, size_t role_len,
+                           OmegaRustClientSinkFn sink, void* ctx);
+void omega_rust_cfg_player_clients(bool include_disabled, OmegaRustClientSinkFn sink, void* ctx);
+void omega_rust_cfg_set_locale(const char* lang, size_t lang_len,
+                               const char* region, size_t region_len);
+void omega_rust_cfg_language(OmegaRustStrSinkFn sink, void* ctx);
+void omega_rust_cfg_region(OmegaRustStrSinkFn sink, void* ctx);
+
+// SponsorBlock.
+bool omega_rust_sponsorblock_fetch(const char* video_id, size_t video_id_len,
+                                   const OmegaRustCancel* cancel,
+                                   OmegaRustSkipSegmentSinkFn seg_sink, void* seg_ctx,
+                                   OmegaRustStrSinkFn err_sink, void* err_ctx);
+
+// OAuth multi-account store.
+void omega_rust_auth_init(const char* store_path, size_t len);
+bool omega_rust_auth_begin(const OmegaRustCancel* cancel,
+                           OmegaRustDeviceCodeSinkFn sink, void* ctx,
+                           OmegaRustStrSinkFn err_sink, void* err_ctx);
+int32_t omega_rust_auth_poll(const char* device_code, size_t device_code_len,
+                             const OmegaRustCancel* cancel,
+                             OmegaRustStrSinkFn err_sink, void* err_ctx);
+void omega_rust_auth_access_token(const OmegaRustCancel* cancel,
+                                  OmegaRustStrSinkFn tok_sink, void* tok_ctx,
+                                  OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_auth_signed_in(void);
+void omega_rust_auth_sign_out(void);
+void omega_rust_auth_accounts(OmegaRustAccountSinkFn sink, void* ctx);
+void omega_rust_auth_active_id(OmegaRustStrSinkFn sink, void* ctx);
+bool omega_rust_auth_switch_to(const char* id, size_t id_len);
+void omega_rust_auth_cache_profile(const char* id, size_t id_len,
+                                   const char* name, size_t name_len,
+                                   const char* handle, size_t handle_len,
+                                   const char* photo, size_t photo_len);
+void omega_rust_auth_prefilled_url(const char* verification_url, size_t verification_url_len,
+                                   const char* user_code, size_t user_code_len,
+                                   OmegaRustStrSinkFn sink, void* ctx);
+
+// Watch history reporter.
+OmegaRustWatchReporter* omega_rust_watch_start(const char* video_id, size_t video_id_len,
+                                               int64_t length_ms,
+                                               const OmegaRustTrackingUrls* initial,
+                                               void* cb_ctx,
+                                               int64_t (*position_cb)(void*),
+                                               int32_t (*sts_cb)(void*));
+void omega_rust_watch_free(OmegaRustWatchReporter* reporter);
 
 #ifdef __cplusplus
 }

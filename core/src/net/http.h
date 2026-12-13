@@ -165,6 +165,9 @@ private:
     int64_t seq_ = 0;
 };
 
+// Initializes the Rust networking runtime (CA roots, logger, profiler). Safe to call repeatedly.
+void ensure_init();
+
 // Pre-warms the shared rustls context and DNS cache for primary YouTube hosts.
 void warmup();
 

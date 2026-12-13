@@ -1,8 +1,6 @@
 #pragma once
 
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,54 +19,26 @@ enum class PollResult { Pending, SlowDown, Done, Denied, Expired, Failed };
 struct Account {
     std::string id;  // stable, assigned on sign-in, persisted
     std::string refresh_token, client_id, client_secret;
-    std::string name, handle, photo;  // cached profile (may be empty until first fetched)
-    std::string access_token;         // persisted OAuth access token (~1 h TTL) to skip cold-start refresh
-    int64_t access_expires_epoch = 0; // Unix epoch seconds when access_token expires
+    std::string name, handle, photo;   // cached profile (may be empty until first fetched)
+    std::string access_token;          // persisted OAuth access token (~1 h TTL) to skip cold-start refresh
+    int64_t access_expires_epoch = 0;  // Unix epoch seconds when access_token expires
 };
 
-// Google OAuth 2.0 device flow with the YouTube TV app's client (the only sign-in YouTube offers TVs).
-// Approach from youtube-tv / ytps5-sponsorblock (C) 2026 BlackBearReloaded, GPL-3.0-or-later.
-//
-// Holds any number of accounts and an "active" one; all token operations use the active account. The app can
-// list them, switch between them, and add/remove (GitHub issue: multi-account switching).
+// Google OAuth 2.0 device flow + multi-account store, backed by Rust `omega_rust::auth`.
 class Auth {
 public:
-    // Loads the account store from store_path (e.g. <data>/accounts.json), migrating a legacy single-account
-    // auth.json (same dir, or store_path itself if it is in the old format).
     void init(const std::string& store_path);
-
     bool begin(DeviceCode& out, std::string& error);
-    PollResult poll(const DeviceCode& code, std::string& error);  // on success, appends a new active account
-    void sign_out();   // removes the active account; the next one (if any) becomes active
-    bool signed_in();  // an active account with a token
-
-    // A valid access token for the active account (refreshed near expiry); empty when signed out or on failure.
+    PollResult poll(const DeviceCode& code, std::string& error);
+    void sign_out();
+    bool signed_in();
     std::string access_token(std::string& error);
 
-    // --- Multiple accounts ---
-    std::vector<Account> accounts();     // snapshot of all signed-in accounts
+    std::vector<Account> accounts();
     std::string active_id();
     bool switch_to(const std::string& id);
-    void cache_profile(const std::string& id, const std::string& name, const std::string& handle, const std::string& photo);
-
-private:
-    bool ensure_identity(std::string& id_out, std::string& secret_out);
-    void load_store_locked();
-    void load_active_token_locked();
-    void save_locked();
-    Account* active_locked();
-    std::string next_id_locked() const;
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    bool identity_loading_ = false;
-    bool token_loading_ = false;
-    std::string store_path_, legacy_path_;
-    std::string client_id_, client_secret_;    // pair the current session signs in with
-    std::vector<Account> accounts_;
-    std::string active_id_;
-    std::string access_token_;        // cached for the active account
-    std::chrono::steady_clock::time_point access_expires_at_{};
+    void cache_profile(const std::string& id, const std::string& name, const std::string& handle,
+                       const std::string& photo);
 };
 
 Auth& shared_auth();

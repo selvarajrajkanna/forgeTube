@@ -1,18 +1,25 @@
 //! Native Rust core (`omega_rust`) — Path A (`net` + `yt`).
 
+pub mod auth;
 pub mod fetch;
 pub mod http_parse;
 pub mod net_core;
+pub mod remote_config;
+pub mod sponsorblock;
 pub mod stream;
 pub mod tls;
+pub mod watch;
 
-use core::ffi::{c_char, c_void};
+use core::ffi::{CStr, c_char, c_void};
 use core::slice;
 
+use auth::{Account, DeviceCode};
 use fetch::FetchResponse;
 use http_parse::UrlView;
 use net_core::{CancelHandle, LogCallback, ProfCountCallback, ProfUsCallback};
+use remote_config::ClientConfig;
 use stream::{LiveReader, RangeReader, RefreshedUrl, StreamHooks};
+use watch::{TrackingUrls, WatchReporter};
 
 #[repr(C)]
 pub struct FfiHeader {
@@ -817,5 +824,570 @@ pub unsafe extern "C" fn omega_rust_live_free(reader: *mut LiveReader) {
     if !reader.is_null() {
         // SAFETY: Caller transfers ownership back to Rust.
         drop(unsafe { Box::from_raw(reader) });
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 FFI: remote_config, sponsorblock, auth, watch
+// -----------------------------------------------------------------------------
+
+pub type StrSinkFn = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
+
+#[inline]
+unsafe fn emit_str(sink: Option<StrSinkFn>, ctx: *mut c_void, s: &str) {
+    if let Some(cb) = sink {
+        // SAFETY: Caller guarantees `cb` and `ctx` are valid for the duration of the FFI call.
+        unsafe { cb(ctx, s.as_ptr().cast::<c_char>(), s.len()) };
+    }
+}
+
+#[repr(C)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FfiClientConfig {
+    pub id: *const c_char,
+    pub id_len: usize,
+    pub client_name: *const c_char,
+    pub client_name_len: usize,
+    pub client_version: *const c_char,
+    pub client_version_len: usize,
+    pub client_name_id: i32,
+    pub user_agent: *const c_char,
+    pub user_agent_len: usize,
+    pub context_json: *const c_char,
+    pub context_json_len: usize,
+    pub auth: *const c_char,
+    pub auth_len: usize,
+    pub enabled: bool,
+    pub decipher: bool,
+    pub sts_v8: bool,
+}
+
+pub type ClientSinkFn = unsafe extern "C" fn(*mut c_void, *const FfiClientConfig);
+
+unsafe fn emit_client(sink: Option<ClientSinkFn>, ctx: *mut c_void, c: &ClientConfig) {
+    if let Some(cb) = sink {
+        let ffi = FfiClientConfig {
+            id: c.id.as_ptr().cast::<c_char>(),
+            id_len: c.id.len(),
+            client_name: c.client_name.as_ptr().cast::<c_char>(),
+            client_name_len: c.client_name.len(),
+            client_version: c.client_version.as_ptr().cast::<c_char>(),
+            client_version_len: c.client_version.len(),
+            client_name_id: c.client_name_id,
+            user_agent: c.user_agent.as_ptr().cast::<c_char>(),
+            user_agent_len: c.user_agent.len(),
+            context_json: c.context_json.as_ptr().cast::<c_char>(),
+            context_json_len: c.context_json.len(),
+            auth: c.auth.as_ptr().cast::<c_char>(),
+            auth_len: c.auth.len(),
+            enabled: c.enabled,
+            decipher: c.decipher,
+            sts_v8: c.sts_v8,
+        };
+        // SAFETY: `ffi` borrows strings in `c` which stay live during the synchronous callback.
+        unsafe { cb(ctx, &raw const ffi) };
+    }
+}
+
+/// # Safety
+/// `default_json` must be valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_init(default_json: *const c_char, len: usize) {
+    // SAFETY: Guaranteed by caller contract.
+    let raw = unsafe { str_from_raw(default_json, len) };
+    remote_config::init(&raw);
+}
+
+/// # Safety
+/// `err_sink` and `err_ctx` must be valid if `err_sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_refresh(
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) -> bool {
+    match remote_config::refresh() {
+        Ok(()) => true,
+        Err(e) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(err_sink, err_ctx, &e) };
+            false
+        }
+    }
+}
+
+/// # Safety
+/// `path` must point to `path_len` valid NUL-terminated C strings; `fallback` valid for `fallback_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_str(
+    path: *const *const c_char,
+    path_len: usize,
+    fallback: *const c_char,
+    fallback_len: usize,
+    out_sink: Option<StrSinkFn>,
+    out_ctx: *mut c_void,
+) {
+    let mut keys = Vec::with_capacity(path_len);
+    if !path.is_null() && path_len > 0 {
+        // SAFETY: Caller guarantees `path` has `path_len` entries.
+        let ptrs = unsafe { slice::from_raw_parts(path, path_len) };
+        for &p in ptrs {
+            if !p.is_null() {
+                // SAFETY: Each entry is a NUL-terminated C string.
+                let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("");
+                keys.push(s);
+            }
+        }
+    }
+    // SAFETY: Caller guarantees `fallback` is valid for `fallback_len` bytes.
+    let fb = unsafe { str_from_raw(fallback, fallback_len) };
+    let val = remote_config::str_path(&keys, &fb);
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_str(out_sink, out_ctx, &val) };
+}
+
+/// # Safety
+/// `role` must be valid for `role_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_client(
+    role: *const c_char,
+    role_len: usize,
+    sink: Option<ClientSinkFn>,
+    ctx: *mut c_void,
+) {
+    // SAFETY: Guaranteed by caller contract.
+    let r = unsafe { str_from_raw(role, role_len) };
+    let cfg = remote_config::client(&r);
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_client(sink, ctx, &cfg) };
+}
+
+/// # Safety
+/// `sink` and `ctx` must be valid if `sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_player_clients(
+    include_disabled: bool,
+    sink: Option<ClientSinkFn>,
+    ctx: *mut c_void,
+) {
+    for cfg in &remote_config::player_clients(include_disabled) {
+        // SAFETY: Guaranteed by caller contract.
+        unsafe { emit_client(sink, ctx, cfg) };
+    }
+}
+
+/// # Safety
+/// `lang` and `region` must be valid for their given lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_set_locale(
+    lang: *const c_char,
+    lang_len: usize,
+    region: *const c_char,
+    region_len: usize,
+) {
+    // SAFETY: Guaranteed by caller contract.
+    let l = unsafe { str_from_raw(lang, lang_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let r = unsafe { str_from_raw(region, region_len) };
+    remote_config::set_locale(&l, &r);
+}
+
+/// # Safety
+/// `sink` and `ctx` must be valid if `sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_language(sink: Option<StrSinkFn>, ctx: *mut c_void) {
+    let val = remote_config::language();
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_str(sink, ctx, &val) };
+}
+
+/// # Safety
+/// `sink` and `ctx` must be valid if `sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_cfg_region(sink: Option<StrSinkFn>, ctx: *mut c_void) {
+    let val = remote_config::region();
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_str(sink, ctx, &val) };
+}
+
+pub type SkipSegmentSinkFn = unsafe extern "C" fn(*mut c_void, *const c_char, usize, f64, f64);
+
+/// # Safety
+/// `video_id` must be valid for `video_id_len` bytes; `cancel` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_sponsorblock_fetch(
+    video_id: *const c_char,
+    video_id_len: usize,
+    cancel: *const CancelHandle,
+    seg_sink: Option<SkipSegmentSinkFn>,
+    seg_ctx: *mut c_void,
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) -> bool {
+    // SAFETY: Guaranteed by caller contract.
+    let vid = unsafe { str_from_raw(video_id, video_id_len) };
+    let cancel_ref = if cancel.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `cancel` is live for this call.
+        Some(unsafe { &*cancel })
+    };
+    match sponsorblock::fetch_segments(&vid, cancel_ref) {
+        Ok(segs) => {
+            if let Some(cb) = seg_sink {
+                for s in segs {
+                    // SAFETY: Guaranteed by caller contract.
+                    unsafe {
+                        cb(
+                            seg_ctx,
+                            s.category.as_ptr().cast::<c_char>(),
+                            s.category.len(),
+                            s.start_s,
+                            s.end_s,
+                        );
+                    }
+                }
+            }
+            true
+        }
+        Err(e) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(err_sink, err_ctx, &e) };
+            false
+        }
+    }
+}
+
+#[repr(C)]
+pub struct FfiDeviceCode {
+    pub device_code: *const c_char,
+    pub device_code_len: usize,
+    pub user_code: *const c_char,
+    pub user_code_len: usize,
+    pub verification_url: *const c_char,
+    pub verification_url_len: usize,
+    pub interval_s: i32,
+    pub expires_in_s: i32,
+}
+
+pub type DeviceCodeSinkFn = unsafe extern "C" fn(*mut c_void, *const FfiDeviceCode);
+
+#[repr(C)]
+pub struct FfiAccount {
+    pub id: *const c_char,
+    pub id_len: usize,
+    pub refresh_token: *const c_char,
+    pub refresh_token_len: usize,
+    pub client_id: *const c_char,
+    pub client_id_len: usize,
+    pub client_secret: *const c_char,
+    pub client_secret_len: usize,
+    pub name: *const c_char,
+    pub name_len: usize,
+    pub handle: *const c_char,
+    pub handle_len: usize,
+    pub photo: *const c_char,
+    pub photo_len: usize,
+    pub access_token: *const c_char,
+    pub access_token_len: usize,
+    pub access_expires_epoch: i64,
+}
+
+pub type AccountSinkFn = unsafe extern "C" fn(*mut c_void, *const FfiAccount);
+
+unsafe fn emit_device_code(sink: Option<DeviceCodeSinkFn>, ctx: *mut c_void, c: &DeviceCode) {
+    if let Some(cb) = sink {
+        let ffi = FfiDeviceCode {
+            device_code: c.device_code.as_ptr().cast::<c_char>(),
+            device_code_len: c.device_code.len(),
+            user_code: c.user_code.as_ptr().cast::<c_char>(),
+            user_code_len: c.user_code.len(),
+            verification_url: c.verification_url.as_ptr().cast::<c_char>(),
+            verification_url_len: c.verification_url.len(),
+            interval_s: c.interval_s,
+            expires_in_s: c.expires_in_s,
+        };
+        // SAFETY: `ffi` borrows strings in `c` during the synchronous callback.
+        unsafe { cb(ctx, &raw const ffi) };
+    }
+}
+
+unsafe fn emit_account(sink: Option<AccountSinkFn>, ctx: *mut c_void, a: &Account) {
+    if let Some(cb) = sink {
+        let ffi = FfiAccount {
+            id: a.id.as_ptr().cast::<c_char>(),
+            id_len: a.id.len(),
+            refresh_token: a.refresh_token.as_ptr().cast::<c_char>(),
+            refresh_token_len: a.refresh_token.len(),
+            client_id: a.client_id.as_ptr().cast::<c_char>(),
+            client_id_len: a.client_id.len(),
+            client_secret: a.client_secret.as_ptr().cast::<c_char>(),
+            client_secret_len: a.client_secret.len(),
+            name: a.name.as_ptr().cast::<c_char>(),
+            name_len: a.name.len(),
+            handle: a.handle.as_ptr().cast::<c_char>(),
+            handle_len: a.handle.len(),
+            photo: a.photo.as_ptr().cast::<c_char>(),
+            photo_len: a.photo.len(),
+            access_token: a.access_token.as_ptr().cast::<c_char>(),
+            access_token_len: a.access_token.len(),
+            access_expires_epoch: a.access_expires_epoch,
+        };
+        // SAFETY: `ffi` borrows strings in `a` during the synchronous callback.
+        unsafe { cb(ctx, &raw const ffi) };
+    }
+}
+
+/// # Safety
+/// `store_path` must be valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_init(store_path: *const c_char, len: usize) {
+    // SAFETY: Guaranteed by caller contract.
+    let p = unsafe { str_from_raw(store_path, len) };
+    auth::init(&p);
+}
+
+/// # Safety
+/// `cancel` may be null; sinks/ctxs must be valid if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_begin(
+    cancel: *const CancelHandle,
+    sink: Option<DeviceCodeSinkFn>,
+    ctx: *mut c_void,
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) -> bool {
+    let cancel_ref = if cancel.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `cancel` is live for this call.
+        Some(unsafe { &*cancel })
+    };
+    match auth::begin(cancel_ref) {
+        Ok(dc) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_device_code(sink, ctx, &dc) };
+            true
+        }
+        Err(e) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(err_sink, err_ctx, &e) };
+            false
+        }
+    }
+}
+
+/// # Safety
+/// `device_code` must be valid for `device_code_len` bytes; `cancel` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_poll(
+    device_code: *const c_char,
+    device_code_len: usize,
+    cancel: *const CancelHandle,
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: Guaranteed by caller contract.
+    let dc = unsafe { str_from_raw(device_code, device_code_len) };
+    let cancel_ref = if cancel.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `cancel` is live for this call.
+        Some(unsafe { &*cancel })
+    };
+    let (res, err) = auth::poll(&dc, cancel_ref);
+    if !err.is_empty() {
+        // SAFETY: Guaranteed by caller contract.
+        unsafe { emit_str(err_sink, err_ctx, &err) };
+    }
+    res as i32
+}
+
+/// # Safety
+/// `cancel` may be null; sinks/ctxs must be valid if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_access_token(
+    cancel: *const CancelHandle,
+    tok_sink: Option<StrSinkFn>,
+    tok_ctx: *mut c_void,
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) {
+    let cancel_ref = if cancel.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `cancel` is live for this call.
+        Some(unsafe { &*cancel })
+    };
+    match auth::access_token(cancel_ref) {
+        Ok(tok) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(tok_sink, tok_ctx, &tok) };
+        }
+        Err(e) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(err_sink, err_ctx, &e) };
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omega_rust_auth_signed_in() -> bool {
+    auth::signed_in()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn omega_rust_auth_sign_out() {
+    auth::sign_out();
+}
+
+/// # Safety
+/// `sink` and `ctx` must be valid if `sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_accounts(sink: Option<AccountSinkFn>, ctx: *mut c_void) {
+    for acc in &auth::accounts() {
+        // SAFETY: Guaranteed by caller contract.
+        unsafe { emit_account(sink, ctx, acc) };
+    }
+}
+
+/// # Safety
+/// `sink` and `ctx` must be valid if `sink` is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_active_id(sink: Option<StrSinkFn>, ctx: *mut c_void) {
+    let id = auth::active_id();
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_str(sink, ctx, &id) };
+}
+
+/// # Safety
+/// `id` must be valid for `id_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_switch_to(id: *const c_char, id_len: usize) -> bool {
+    // SAFETY: Guaranteed by caller contract.
+    let s = unsafe { str_from_raw(id, id_len) };
+    auth::switch_to(&s)
+}
+
+/// # Safety
+/// All string pointers must be valid for their given lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_auth_cache_profile(
+    id: *const c_char,
+    id_len: usize,
+    name: *const c_char,
+    name_len: usize,
+    handle: *const c_char,
+    handle_len: usize,
+    photo: *const c_char,
+    photo_len: usize,
+) {
+    // SAFETY: Guaranteed by caller contract.
+    let id_s = unsafe { str_from_raw(id, id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let name_s = unsafe { str_from_raw(name, name_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let handle_s = unsafe { str_from_raw(handle, handle_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let photo_s = unsafe { str_from_raw(photo, photo_len) };
+    auth::cache_profile(&id_s, &name_s, &handle_s, &photo_s);
+}
+
+/// # Safety
+/// `verification_url` and `user_code` must be valid for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_auth_prefilled_url(
+    verification_url: *const c_char,
+    verification_url_len: usize,
+    user_code: *const c_char,
+    user_code_len: usize,
+    sink: Option<StrSinkFn>,
+    ctx: *mut c_void,
+) {
+    // SAFETY: Guaranteed by caller contract.
+    let v = unsafe { str_from_raw(verification_url, verification_url_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let u = unsafe { str_from_raw(user_code, user_code_len) };
+    let out = auth::prefilled_verification_url(&v, &u);
+    // SAFETY: Guaranteed by caller contract.
+    unsafe { emit_str(sink, ctx, &out) };
+}
+
+#[repr(C)]
+pub struct FfiTrackingUrls {
+    pub playback: *const c_char,
+    pub playback_len: usize,
+    pub watchtime: *const c_char,
+    pub watchtime_len: usize,
+    pub client_name: *const c_char,
+    pub client_name_len: usize,
+    pub client_version: *const c_char,
+    pub client_version_len: usize,
+    pub user_agent: *const c_char,
+    pub user_agent_len: usize,
+}
+
+/// # Safety
+/// `video_id`, `initial` (if non-null), and callbacks/`cb_ctx` must remain valid until
+/// `omega_rust_watch_free` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_watch_start(
+    video_id: *const c_char,
+    video_id_len: usize,
+    length_ms: i64,
+    initial: *const FfiTrackingUrls,
+    cb_ctx: *mut c_void,
+    position_cb: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    sts_cb: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+) -> *mut WatchReporter {
+    // SAFETY: Guaranteed by caller contract.
+    let vid = unsafe { str_from_raw(video_id, video_id_len) };
+    let init = if initial.is_null() {
+        TrackingUrls::default()
+    } else {
+        // SAFETY: Caller guarantees `initial` and its string fields are valid for this call.
+        let r = unsafe { &*initial };
+        TrackingUrls {
+            // SAFETY: Valid pointer/length pair.
+            playback: unsafe { str_from_raw(r.playback, r.playback_len) },
+            // SAFETY: Valid pointer/length pair.
+            watchtime: unsafe { str_from_raw(r.watchtime, r.watchtime_len) },
+            // SAFETY: Valid pointer/length pair.
+            client_name: unsafe { str_from_raw(r.client_name, r.client_name_len) },
+            // SAFETY: Valid pointer/length pair.
+            client_version: unsafe { str_from_raw(r.client_version, r.client_version_len) },
+            // SAFETY: Valid pointer/length pair.
+            user_agent: unsafe { str_from_raw(r.user_agent, r.user_agent_len) },
+        }
+    };
+    let ctx = SendPtr(cb_ctx);
+    let pos_fn: Box<dyn Fn() -> i64 + Send + Sync> = if let Some(cb) = position_cb {
+        Box::new(move || {
+            // SAFETY: Caller guarantees `cb` and `cb_ctx` remain valid until `omega_rust_watch_free`.
+            unsafe { cb(ctx.as_ptr()) }
+        })
+    } else {
+        Box::new(|| -1)
+    };
+    let s_fn: Box<dyn Fn() -> i32 + Send + Sync> = if let Some(cb) = sts_cb {
+        Box::new(move || {
+            // SAFETY: Caller guarantees `cb` and `cb_ctx` remain valid until `omega_rust_watch_free`.
+            unsafe { cb(ctx.as_ptr()) }
+        })
+    } else {
+        Box::new(|| 0)
+    };
+    Box::into_raw(Box::new(WatchReporter::start(
+        vid, length_ms, pos_fn, s_fn, init,
+    )))
+}
+
+/// # Safety
+/// `reporter` must be null or an owned pointer from `omega_rust_watch_start`, freed once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_watch_free(reporter: *mut WatchReporter) {
+    if !reporter.is_null() {
+        // SAFETY: Caller transfers ownership back to Rust; Drop stops and joins the worker thread.
+        drop(unsafe { Box::from_raw(reporter) });
     }
 }

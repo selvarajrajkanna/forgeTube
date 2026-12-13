@@ -2,69 +2,28 @@
 
 #include "net/http.h"
 #include "omega_rust.h"
-#include "util/log.h"
-#include "util/prof.h"
-#include "util/remote_config.h"
-#include "util/yjson.h"
 
 namespace omega::yt {
 namespace {
 
-constexpr const char* kCategories =
-    "%5B%22sponsor%22,%22selfpromo%22,%22interaction%22,%22intro%22,%22outro%22,%22preview%22,"
-    "%22music_offtopic%22,%22filler%22%5D";
+void seg_sink(void* ctx, const char* category, size_t category_len, double start_s, double end_s) {
+    if (!ctx) return;
+    auto* out = static_cast<std::vector<SkipSegment>*>(ctx);
+    out->push_back({category ? std::string(category, category_len) : std::string(), start_s, end_s});
+}
 
-std::string sha256_hex(const std::string& s) {
-    uint8_t digest[32]{};
-    omega_rust_sha256(reinterpret_cast<const uint8_t*>(s.data()), s.size(), digest);
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (uint8_t b : digest) {
-        out += hex[b >> 4];
-        out += hex[b & 15];
-    }
-    return out;
+void err_sink(void* ctx, const char* data, size_t len) {
+    if (ctx && data) static_cast<std::string*>(ctx)->assign(data, len);
 }
 
 }  // namespace
 
 bool sponsor_segments(const std::string& video_id, std::vector<SkipSegment>& out, std::string& error) {
-    OMEGA_PROF("yt.sponsorblock");
+    net::ensure_init();
     out.clear();
-    net::Request req;
-    req.url = cfg::str({"sponsorblock", "api"}) + "/api/skipSegments/" + sha256_hex(video_id).substr(0, 4) +
-              "?categories=" + kCategories + "&actionType=skip";
-    req.headers = {{"User-Agent", "forgetube"}};
-    net::Response res = net::fetch(req);
-    if (res.status == 404) return true;  // no segments for any video of this prefix
-    if (!res.ok()) {
-        error = "sponsorblock: " + (res.error.empty() ? "http " + std::to_string(res.status) : res.error);
-        return false;
-    }
-    yjson::ReadDoc doc = yjson::ReadDoc::parse(res.body);
-    yyjson_val* root = doc.root();
-    if (!yyjson_is_arr(root)) {
-        error = "sponsorblock: invalid json";
-        return false;
-    }
-    yyjson_arr_iter vit = yyjson_arr_iter_with(root);
-    while (yyjson_val* video = yyjson_arr_iter_next(&vit)) {
-        if (!yyjson_is_obj(video) || yjson::get_str(video, "videoID") != video_id) continue;
-        yyjson_val* segs = yyjson_obj_get(video, "segments");
-        if (!yyjson_is_arr(segs)) continue;
-        yyjson_arr_iter sit = yyjson_arr_iter_with(segs);
-        while (yyjson_val* seg = yyjson_arr_iter_next(&sit)) {
-            if (!yyjson_is_obj(seg)) continue;
-            yyjson_val* range = yyjson_obj_get(seg, "segment");
-            if (!yyjson_is_arr(range) || yyjson_arr_size(range) != 2) continue;
-            yyjson_val* r0 = yyjson_arr_get(range, 0);
-            yyjson_val* r1 = yyjson_arr_get(range, 1);
-            if (!yyjson_is_num(r0) || !yyjson_is_num(r1)) continue;
-            out.push_back({yjson::get_str(seg, "category"), yyjson_get_num(r0), yyjson_get_num(r1)});
-        }
-    }
-    return true;
+    error.clear();
+    const OmegaRustCancel* cancel = net::CancelScope::current() ? net::CancelScope::current()->raw() : nullptr;
+    return omega_rust_sponsorblock_fetch(video_id.data(), video_id.size(), cancel, &seg_sink, &out, &err_sink, &error);
 }
 
 }  // namespace omega::yt
