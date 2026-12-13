@@ -658,10 +658,10 @@ mod tests {
     #[test]
     fn protobuf_params_encode_deterministically() {
         let cp = create_params("dQw4w9WgXcQ", "");
-        assert!(!cp.is_empty());
+        assert_ne!(cp, "");
         assert!(!cp.contains('='));
         let ap = comment_action_params(5, false, "dQw4w9WgXcQ", "Ugx123");
-        assert!(!ap.is_empty());
+        assert_ne!(ap, "");
         assert!(!ap.contains('='));
     }
 
