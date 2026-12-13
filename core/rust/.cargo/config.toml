@@ -1,5 +1,6 @@
 [target.armv7-unknown-linux-gnueabi]
 linker = "arm-linux-gnueabi-gcc"
+ar = "arm-linux-gnueabi-ar"
 rustflags = [
     "-C", "target-cpu=cortex-a72",
     "-C", "relocation-model=pic",
@@ -7,6 +8,7 @@ rustflags = [
 
 [target.i686-unknown-linux-gnu]
 linker = "i686-linux-gnu-gcc"
+ar = "i686-linux-gnu-ar"
 rustflags = [
     "-C", "relocation-model=pic",
 ]
@@ -15,3 +17,11 @@ rustflags = [
 rustflags = [
     "-C", "relocation-model=pic",
 ]
+
+[env]
+CC_armv7_unknown_linux_gnueabi = "arm-linux-gnueabi-gcc"
+AR_armv7_unknown_linux_gnueabi = "arm-linux-gnueabi-ar"
+CFLAGS_armv7_unknown_linux_gnueabi = "-march=armv8-a+crc -mtune=cortex-a72 -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -mthumb"
+CC_i686_unknown_linux_gnu = "i686-linux-gnu-gcc"
+AR_i686_unknown_linux_gnu = "i686-linux-gnu-ar"
+AWS_LC_SYS_CMAKE_BUILDER = "0"

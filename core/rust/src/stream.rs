@@ -1,0 +1,852 @@
+//! Streaming media readers (`RangeReader` & `LiveReader`) over HTTP/3 (QUIC) + HTTP/2 + HTTP/1.1.
+
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::StatusCode;
+
+use crate::http_parse;
+use crate::net_core::{
+    CancelHandle, ParsedUrl, ResponseBody, elapsed_us, log_msg, prof_count, prof_us, runtime,
+    send_media_get,
+};
+
+#[derive(Default)]
+pub struct RefreshedUrl {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+pub struct StreamHooks {
+    pub aborted: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    pub refresh_url: Option<Box<dyn Fn() -> RefreshedUrl + Send + Sync>>,
+    pub on_recovering: Option<Box<dyn Fn(bool) + Send + Sync>>,
+    pub fast_fail_refusal: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    pub refusal_budget_ms: i32,
+    pub startup_no_refresh_ms: i32,
+    pub startup_ad_wait_ms: i32,
+}
+
+impl StreamHooks {
+    fn is_aborted(&self) -> bool {
+        self.aborted.as_ref().is_some_and(|f| f())
+    }
+
+    fn notify_recovering(&self, on: bool) {
+        if let Some(cb) = &self.on_recovering {
+            cb(on);
+        }
+    }
+
+    fn is_fast_fail_refusal(&self) -> bool {
+        self.fast_fail_refusal.as_ref().is_none_or(|f| f())
+    }
+}
+
+fn is_redirect(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+struct ActiveStream {
+    body: ResponseBody,
+    buf: Bytes,
+    remaining: Option<u64>,
+    done: bool,
+}
+
+impl ActiveStream {
+    fn new(body: ResponseBody, content_length: Option<u64>) -> Self {
+        Self {
+            body,
+            buf: Bytes::new(),
+            remaining: content_length,
+            done: content_length == Some(0),
+        }
+    }
+
+    fn remaining_bytes(&self) -> Option<u64> {
+        self.remaining
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn read_some(&mut self, dst: &mut [u8], cancel: &CancelHandle) -> Result<usize, String> {
+        if self.done || dst.is_empty() {
+            return Ok(0);
+        }
+        while self.buf.is_empty() {
+            match runtime().block_on(self.body.next_chunk(Some(cancel))) {
+                Ok(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.buf = chunk;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    self.done = true;
+                    if let Some(rem) = self.remaining
+                        && rem > 0
+                    {
+                        return Err("premature eof".to_owned());
+                    }
+                    return Ok(0);
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Err(e);
+                }
+            }
+        }
+        let take = dst.len().min(self.buf.len());
+        let chunk = self.buf.split_to(take);
+        dst[..take].copy_from_slice(&chunk);
+        if let Some(rem) = &mut self.remaining {
+            *rem = rem.saturating_sub(take as u64);
+            if *rem == 0 {
+                self.done = true;
+            }
+        }
+        Ok(take)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// RangeReader
+// -----------------------------------------------------------------------------
+
+#[allow(clippy::struct_excessive_bools)]
+pub struct RangeReader {
+    url: String,
+    base_url: String,
+    headers: Vec<(String, String)>,
+    chunk_size: u64,
+    first_chunk_size: u64,
+    large_rcvbuf: bool,
+    cancel: CancelHandle,
+    hooks: StreamHooks,
+    active: Option<ActiveStream>,
+    pos: u64,
+    total: i64,
+    chunks_opened: i32,
+    sequential: bool,
+    eof: bool,
+    error: String,
+    last_status: i32,
+    failures: i32,
+    refusals: i32,
+    refusal_elapsed_ms: i32,
+    chunk_bytes_read: u64,
+    startup_url_refreshed: bool,
+    refusal_started_at: Option<Instant>,
+    refused: bool,
+}
+
+impl RangeReader {
+    pub fn new(
+        url: String,
+        headers: Vec<(String, String)>,
+        chunk_size: u64,
+        start: u64,
+        large_rcvbuf: bool,
+        first_chunk_size: u64,
+    ) -> Self {
+        let base_url = url.clone();
+        Self {
+            url,
+            base_url,
+            headers,
+            chunk_size,
+            first_chunk_size,
+            large_rcvbuf,
+            cancel: CancelHandle::new(),
+            hooks: StreamHooks::default(),
+            active: None,
+            pos: start,
+            total: -1,
+            chunks_opened: 0,
+            sequential: false,
+            eof: false,
+            error: String::new(),
+            last_status: 0,
+            failures: 0,
+            refusals: 0,
+            refusal_elapsed_ms: 0,
+            chunk_bytes_read: 0,
+            startup_url_refreshed: false,
+            refusal_started_at: None,
+            refused: false,
+        }
+    }
+
+    pub fn set_hooks(&mut self, hooks: StreamHooks) {
+        self.hooks = hooks;
+    }
+
+    pub fn abort_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+
+    pub fn total_size(&self) -> i64 {
+        self.total
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    fn open_next(&mut self) -> bool {
+        let t0 = Instant::now();
+        let ok = self.open_next_inner();
+        prof_us(c"range.open_next", elapsed_us(t0));
+        ok
+    }
+
+    fn open_next_inner(&mut self) -> bool {
+        self.chunk_bytes_read = 0;
+        if self.total >= 0 && self.pos >= self.total.cast_unsigned() {
+            self.eof = true;
+            return false;
+        }
+        let mut req_chunk = self.chunk_size;
+        if self.chunks_opened == 0 && self.first_chunk_size > 0 && self.failures == 0 {
+            req_chunk = self.first_chunk_size;
+        } else if self.chunks_opened >= 2 && self.failures == 0 && self.chunk_size >= 1024 * 1024 {
+            req_chunk = (self.chunk_size.saturating_mul(2)).min(8 * 1024 * 1024);
+        }
+        if req_chunk == 0 {
+            req_chunk = 1;
+        }
+        let mut end = self.pos.saturating_add(req_chunk - 1);
+        if self.total > 0 {
+            end = end.min(self.total.cast_unsigned() - 1);
+        }
+
+        let mut req_headers = self.headers.clone();
+        req_headers.push(("Range".to_owned(), format!("bytes={}-{end}", self.pos)));
+
+        for redirects in 0..=5 {
+            self.last_status = 0;
+            let parsed = match ParsedUrl::parse(&self.url) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.error = e;
+                    return false;
+                }
+            };
+            let resp = match runtime().block_on(send_media_get(
+                &parsed,
+                &req_headers,
+                self.large_rcvbuf,
+                Some(&self.cancel),
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.error = e;
+                    return false;
+                }
+            };
+            let status = resp.status;
+            self.last_status = i32::from(status.as_u16());
+            if is_redirect(status) {
+                let loc = resp
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                if loc.is_empty() || redirects == 5 {
+                    "redirect without usable Location".clone_into(&mut self.error);
+                    return false;
+                }
+                self.url = loc;
+                continue;
+            }
+
+            let cl = resp
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| http_parse::parse_nonneg_i64(s.as_bytes()))
+                .map(i64::cast_unsigned);
+
+            if status == StatusCode::PARTIAL_CONTENT {
+                if let Some(cr) = resp
+                    .headers
+                    .get(http::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    && let Some((_, total_str)) = cr.split_once('/')
+                    && !total_str.starts_with('*')
+                    && let Some(val) = http_parse::parse_nonneg_i64(total_str.as_bytes())
+                {
+                    self.total = val;
+                }
+            } else if status == StatusCode::OK {
+                if self.pos != 0 {
+                    self.error = format!("server ignored Range at offset {}", self.pos);
+                    return false;
+                }
+                self.sequential = true;
+                self.total = cl.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+            } else {
+                self.error = format!("http {}", self.last_status);
+                return false;
+            }
+
+            self.active = Some(ActiveStream::new(resp.body, cl));
+            self.chunks_opened += 1;
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn recover(&mut self) -> bool {
+        const MAX_FAILURES: i32 = 40;
+        if self.sequential {
+            return false;
+        }
+        self.failures += 1;
+        if self.failures > MAX_FAILURES {
+            return false;
+        }
+        if self.cancel.is_aborted() || self.hooks.is_aborted() {
+            return false;
+        }
+
+        let refusal = self.last_status == 403 || self.last_status == 410;
+        if refusal {
+            self.refusals += 1;
+            if self.refusals == 1 {
+                self.refusal_started_at = Some(Instant::now());
+                self.startup_url_refreshed = false;
+            }
+            self.refusal_elapsed_ms = self.refusal_started_at.map_or(0, |t| {
+                i32::try_from(t.elapsed().as_millis()).unwrap_or(i32::MAX)
+            });
+        } else {
+            self.refusals = 0;
+            self.refusal_elapsed_ms = 0;
+            self.startup_url_refreshed = false;
+        }
+
+        let use_budget = self.hooks.refusal_budget_ms > 0 && self.hooks.is_fast_fail_refusal();
+        if use_budget
+            && self.refusals > 1
+            && self.refusal_elapsed_ms >= self.hooks.refusal_budget_ms
+        {
+            log_msg(&format!(
+                "range: stream still refused (http {}) after {} retries ({} ms), giving up",
+                self.last_status,
+                self.refusals - 1,
+                self.refusal_elapsed_ms
+            ));
+            self.refused = true;
+            return false;
+        }
+
+        let idle_partial_reset = !refusal && self.failures == 1 && self.chunk_bytes_read > 0;
+        if !idle_partial_reset {
+            self.hooks.notify_recovering(true);
+            log_msg(&format!(
+                "range: {} at byte {} (http {}), retry {}",
+                self.error, self.pos, self.last_status, self.failures
+            ));
+        }
+
+        self.active = None;
+        let mut got_new_url = false;
+        let startup_wait_url = refusal && use_budget && self.pos == 0;
+        let refresh_after_ms = if self.hooks.startup_no_refresh_ms > 0 {
+            self.hooks.startup_no_refresh_ms
+        } else {
+            1500.min(self.hooks.refusal_budget_ms / 2)
+        };
+
+        if !refusal && self.failures == 2 && !self.base_url.is_empty() && self.url != self.base_url
+        {
+            self.url.clone_from(&self.base_url);
+        }
+
+        let want_refresh = self.hooks.refresh_url.is_some()
+            && ((refusal
+                && (!startup_wait_url
+                    || (!self.startup_url_refreshed
+                        && self.refusal_elapsed_ms >= refresh_after_ms)))
+                || (!refusal
+                    && self.failures >= 3
+                    && (self.failures == 3 || (self.failures % 6) == 0)));
+
+        if want_refresh && let Some(ref refresh_fn) = self.hooks.refresh_url {
+            if startup_wait_url {
+                self.startup_url_refreshed = true;
+            }
+            let fresh = refresh_fn();
+            if !fresh.url.is_empty()
+                && (fresh.url != self.url
+                    || (!fresh.headers.is_empty() && fresh.headers != self.headers))
+            {
+                self.url.clone_from(&fresh.url);
+                self.base_url = fresh.url;
+                if !fresh.headers.is_empty() {
+                    self.headers = fresh.headers;
+                }
+                got_new_url = true;
+            }
+        }
+
+        let shift = self.failures.clamp(0, 5);
+        let backoff = (250i32 << shift).min(if refusal { 2000 } else { 5000 });
+        let mut wait_ms = if idle_partial_reset || got_new_url {
+            0
+        } else {
+            backoff
+        };
+
+        if refusal && use_budget {
+            if got_new_url {
+                wait_ms = 0;
+            } else if startup_wait_url
+                && self.hooks.startup_ad_wait_ms > 0
+                && self.refusal_elapsed_ms + 400 < self.hooks.startup_ad_wait_ms
+            {
+                wait_ms = 1200
+                    .min(self.hooks.startup_ad_wait_ms - self.refusal_elapsed_ms - 150)
+                    .max(250);
+            } else {
+                let near_ad_unlock = startup_wait_url
+                    && self.hooks.startup_ad_wait_ms > 0
+                    && self.refusal_elapsed_ms <= self.hooks.startup_ad_wait_ms + 1000;
+                wait_ms = if self.refusals == 1 || near_ad_unlock {
+                    250
+                } else if self.refusals <= 3 {
+                    350
+                } else {
+                    500
+                };
+                let remaining_ms = self.hooks.refusal_budget_ms - self.refusal_elapsed_ms;
+                if remaining_ms >= 0 {
+                    wait_ms = wait_ms.min(remaining_ms + 100);
+                }
+            }
+        }
+
+        let mut waited = 0;
+        while waited < wait_ms {
+            if self.cancel.is_aborted() || self.hooks.is_aborted() {
+                return false;
+            }
+            let step = (wait_ms - waited).min(100).cast_unsigned();
+            std::thread::sleep(Duration::from_millis(u64::from(step)));
+            waited += 100;
+        }
+
+        if refusal && let Some(t) = self.refusal_started_at {
+            self.refusal_elapsed_ms = i32::try_from(t.elapsed().as_millis()).unwrap_or(i32::MAX);
+        }
+        self.error.clear();
+        true
+    }
+
+    pub fn read(&mut self, dst: &mut [u8]) -> usize {
+        let mut total = 0;
+        while total < dst.len() && !self.eof {
+            if self.cancel.is_aborted() || self.hooks.is_aborted() {
+                "aborted".clone_into(&mut self.error);
+                self.active = None;
+                break;
+            }
+            if self.active.is_none() && !self.open_next() {
+                if self.eof || !self.recover() {
+                    break;
+                }
+                continue;
+            }
+            let read_res = match self.active.as_mut() {
+                Some(stream) => stream.read_some(&mut dst[total..], &self.cancel),
+                None => continue,
+            };
+            match read_res {
+                Ok(0) => {
+                    let clean_done = self.active.as_ref().is_some_and(ActiveStream::is_done);
+                    self.active = None;
+                    if self.sequential {
+                        self.eof = true;
+                    } else if !clean_done {
+                        "range body ended early".clone_into(&mut self.error);
+                        if !self.recover() {
+                            break;
+                        }
+                    }
+                }
+                Ok(got) => {
+                    if self.failures > 0 {
+                        self.failures = 0;
+                        self.refusals = 0;
+                        self.refusal_elapsed_ms = 0;
+                        self.startup_url_refreshed = false;
+                        self.hooks.notify_recovering(false);
+                    }
+                    self.chunk_bytes_read += got as u64;
+                    total += got;
+                    self.pos += got as u64;
+                    prof_count(c"net.media_bytes", got as u64);
+                }
+                Err(e) => {
+                    self.active = None;
+                    if self.sequential {
+                        self.error = format!("range body ended early: {e}");
+                        self.eof = true;
+                        break;
+                    }
+                    self.error = format!("range body ended early: {e}");
+                    if !self.recover() {
+                        break;
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn seek_to(&mut self, offset: u64) {
+        if self.failures > 0 {
+            self.hooks.notify_recovering(false);
+        }
+        self.eof = false;
+        self.error.clear();
+        self.failures = 0;
+        self.refusals = 0;
+        self.refusal_elapsed_ms = 0;
+        self.chunk_bytes_read = 0;
+        self.startup_url_refreshed = false;
+        if offset == self.pos {
+            return;
+        }
+        if !self.sequential
+            && let Some(stream) = self.active.as_mut()
+            && let Some(rem) = stream.remaining_bytes()
+            && offset > self.pos
+            && (offset - self.pos) <= rem
+            && (offset - self.pos) <= 256 * 1024
+        {
+            let mut sink = [0u8; 16384];
+            let mut to_skip = offset - self.pos;
+            while to_skip > 0 {
+                let step = usize::try_from(to_skip)
+                    .unwrap_or(sink.len())
+                    .min(sink.len());
+                match stream.read_some(&mut sink[..step], &self.cancel) {
+                    Ok(0) | Err(_) => break,
+                    Ok(got) => {
+                        self.pos += got as u64;
+                        to_skip -= got as u64;
+                    }
+                }
+            }
+            if self.pos == offset && !stream.is_done() {
+                return;
+            }
+        }
+        self.active = None;
+        self.pos = offset;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// LiveReader
+// -----------------------------------------------------------------------------
+
+pub struct LiveReader {
+    url: String,
+    headers: Vec<(String, String)>,
+    cancel: CancelHandle,
+    hooks: StreamHooks,
+    active: Option<ActiveStream>,
+    seq: i64,
+    segment_pos: u64,
+    pos: u64,
+    eof: bool,
+    error: String,
+    last_status: i32,
+    failures: i32,
+}
+
+impl LiveReader {
+    pub fn head_sequence(url: &str, headers: &[(String, String)]) -> Result<i64, String> {
+        let mut cur_url = url.to_owned();
+        let mut req_headers = headers.to_vec();
+        req_headers.push(("Range".to_owned(), "bytes=0-0".to_owned()));
+        for redirects in 0..=5 {
+            let parsed = ParsedUrl::parse(&cur_url)?;
+            let resp = runtime().block_on(send_media_get(&parsed, &req_headers, true, None))?;
+            let status = resp.status;
+            if is_redirect(status) {
+                let loc = resp
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                if loc.is_empty() || redirects == 5 {
+                    return Err(format!("live head: http {}", status.as_u16()));
+                }
+                cur_url = loc;
+                continue;
+            }
+            let head = resp
+                .headers
+                .get("x-head-seqnum")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !status.is_success() || head.is_empty() {
+                return Err(format!(
+                    "live head: http {}{}",
+                    status.as_u16(),
+                    if head.is_empty() {
+                        ", no X-Head-Seqnum"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let seq = head
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "live head: invalid X-Head-Seqnum".to_owned())?;
+            if seq < 0 {
+                return Err("live head: invalid X-Head-Seqnum".to_owned());
+            }
+            return Ok(seq);
+        }
+        Err("live head: too many redirects".to_owned())
+    }
+
+    pub fn new(url: String, headers: Vec<(String, String)>, first_sequence: i64) -> Self {
+        Self {
+            url,
+            headers,
+            cancel: CancelHandle::new(),
+            hooks: StreamHooks::default(),
+            active: None,
+            seq: first_sequence,
+            segment_pos: 0,
+            pos: 0,
+            eof: false,
+            error: String::new(),
+            last_status: 0,
+            failures: 0,
+        }
+    }
+
+    pub fn set_hooks(&mut self, hooks: StreamHooks) {
+        self.hooks = hooks;
+    }
+
+    pub fn abort_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.pos
+    }
+
+    pub fn sequence(&self) -> i64 {
+        self.seq
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    fn open_segment(&mut self) -> bool {
+        let sep = if self.url.contains('?') { '&' } else { '?' };
+        let mut cur_url = format!("{}{sep}sq={}", self.url, self.seq);
+        let mut req_headers = self.headers.clone();
+        if self.segment_pos > 0 {
+            req_headers.push(("Range".to_owned(), format!("bytes={}-", self.segment_pos)));
+        }
+
+        for redirects in 0..=5 {
+            self.last_status = 0;
+            let parsed = match ParsedUrl::parse(&cur_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.error = e;
+                    return false;
+                }
+            };
+            let resp = match runtime().block_on(send_media_get(
+                &parsed,
+                &req_headers,
+                true,
+                Some(&self.cancel),
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.error = e;
+                    return false;
+                }
+            };
+            let status = resp.status;
+            self.last_status = i32::from(status.as_u16());
+            if is_redirect(status) {
+                let loc = resp
+                    .headers
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                if loc.is_empty() || redirects == 5 {
+                    self.error = format!("segment {}: http {}", self.seq, self.last_status);
+                    return false;
+                }
+                cur_url = loc;
+                continue;
+            }
+            let cl = resp
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| http_parse::parse_nonneg_i64(s.as_bytes()))
+                .map(i64::cast_unsigned);
+
+            if (status == StatusCode::OK && self.segment_pos == 0)
+                || (status == StatusCode::PARTIAL_CONTENT && self.segment_pos > 0)
+            {
+                self.active = Some(ActiveStream::new(resp.body, cl));
+                return true;
+            }
+            self.error = format!("segment {}: http {}", self.seq, self.last_status);
+            return false;
+        }
+        false
+    }
+
+    fn retry(&mut self, max_failures: i32) -> bool {
+        self.failures += 1;
+        if self.failures > max_failures {
+            return false;
+        }
+        if self.cancel.is_aborted() || self.hooks.is_aborted() {
+            return false;
+        }
+        if self.failures > 2 {
+            self.hooks.notify_recovering(true);
+        }
+        if self.last_status != 404 || self.failures > 2 {
+            log_msg(&format!("live: {}, retry {}", self.error, self.failures));
+        }
+        self.active = None;
+        if (self.last_status == 403 || self.last_status == 410)
+            && let Some(ref refresh_fn) = self.hooks.refresh_url
+        {
+            let fresh = refresh_fn();
+            if !fresh.url.is_empty() {
+                self.url = fresh.url;
+                if !fresh.headers.is_empty() {
+                    self.headers = fresh.headers;
+                }
+            }
+        }
+        let shift = self.failures.clamp(0, 5);
+        let wait_ms = if self.last_status == 404 {
+            1000
+        } else {
+            (250i32 << shift).min(5000)
+        };
+        let mut waited = 0;
+        while waited < wait_ms {
+            if self.cancel.is_aborted() || self.hooks.is_aborted() {
+                return false;
+            }
+            let step = (wait_ms - waited).min(100).cast_unsigned();
+            std::thread::sleep(Duration::from_millis(u64::from(step)));
+            waited += 100;
+        }
+        self.error.clear();
+        true
+    }
+
+    pub fn read(&mut self, dst: &mut [u8]) -> usize {
+        let mut total = 0;
+        while total < dst.len() && !self.eof {
+            if self.cancel.is_aborted() || self.hooks.is_aborted() {
+                "aborted".clone_into(&mut self.error);
+                self.active = None;
+                break;
+            }
+            if self.active.is_none() && !self.open_segment() {
+                let max_fail = if self.last_status == 404 { 7 } else { 40 };
+                if !self.retry(max_fail) {
+                    if self.last_status != 404 {
+                        log_msg(&format!(
+                            "live: stream aborted at segment {} ({})",
+                            self.seq, self.error
+                        ));
+                    }
+                    self.eof = true;
+                }
+                continue;
+            }
+            let read_res = match self.active.as_mut() {
+                Some(stream) => stream.read_some(&mut dst[total..], &self.cancel),
+                None => continue,
+            };
+            match read_res {
+                Ok(0) => {
+                    let clean = self.active.as_ref().is_some_and(ActiveStream::is_done);
+                    self.active = None;
+                    if clean {
+                        self.seq += 1;
+                        self.segment_pos = 0;
+                    } else {
+                        "segment body ended early".clone_into(&mut self.error);
+                        self.last_status = 0;
+                        if !self.retry(40) {
+                            self.eof = true;
+                        }
+                    }
+                }
+                Ok(got) => {
+                    if self.failures > 0 {
+                        if self.failures > 2 {
+                            self.hooks.notify_recovering(false);
+                        }
+                        self.failures = 0;
+                    }
+                    total += got;
+                    self.pos += got as u64;
+                    self.segment_pos += got as u64;
+                }
+                Err(e) => {
+                    self.active = None;
+                    self.error = format!("segment body ended early: {e}");
+                    self.last_status = 0;
+                    if !self.retry(40) {
+                        self.eof = true;
+                    }
+                }
+            }
+        }
+        total
+    }
+}

@@ -7,36 +7,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(OMEGA_DEPS ${CMAKE_CURRENT_SOURCE_DIR}/../build/deps CACHE PATH "third-party sources (scripts/fetch-deps.sh)")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# mbedTLS 4.1 LTS (static, PIC) for HTTPS.
-set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
-set(GEN_FILES OFF CACHE BOOL "" FORCE)
-set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
-set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
-set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
-# Thread-safe shared PSA crypto across parallel HTTPS threads; outbound requests are <4 KiB (saves 12 KiB/socket).
-set(_OMEGA_MBEDTLS_OPTS
-    "MBEDTLS_THREADING_C"
-    "MBEDTLS_THREADING_PTHREAD"
-    "MBEDTLS_SSL_OUT_CONTENT_LEN=4096")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|aarch64)")
-    # Runtime-detected ARMv8-A hardware SHA-256 acceleration (falls back to C if absent).
-    list(APPEND _OMEGA_MBEDTLS_OPTS "MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT")
-endif()
-set(MBEDTLS_CONFIG_SET "${_OMEGA_MBEDTLS_OPTS}" CACHE STRING "" FORCE)
-add_subdirectory(${OMEGA_DEPS}/mbedtls-4.1.2 mbedtls EXCLUDE_FROM_ALL)
-foreach(_mb tfpsacrypto mbedx509 mbedtls)
-    if(TARGET ${_mb})
-        set_target_properties(${_mb} PROPERTIES C_VISIBILITY_PRESET hidden)
-    endif()
-endforeach()
-if(TARGET mbedtls)
-    target_compile_options(mbedtls PRIVATE -O3)
-endif()
-if(TARGET tfpsacrypto)
-    target_compile_options(tfpsacrypto PRIVATE -O3 -falign-loops=16 -falign-functions=16 -falign-jumps=16)
-endif()
-
 # QuickJS-ng (static, PIC): runs the yt-dlp EJS solver on YouTube's player JS (fallback client).
 set(OMEGA_QUICKJS ${OMEGA_DEPS}/quickjs-0.18.0)
 add_library(omega_quickjs STATIC ${OMEGA_QUICKJS}/dtoa.c ${OMEGA_QUICKJS}/libregexp.c ${OMEGA_QUICKJS}/libunicode.c
@@ -46,23 +16,6 @@ target_compile_definitions(omega_quickjs PRIVATE _GNU_SOURCE)
 target_compile_options(omega_quickjs PRIVATE -O3 -falign-loops=16 -falign-functions=16 -falign-jumps=16 -fno-math-errno -w)
 target_include_directories(omega_quickjs PUBLIC ${OMEGA_QUICKJS})
 target_link_libraries(omega_quickjs PUBLIC m)
-
-# zlib (static, PIC, inflate-only): gzip decompression for HTTP API responses.
-set(OMEGA_ZLIB ${OMEGA_DEPS}/zlib-1.4)
-add_library(omega_zlib STATIC
-    ${OMEGA_ZLIB}/adler32.c
-    ${OMEGA_ZLIB}/crc32.c
-    ${OMEGA_ZLIB}/inffast.c
-    ${OMEGA_ZLIB}/inflate.c
-    ${OMEGA_ZLIB}/inftrees.c
-    ${OMEGA_ZLIB}/zutil.c
-    src/net/zlib_accel.c
-)
-set_source_files_properties(${OMEGA_ZLIB}/crc32.c PROPERTIES COMPILE_DEFINITIONS "crc32=omega_zlib_sw_crc32")
-set_source_files_properties(${OMEGA_ZLIB}/adler32.c PROPERTIES COMPILE_DEFINITIONS "adler32=omega_zlib_sw_adler32")
-set_target_properties(omega_zlib PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)
-target_compile_options(omega_zlib PRIVATE -O3 -falign-loops=16 -falign-functions=16 -falign-jumps=16 -w)
-target_include_directories(omega_zlib PUBLIC ${OMEGA_ZLIB})
 
 # yyjson (static, PIC): fast arena-allocated JSON parser for InnerTube responses.
 set(OMEGA_YYJSON ${OMEGA_DEPS}/yyjson-0.13.0/src)
@@ -193,11 +146,11 @@ set_target_properties(omega_rust PROPERTIES
 add_dependencies(omega_rust omega_rust_build)
 
 find_package(Threads REQUIRED)
-target_link_libraries(omegacore PRIVATE omega_rust mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson opus faad Threads::Threads m ${CMAKE_DL_LIBS})
+target_link_libraries(omegacore PRIVATE omega_rust omega_quickjs omega_yyjson opus faad Threads::Threads m ${CMAKE_DL_LIBS})
 
 # The TV ships its own libstdc++; link ours statically so we never depend on its version.
 target_link_libraries(omegacore PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--gc-sections)
-foreach(_gc omegacore tfpsacrypto mbedx509 mbedtls omega_quickjs omega_zlib omega_yyjson opus faad)
+foreach(_gc omegacore omega_quickjs omega_yyjson opus faad)
     if(TARGET ${_gc})
         target_compile_options(${_gc} PRIVATE -ffunction-sections -fdata-sections)
     endif()
@@ -214,14 +167,14 @@ if(OMEGA_HOST_TOOLS)
                    ${CMAKE_CURRENT_BINARY_DIR}/remote_config_default.cpp)
     target_include_directories(ytcheck PRIVATE src ${OMEGA_DEPS})
     target_compile_options(ytcheck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions>)
-    target_link_libraries(ytcheck PRIVATE omega_rust mbedtls mbedx509 tfpsacrypto omega_quickjs omega_zlib omega_yyjson Threads::Threads m ${CMAKE_DL_LIBS})
+    target_link_libraries(ytcheck PRIVATE omega_rust omega_quickjs omega_yyjson Threads::Threads m ${CMAKE_DL_LIBS})
 endif()
 
 # Link-Time Optimization (Release builds only, verified against the active cross/host toolchain).
 include(CheckIPOSupported)
 check_ipo_supported(RESULT OMEGA_IPO_SUPPORTED LANGUAGES C CXX)
 if(OMEGA_IPO_SUPPORTED)
-    foreach(_tgt omegacore opus faad omega_zlib omega_yyjson ytcheck)
+    foreach(_tgt omegacore opus faad omega_yyjson ytcheck)
         if(TARGET ${_tgt})
             set_property(TARGET ${_tgt} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
         endif()

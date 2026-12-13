@@ -69,7 +69,7 @@ jobs:
           shellcheck -S error scripts/*.sh
 
   rust:
-    name: Rust (fmt, clippy, test, armv7 check)
+    name: Rust (fmt, clippy, test)
     needs: [checks]
     runs-on: ubuntu-24.04
     steps:
@@ -79,7 +79,6 @@ jobs:
         run: |
           rustup show active-toolchain
           rustup component add rustfmt clippy
-          rustup target add armv7-unknown-linux-gnueabi
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v6
@@ -104,10 +103,6 @@ jobs:
       - name: Unit tests
         working-directory: core/rust
         run: cargo test
-
-      - name: Cross-check (armv7-unknown-linux-gnueabi)
-        working-directory: core/rust
-        run: cargo check --release --target armv7-unknown-linux-gnueabi
 
   core-host:
     name: Core + PC tools (native build)

@@ -3,10 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MBEDTLS_VERSION=4.1.2
 QUICKJS_VERSION=0.18.0
 EJS_VERSION=0.9.0
-ZLIB_VERSION=1.4
 YYJSON_VERSION=0.13.0
 OPUS_VERSION=1.6.1
 FAAD2_VERSION=2.11.4
@@ -49,22 +47,11 @@ fetch_file() {
   mv "$tmp" "$target"
 }
 
-extract_tar \
-  "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2" \
-  "-xj" \
-  "$DEPS/mbedtls-$MBEDTLS_VERSION"
-
 # QuickJS-ng (MIT): runs YouTube's player JS to decipher stream URLs of the fallback client.
 extract_tar \
   "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v$QUICKJS_VERSION.tar.gz" \
   "-xz" \
   "$DEPS/quickjs-$QUICKJS_VERSION"
-
-# zlib (zlib license): gzip decompression for InnerTube / config HTTP responses.
-extract_tar \
-  "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz" \
-  "-xz" \
-  "$DEPS/zlib-$ZLIB_VERSION"
 
 # yyjson (MIT): single-arena JSON parser for large InnerTube responses.
 extract_tar \
@@ -105,7 +92,7 @@ if [ ! -s "$DEPS/ejs-$EJS_VERSION/core.min.js" ] || [ ! -s "$DEPS/ejs-$EJS_VERSI
   mv "$EJS_TMP" "$DEPS/ejs-$EJS_VERSION"
 fi
 
-# Mozilla CA bundle (as packaged by curl), embedded into the core for TLS verification.
+# Mozilla CA bundle (as packaged by curl), embedded into the core for rustls verification.
 fetch_file "https://curl.se/ca/cacert.pem" "$DEPS/cacert.pem"
 
 ls "$DEPS"

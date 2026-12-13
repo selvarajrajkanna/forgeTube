@@ -1,8 +1,7 @@
 #include "yt/sponsorblock.h"
 
-#include <psa/crypto.h>
-
 #include "net/http.h"
+#include "omega_rust.h"
 #include "util/log.h"
 #include "util/prof.h"
 #include "util/remote_config.h"
@@ -16,17 +15,12 @@ constexpr const char* kCategories =
     "%22music_offtopic%22,%22filler%22%5D";
 
 std::string sha256_hex(const std::string& s) {
-    unsigned char digest[32]{};
-    size_t digest_len = 0;
-    if (psa_crypto_init() != PSA_SUCCESS ||
-        psa_hash_compute(PSA_ALG_SHA_256, reinterpret_cast<const unsigned char*>(s.data()), s.size(), digest,
-                         sizeof(digest), &digest_len) != PSA_SUCCESS ||
-        digest_len != sizeof(digest)) {
-        return {};
-    }
+    uint8_t digest[32]{};
+    omega_rust_sha256(reinterpret_cast<const uint8_t*>(s.data()), s.size(), digest);
     static const char* hex = "0123456789abcdef";
     std::string out;
-    for (unsigned char b : digest) {
+    out.reserve(64);
+    for (uint8_t b : digest) {
         out += hex[b >> 4];
         out += hex[b & 15];
     }
