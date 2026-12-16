@@ -1,11 +1,16 @@
+use std::borrow::Cow;
 use std::ffi::CStr;
+use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use tokio::sync::Notify;
 
-use crate::fetch::{FetchResponse, fetch_blocking};
-use crate::net_core::{CancelHandle, log_msg, prof_count, prof_us};
+use crate::fetch::{FetchResponse, fetch_async, fetch_blocking};
+use crate::net_core::{CancelHandle, log_msg, prof_count, prof_us, runtime};
 use crate::remote_config::{self, ClientConfig};
 
 pub mod comments;
@@ -497,6 +502,24 @@ where
     fetch_blocking("POST", &url, &headers, &body_bytes, MAX_BODY_BYTES, cancel)
 }
 
+pub(crate) async fn post_as_account_async(
+    endpoint: &str,
+    fields: &[(&str, &str)],
+    access_token: &str,
+    cancel: Option<&CancelHandle>,
+) -> FetchResponse {
+    let def = client_def("browse", "", "");
+    let mut body = make_context_body(&def);
+    for &(k, v) in fields {
+        body.insert(k.to_owned(), Value::String(v.to_owned()));
+    }
+    let body_bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+    let mut headers = client_headers(&def, "");
+    headers.push(("Authorization".to_owned(), format!("Bearer {access_token}")));
+    fetch_async("POST", &url, &headers, &body_bytes, MAX_BODY_BYTES, cancel).await
+}
+
 pub(crate) fn post_as_account(
     endpoint: &str,
     fields: &[(&str, &str)],
@@ -511,7 +534,7 @@ pub(crate) fn post_as_account(
 }
 
 // -----------------------------------------------------------------------------
-// Single-flight WatchNextCache
+// Single-flight async WatchNextCache
 // -----------------------------------------------------------------------------
 
 struct WatchNextEntry {
@@ -524,39 +547,40 @@ struct WatchNextEntry {
 
 struct WatchNextCache {
     mu: Mutex<Vec<WatchNextEntry>>,
-    cv: Condvar,
+    notify: Notify,
 }
 
 fn watch_next_cache() -> &'static WatchNextCache {
     static CACHE: OnceLock<WatchNextCache> = OnceLock::new();
     CACHE.get_or_init(|| WatchNextCache {
         mu: Mutex::new(Vec::new()),
-        cv: Condvar::new(),
+        notify: Notify::new(),
     })
 }
 
-pub(crate) fn fetch_watch_next_cached<F>(
+pub(crate) async fn fetch_watch_next_cached_async<F, Fut>(
     key: &str,
     cancel: Option<&CancelHandle>,
     fetcher: F,
 ) -> Arc<FetchResponse>
 where
-    F: FnOnce() -> FetchResponse,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = FetchResponse>,
 {
     let cache = watch_next_cache();
-    {
-        let mut entries = cache
-            .mu
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if cancel.is_some_and(CancelHandle::is_aborted) {
-                return Arc::new(FetchResponse {
-                    status: 0,
-                    body: Vec::new(),
-                    error: "cancelled".to_owned(),
-                });
-            }
+    loop {
+        if cancel.is_some_and(CancelHandle::is_aborted) {
+            return Arc::new(FetchResponse {
+                status: 0,
+                body: Vec::new(),
+                error: "cancelled".to_owned(),
+            });
+        }
+        let wait_fut = {
+            let mut entries = cache
+                .mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             entries.retain(|e| e.in_flight || (e.ready && e.expires_at.is_some_and(|ex| now < ex)));
             if let Some(existing) = entries.iter().find(|e| e.key == key) {
@@ -567,33 +591,55 @@ where
                     return Arc::clone(resp);
                 }
                 if existing.in_flight {
-                    let (g, _) = cache
-                        .cv
-                        .wait_timeout(entries, Duration::from_millis(100))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    entries = g;
-                    continue;
+                    Some(cache.notify.notified())
+                } else {
+                    None
+                }
+            } else {
+                prof_count(c"yt.watch_next_miss", 1);
+                if entries.len() >= 2
+                    && let Some(pos) = entries.iter().position(|e| !e.in_flight)
+                {
+                    entries.remove(pos);
+                }
+                entries.push(WatchNextEntry {
+                    key: key.to_owned(),
+                    expires_at: None,
+                    response: None,
+                    in_flight: true,
+                    ready: false,
+                });
+                None
+            }
+        };
+        if let Some(notified) = wait_fut {
+            if let Some(c) = cancel {
+                let tok = c.token();
+                tokio::select! {
+                    biased;
+                    () = tok.cancelled() => {
+                        return Arc::new(FetchResponse {
+                            status: 0,
+                            body: Vec::new(),
+                            error: "cancelled".to_owned(),
+                        });
+                    }
+                    () = notified => {}
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            } else {
+                tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
-            prof_count(c"yt.watch_next_miss", 1);
-            if entries.len() >= 2
-                && let Some(pos) = entries.iter().position(|e| !e.in_flight)
-            {
-                entries.remove(pos);
-            }
-            entries.push(WatchNextEntry {
-                key: key.to_owned(),
-                expires_at: None,
-                response: None,
-                in_flight: true,
-                ready: false,
-            });
-            break;
+            continue;
         }
+        break;
     }
 
     // Shared across concurrent details()/related()/comments(): fetcher must not carry caller cancel.
-    let res = Arc::new(fetcher());
+    let res = Arc::new(fetcher().await);
 
     {
         let mut entries = cache
@@ -611,7 +657,7 @@ where
             }
         }
     }
-    cache.cv.notify_all();
+    cache.notify.notify_waiters();
 
     if cancel.is_some_and(CancelHandle::is_aborted) {
         return Arc::new(FetchResponse {
@@ -621,6 +667,18 @@ where
         });
     }
     res
+}
+
+pub(crate) fn fetch_watch_next_cached<F, Fut>(
+    key: &str,
+    cancel: Option<&CancelHandle>,
+    fetcher: F,
+) -> Arc<FetchResponse>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = FetchResponse>,
+{
+    runtime().block_on(fetch_watch_next_cached_async(key, cancel, fetcher))
 }
 
 // -----------------------------------------------------------------------------
@@ -991,4 +1049,161 @@ pub(crate) fn log_preview(body: &[u8], max_bytes: usize) -> String {
 pub(crate) fn log_err_preview(err: &str, body: &[u8], max_bytes: usize) {
     let preview = log_preview(body, max_bytes);
     log_msg(&format!("yt: {err} {preview}"));
+}
+
+// -----------------------------------------------------------------------------
+// Streaming-filter JSON parser (skips unused YouTube metadata/tracking subtrees)
+// -----------------------------------------------------------------------------
+
+#[inline]
+fn should_skip_json_key(key: &str, keep_ads: bool) -> bool {
+    match key {
+        "trackingParams"
+        | "clickTrackingParams"
+        | "loggingDirectives"
+        | "serviceTrackingParams"
+        | "storyboards"
+        | "microformat"
+        | "playerAds"
+        | "commandMetadata"
+        | "webResponseContextExtensionData"
+        | "topbar"
+        | "reelShelfRenderer"
+        | "shortsLockupViewModel" => true,
+        "adPlacements" | "adSlots" | "adSlotRenderer" => !keep_ads,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FilteredValue {
+    keep_ads: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for FilteredValue {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FilteredValue {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+        while let Some(elem) = seq.next_element_seed(self)? {
+            vec.push(elem);
+        }
+        Ok(Value::Array(vec))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut obj = Map::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if should_skip_json_key(&key, self.keep_ads) {
+                let _ = map.next_value::<IgnoredAny>()?;
+            } else {
+                let val = map.next_value_seed(self)?;
+                obj.insert(key.into_owned(), val);
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+/// Parses `YouTube` `InnerTube` JSON while skipping large unused tracking/logging/ad subtrees during
+/// deserialization so they are never allocated into the `serde_json::Value` DOM.
+pub(crate) fn parse_yt_json(bytes: &[u8], keep_ads: bool) -> Result<Value, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = FilteredValue { keep_ads }.deserialize(&mut de)?;
+    de.end()?;
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_yt_json_drops_ignored_subtrees_and_keeps_visitor_and_ads_when_requested() {
+        let raw = br#"{
+            "responseContext": {
+                "visitorData": "VIS123",
+                "serviceTrackingParams": [{"service":"GFEEDBACK","params":[{"key":"a","value":"b"}]}]
+            },
+            "trackingParams": "HUGE_TOKEN",
+            "loggingDirectives": {"trackingParams": "x", "visibility": {}},
+            "adPlacements": [{"adPlacementRenderer": {"x": 1}}],
+            "videoDetails": {"title": "Keep Me"}
+        }"#;
+        let feed_val = parse_yt_json(raw, false).expect("parse feed");
+        assert_eq!(feed_val["responseContext"]["visitorData"], "VIS123");
+        assert!(
+            feed_val["responseContext"]
+                .get("serviceTrackingParams")
+                .is_none()
+        );
+        assert!(feed_val.get("trackingParams").is_none());
+        assert!(feed_val.get("loggingDirectives").is_none());
+        assert!(feed_val.get("adPlacements").is_none());
+        assert_eq!(feed_val["videoDetails"]["title"], "Keep Me");
+
+        let player_val = parse_yt_json(raw, true).expect("parse player");
+        assert!(player_val.get("adPlacements").is_some());
+        assert!(player_val.get("trackingParams").is_none());
+    }
 }

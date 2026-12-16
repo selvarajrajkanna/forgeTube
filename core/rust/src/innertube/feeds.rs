@@ -3,15 +3,16 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::fetch::{FetchResponse, fetch_blocking};
+use crate::fetch::{FetchResponse, fetch_async, fetch_blocking};
 use crate::net_core::{CancelHandle, log_msg};
 use crate::remote_config;
 
 use super::{
     ChannelInfo, Feed, FeedItem, MAX_BODY_BYTES, ProfScope, Shelf, YtClient, client_def,
     client_headers, dump_body, ensure_visitor, fetch_watch_next_cached, http_error,
-    is_ignored_branch, post_as_account, res_ok, seed_visitor_from_response, yarr, ybool,
-    ycontains_str, yfind, yobj, ystr, ystr_opt, ysv, ytext, ythumb, ywatched,
+    is_ignored_branch, parse_yt_json, post_as_account, post_as_account_async, res_ok,
+    seed_visitor_from_response, yarr, ybool, ycontains_str, yfind, yobj, ystr, ystr_opt, ysv,
+    ytext, ythumb, ywatched,
 };
 
 fn already_listed(out: &Feed, item: &FeedItem) -> bool {
@@ -395,7 +396,7 @@ impl YtClient {
             return Err(http_error("search", &res));
         }
         self.record_response(&res.body);
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("search: invalid json".to_owned());
         };
         let mut out = Feed::default();
@@ -425,7 +426,7 @@ impl YtClient {
         if !res_ok(&res) {
             return Err(http_error("playlist", &res));
         }
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("playlist: no playlist panel".to_owned());
         };
         let Some(mut panel) = yfind(&root, "playlist") else {
@@ -499,7 +500,7 @@ impl YtClient {
             return Err(http_error("playlist", &res));
         }
         self.record_response(&res.body);
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("playlist: invalid json".to_owned());
         };
         let mut out = Feed::default();
@@ -520,8 +521,8 @@ impl YtClient {
     ) -> Result<Option<Feed>, String> {
         let tv: Arc<FetchResponse> = if continuation.is_empty() {
             let key = format!("tv:{video_id}:{access_token}");
-            fetch_watch_next_cached(&key, cancel, || {
-                post_as_account("next", &[("videoId", video_id)], access_token, None)
+            fetch_watch_next_cached(&key, cancel, || async {
+                post_as_account_async("next", &[("videoId", video_id)], access_token, None).await
             })
         } else {
             Arc::new(post_as_account(
@@ -532,7 +533,7 @@ impl YtClient {
             ))
         };
         if res_ok(&tv)
-            && let Ok(t) = serde_json::from_slice::<Value>(&tv.body)
+            && let Ok(t) = parse_yt_json(&tv.body, false)
             && t.is_object()
         {
             seed_visitor_from_response(&t);
@@ -601,8 +602,8 @@ impl YtClient {
         };
         let res = if continuation.is_empty() {
             let key = format!("web:{video_id}");
-            fetch_watch_next_cached(&key, cancel, || {
-                fetch_blocking(
+            fetch_watch_next_cached(&key, cancel, || async {
+                fetch_async(
                     "POST",
                     "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
                     &headers,
@@ -610,6 +611,7 @@ impl YtClient {
                     MAX_BODY_BYTES,
                     None,
                 )
+                .await
             })
         } else {
             Arc::new(fetch_blocking(
@@ -624,7 +626,7 @@ impl YtClient {
         if !res_ok(&res) {
             return Err(http_error("next", &res));
         }
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("next: invalid json".to_owned());
         };
         let mut out = Feed::default();
@@ -666,7 +668,7 @@ impl YtClient {
             return Err(http_error("channel", &res));
         }
         self.record_response(&res.body);
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("channel: invalid json".to_owned());
         };
         let mut out = Feed::default();
@@ -726,7 +728,7 @@ impl YtClient {
         }
         self.record_response(&res.body);
         let _parse_prof = ProfScope::new(c"yt.browse.parse");
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("browse: invalid json".to_owned());
         };
         seed_visitor_from_response(&root);

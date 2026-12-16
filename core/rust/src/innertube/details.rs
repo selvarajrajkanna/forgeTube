@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::fetch::{FetchResponse, fetch_blocking};
-use crate::net_core::{CancelHandle, log_msg};
+use crate::fetch::{FetchResponse, fetch_async, fetch_blocking};
+use crate::net_core::{CancelHandle, log_msg, runtime};
 use crate::remote_config;
 
 use super::{
     CaptionCue, Chapter, MAX_BODY_BYTES, VideoDetails, YtClient, client_def, client_headers,
-    dump_body, ensure_visitor, fetch_watch_next_cached, http_error, is_ignored_branch,
-    post_as_account, res_ok, trimmed, yarr, ybool, yfind, yint, yobj, ystr, ystr_opt, ysv, ytext,
-    ythumb,
+    dump_body, ensure_visitor, fetch_watch_next_cached_async, http_error, is_ignored_branch,
+    parse_yt_json, post_as_account_async, res_ok, trimmed, yarr, ybool, yfind, yint, yobj, ystr,
+    ystr_opt, ysv, ytext, ythumb,
 };
 
 pub(crate) fn continuation_token(node: &Value) -> String {
@@ -308,36 +308,37 @@ impl YtClient {
         let headers = client_headers(&def, &visitor);
         let body = dump_body(&def, &[("videoId", video_id)]);
 
-        let (res, tv): (Arc<FetchResponse>, Option<Arc<FetchResponse>>) = std::thread::scope(|s| {
-            let tv_handle = if access_token.is_empty() {
-                None
-            } else {
-                Some(s.spawn(|| {
-                    let key = format!("tv:{video_id}:{access_token}");
-                    fetch_watch_next_cached(&key, cancel, || {
-                        post_as_account("next", &[("videoId", video_id)], access_token, None)
-                    })
-                }))
-            };
-            let web_key = format!("web:{video_id}");
-            let web_res = fetch_watch_next_cached(&web_key, cancel, || {
-                fetch_blocking(
-                    "POST",
-                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    &headers,
-                    &body,
-                    MAX_BODY_BYTES,
-                    None,
-                )
+        let (res, tv): (Arc<FetchResponse>, Option<Arc<FetchResponse>>) =
+            runtime().block_on(async {
+                let web_key = format!("web:{video_id}");
+                let web_fut = fetch_watch_next_cached_async(&web_key, cancel, || async {
+                    fetch_async(
+                        "POST",
+                        "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                        &headers,
+                        &body,
+                        MAX_BODY_BYTES,
+                        None,
+                    )
+                    .await
+                });
+                if access_token.is_empty() {
+                    (web_fut.await, None)
+                } else {
+                    let tv_key = format!("tv:{video_id}:{access_token}");
+                    let tv_fut = fetch_watch_next_cached_async(&tv_key, cancel, || async {
+                        post_as_account_async("next", &[("videoId", video_id)], access_token, None)
+                            .await
+                    });
+                    let (w, t) = tokio::join!(web_fut, tv_fut);
+                    (w, Some(t))
+                }
             });
-            let tv_res = tv_handle.and_then(|h| h.join().ok());
-            (web_res, tv_res)
-        });
 
         if !res_ok(&res) {
             return Err(http_error("next", &res));
         }
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("next: invalid json".to_owned());
         };
         let mut out = VideoDetails::default();
@@ -371,7 +372,7 @@ impl YtClient {
         if !access_token.is_empty() {
             if let Some(tv_res) = tv.as_ref()
                 && res_ok(tv_res)
-                && let Ok(t) = serde_json::from_slice::<Value>(&tv_res.body)
+                && let Ok(t) = parse_yt_json(&tv_res.body, false)
                 && t.is_object()
             {
                 if let Some(sub) = yfind(&t, "subscribeButtonRenderer").filter(|s| s.is_object()) {

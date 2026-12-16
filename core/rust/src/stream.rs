@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::StatusCode;
 
 use crate::http_parse;
@@ -101,8 +101,8 @@ impl ActiveStream {
             }
         }
         let take = dst.len().min(self.buf.len());
-        let chunk = self.buf.split_to(take);
-        dst[..take].copy_from_slice(&chunk);
+        dst[..take].copy_from_slice(&self.buf[..take]);
+        self.buf.advance(take);
         if let Some(rem) = &mut self.remaining {
             *rem = rem.saturating_sub(take as u64);
             if *rem == 0 {

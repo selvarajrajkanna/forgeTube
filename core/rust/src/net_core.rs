@@ -70,12 +70,15 @@ pub fn elapsed_us(t0: Instant) -> i64 {
     i64::try_from(t0.elapsed().as_micros()).unwrap_or(i64::MAX)
 }
 
-/// Process-wide lightweight 2-thread Tokio runtime for all Rust network I/O.
+/// Process-wide lightweight 1-worker Tokio runtime with compact 512 KiB stacks and bounded blocking pool.
 pub fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .thread_stack_size(512 * 1024)
+            .thread_keep_alive(Duration::from_secs(5))
             .thread_name("omega-net")
             .enable_all()
             .build()
@@ -629,6 +632,7 @@ pub struct StreamResponse {
 // -----------------------------------------------------------------------------
 
 const H2_IDLE_TTL: Duration = Duration::from_secs(45);
+const H2_MAX_CONNS: usize = 8;
 const H1_IDLE_TTL: Duration = Duration::from_secs(10);
 const H1_MAX_IDLE: usize = 8;
 
@@ -674,11 +678,25 @@ fn put_h2(key: String, sender: hyper::client::conn::http2::SendRequest<Full<Byte
         return;
     }
     if let Ok(mut pool) = http_pool().lock() {
+        let now = Instant::now();
+        pool.h2.retain(|_, e| {
+            !e.sender.is_closed() && now.saturating_duration_since(e.last_used) < H2_IDLE_TTL
+        });
+        if !pool.h2.contains_key(&key)
+            && pool.h2.len() >= H2_MAX_CONNS
+            && let Some(oldest) = pool
+                .h2
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            pool.h2.remove(&oldest);
+        }
         pool.h2.insert(
             key,
             H2Entry {
                 sender,
-                last_used: Instant::now(),
+                last_used: now,
             },
         );
     }
@@ -914,6 +932,7 @@ pub async fn send_h1_h2(
 const H3_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const H3_BLOCK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const H3_IDLE_TTL: Duration = Duration::from_secs(20);
+const H3_MAX_CONNS: usize = 4;
 
 struct H3Entry {
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -959,8 +978,8 @@ fn make_quinn_client_config() -> Result<quinn::ClientConfig, String> {
         transport.max_idle_timeout(Some(idle));
     }
     transport.keep_alive_interval(Some(Duration::from_secs(8)));
-    transport.receive_window((16u32 * 1024 * 1024).into());
-    transport.stream_receive_window((8u32 * 1024 * 1024).into());
+    transport.receive_window((4u32 * 1024 * 1024).into());
+    transport.stream_receive_window((2u32 * 1024 * 1024).into());
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
@@ -1105,11 +1124,24 @@ pub async fn try_send_h3_get(
     });
 
     if let Ok(mut s) = h3_state().lock() {
+        let now = Instant::now();
+        s.conns
+            .retain(|_, e| now.saturating_duration_since(e.last_used) < H3_IDLE_TTL);
+        if !s.conns.contains_key(&key)
+            && s.conns.len() >= H3_MAX_CONNS
+            && let Some(oldest) = s
+                .conns
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            s.conns.remove(&oldest);
+        }
         s.conns.insert(
             key.clone(),
             H3Entry {
                 sender: sender.clone(),
-                last_used: Instant::now(),
+                last_used: now,
             },
         );
     }

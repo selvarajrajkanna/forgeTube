@@ -10,8 +10,9 @@ use crate::remote_config::{self, ClientConfig};
 
 use super::{
     CaptionTrack, Format, HdrMode, MAX_BODY_BYTES, ProfScope, VideoCodec, VideoInfo, YtClient,
-    client_def_from, client_headers, icontains, make_context_body, parse_leading_i64, res_ok,
-    seed_visitor_from_response, yarr, ybool, yint, yobj, ystr, ystr_opt, ysv, ytext,
+    client_def_from, client_headers, icontains, make_context_body, parse_leading_i64,
+    parse_yt_json, res_ok, seed_visitor_from_response, yarr, ybool, yint, yobj, ystr, ystr_opt,
+    ysv, ytext,
 };
 
 const UNAUTH_BOT_COOLDOWN: Duration = Duration::from_secs(600);
@@ -747,7 +748,7 @@ impl YtClient {
         }
 
         self.record_response(&res.body);
-        let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+        let Ok(root) = parse_yt_json(&res.body, true) else {
             return Err("player: invalid json".to_owned());
         };
         if !root.is_object() {

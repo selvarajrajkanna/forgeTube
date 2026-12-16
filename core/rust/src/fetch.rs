@@ -1,16 +1,18 @@
-//! One-shot HTTP/2 + HTTP/1.1 `fetch()` with redirect following, bounded gzip/deflate, and `warmup()`.
+//! One-shot HTTP/2 + HTTP/1.1 `fetch()` with redirect following, streaming gzip/deflate, and `warmup()`.
 
-use std::io::Read;
+use std::io::{self, Write};
 use std::time::Instant;
 
 use bytes::Bytes;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzDecoder, ZlibDecoder};
 use http::StatusCode;
 
 use crate::net_core::{
     CancelHandle, ParsedUrl, elapsed_us, prof_us, resolve_cached, runtime, send_h1_h2,
 };
 use crate::tls;
+
+const MAX_PREALLOC_BYTES: usize = 256 * 1024;
 
 pub struct FetchResponse {
     pub status: i32,
@@ -22,42 +24,103 @@ fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
-fn decode_compressed(raw: &[u8], is_gzip: bool, max_body: usize) -> Result<Vec<u8>, String> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(max_body));
-    let mut buf = [0u8; 16384];
-    if is_gzip {
-        let mut dec = GzDecoder::new(raw);
-        loop {
-            let n = dec
-                .read(&mut buf)
-                .map_err(|_| "gzip decode failed".to_owned())?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > max_body {
-                return Err("response too large".to_owned());
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
-    } else {
-        let mut dec = ZlibDecoder::new(raw);
-        loop {
-            let n = dec
-                .read(&mut buf)
-                .map_err(|_| "gzip decode failed".to_owned())?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > max_body {
-                return Err("response too large".to_owned());
-            }
-            out.extend_from_slice(&buf[..n]);
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max: usize,
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(initial_cap: usize, max: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(initial_cap.min(max).min(MAX_PREALLOC_BYTES)),
+            max,
+            overflowed: false,
         }
     }
-    Ok(out)
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max {
+            self.overflowed = true;
+            return Err(io::Error::other("response too large"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum BodyDecoder {
+    Plain(BoundedVecWriter),
+    Gzip(GzDecoder<BoundedVecWriter>),
+    Deflate(ZlibDecoder<BoundedVecWriter>),
+}
+
+impl BodyDecoder {
+    fn new(encoding: &str, content_len: Option<usize>, max_body: usize) -> Self {
+        if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+            let cap = content_len.map_or(16 * 1024, |n| n.saturating_mul(3));
+            Self::Gzip(GzDecoder::new(BoundedVecWriter::new(cap, max_body)))
+        } else if encoding.eq_ignore_ascii_case("deflate") {
+            let cap = content_len.map_or(16 * 1024, |n| n.saturating_mul(3));
+            Self::Deflate(ZlibDecoder::new(BoundedVecWriter::new(cap, max_body)))
+        } else {
+            let cap = content_len.unwrap_or(0);
+            Self::Plain(BoundedVecWriter::new(cap, max_body))
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        let res = match self {
+            Self::Plain(w) => w.write_all(chunk),
+            Self::Gzip(d) => d.write_all(chunk),
+            Self::Deflate(d) => d.write_all(chunk),
+        };
+        if res.is_ok() {
+            return Ok(());
+        }
+        let overflowed = match self {
+            Self::Plain(w) => w.overflowed,
+            Self::Gzip(d) => d.get_ref().overflowed,
+            Self::Deflate(d) => d.get_ref().overflowed,
+        };
+        if overflowed {
+            Err("response too large".to_owned())
+        } else {
+            Err("gzip decode failed".to_owned())
+        }
+    }
+
+    fn finish(self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Plain(w) => Ok(w.buf),
+            Self::Gzip(d) => {
+                let is_empty = d.get_ref().buf.is_empty() && d.header().is_none();
+                if is_empty {
+                    return Ok(Vec::new());
+                }
+                match d.finish() {
+                    Ok(w) => Ok(w.buf),
+                    Err(e) if e.to_string().contains("response too large") => {
+                        Err("response too large".to_owned())
+                    }
+                    Err(_) => Err("gzip decode failed".to_owned()),
+                }
+            }
+            Self::Deflate(d) => match d.finish() {
+                Ok(w) => Ok(w.buf),
+                Err(e) if e.to_string().contains("response too large") => {
+                    Err("response too large".to_owned())
+                }
+                Err(_) => Err("gzip decode failed".to_owned()),
+            },
+        }
+    }
 }
 
 pub fn fetch_blocking(
@@ -68,14 +131,34 @@ pub fn fetch_blocking(
     max_body: usize,
     cancel: Option<&CancelHandle>,
 ) -> FetchResponse {
+    runtime().block_on(fetch_async(method, url, headers, body, max_body, cancel))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn fetch_async(
+    method: &str,
+    initial_url: &str,
+    initial_headers: &[(String, String)],
+    initial_body: &[u8],
+    max_body: usize,
+    cancel: Option<&CancelHandle>,
+) -> FetchResponse {
     let t0 = Instant::now();
-    let res = runtime().block_on(fetch_async(method, url, headers, body, max_body, cancel));
+    let res = fetch_async_inner(
+        method,
+        initial_url,
+        initial_headers,
+        initial_body,
+        max_body,
+        cancel,
+    )
+    .await;
     prof_us(c"http.fetch", elapsed_us(t0));
     res
 }
 
 #[allow(clippy::too_many_lines)]
-async fn fetch_async(
+async fn fetch_async_inner(
     method: &str,
     initial_url: &str,
     initial_headers: &[(String, String)],
@@ -179,22 +262,27 @@ async fn fetch_async(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let is_compressed = encoding.eq_ignore_ascii_case("gzip")
-            || encoding.eq_ignore_ascii_case("x-gzip")
-            || encoding.eq_ignore_ascii_case("deflate");
+        let content_len = resp
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
 
-        let mut raw = Vec::new();
+        let mut decoder = BodyDecoder::new(&encoding, content_len, max_body);
+        let mut saw_any_bytes = false;
         loop {
             match resp.body.next_chunk(cancel).await {
                 Ok(Some(chunk)) => {
-                    if raw.len().saturating_add(chunk.len()) > max_body {
-                        return FetchResponse {
-                            status: i32::from(status.as_u16()),
-                            body: Vec::new(),
-                            error: "response too large".to_owned(),
-                        };
+                    if !chunk.is_empty() {
+                        saw_any_bytes = true;
+                        if let Err(e) = decoder.write_chunk(&chunk) {
+                            return FetchResponse {
+                                status: i32::from(status.as_u16()),
+                                body: Vec::new(),
+                                error: e,
+                            };
+                        }
                     }
-                    raw.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -207,30 +295,25 @@ async fn fetch_async(
             }
         }
 
-        if is_compressed {
-            let is_gzip = !encoding.eq_ignore_ascii_case("deflate");
-            match decode_compressed(&raw, is_gzip, max_body) {
-                Ok(decoded) => {
-                    return FetchResponse {
-                        status: i32::from(status.as_u16()),
-                        body: decoded,
-                        error: String::new(),
-                    };
-                }
-                Err(e) => {
-                    return FetchResponse {
-                        status: i32::from(status.as_u16()),
-                        body: Vec::new(),
-                        error: e,
-                    };
-                }
-            }
+        if !saw_any_bytes {
+            return FetchResponse {
+                status: i32::from(status.as_u16()),
+                body: Vec::new(),
+                error: String::new(),
+            };
         }
 
-        return FetchResponse {
-            status: i32::from(status.as_u16()),
-            body: raw,
-            error: String::new(),
+        return match decoder.finish() {
+            Ok(body) => FetchResponse {
+                status: i32::from(status.as_u16()),
+                body,
+                error: String::new(),
+            },
+            Err(e) => FetchResponse {
+                status: i32::from(status.as_u16()),
+                body: Vec::new(),
+                error: e,
+            },
         };
     }
 
@@ -254,4 +337,52 @@ pub fn warmup() {
             let _ = resolve_cached(host, 443, None).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use flate2::Compression;
+    use flate2::write::{GzEncoder, ZlibEncoder};
+
+    use super::*;
+
+    #[test]
+    fn streaming_gzip_and_deflate_roundtrip() {
+        let payload = b"hello world from streaming decoder!".repeat(50);
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&payload).expect("gz write");
+        let gz_bytes = gz_enc.finish().expect("gz finish");
+
+        let mut dec = BodyDecoder::new("gzip", Some(gz_bytes.len()), 1024 * 1024);
+        for chunk in gz_bytes.chunks(17) {
+            dec.write_chunk(chunk).expect("chunk decode");
+        }
+        assert_eq!(dec.finish().expect("finish"), payload);
+
+        let mut zl_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl_enc.write_all(&payload).expect("zl write");
+        let zl_bytes = zl_enc.finish().expect("zl finish");
+
+        let mut dec2 = BodyDecoder::new("deflate", Some(zl_bytes.len()), 1024 * 1024);
+        for chunk in zl_bytes.chunks(13) {
+            dec2.write_chunk(chunk).expect("chunk decode");
+        }
+        assert_eq!(dec2.finish().expect("finish"), payload);
+    }
+
+    #[test]
+    fn streaming_decoder_enforces_max_body() {
+        let payload = vec![b'A'; 4096];
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&payload).expect("gz write");
+        let gz_bytes = gz_enc.finish().expect("gz finish");
+
+        let mut dec = BodyDecoder::new("gzip", Some(gz_bytes.len()), 1024);
+        let err = dec
+            .write_chunk(&gz_bytes)
+            .and_then(|()| dec.finish().map(|_| ()))
+            .expect_err("should overflow");
+        assert_eq!(err, "response too large");
+    }
 }

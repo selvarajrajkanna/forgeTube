@@ -43,8 +43,8 @@ struct PlayerConfig {
     int64_t audio_delay_ms = 0;     // initial A/V sync offset applied from Packet 0
     bool is_hdr = false;
     int hdr_mode = 0;               // 0 None, 1 HDR10, 2 HLG
-    int64_t max_queue_ms = 30000;   // demuxed read-ahead per stream (network side)
-    size_t max_queue_bytes = 48u << 20;  // ...and its memory cap (4K VP9 runs at 20-40 Mb/s)
+    int64_t max_queue_ms = 20000;   // demuxed read-ahead per stream (network side, >3x feed_ahead_ms)
+    size_t max_queue_bytes = 32u << 20;  // ...and its memory cap (~8-12 s of 4K60 VP9/AV1)
     int64_t feed_ahead_ms = 6000;   // how far ahead of the playback clock we submit to ESPlayer
     double playback_rate = 1.0;     // initial playback speed applied right after esplusplayer_start()
     int refusal_budget_ms = 1500;   // startup 403/410 retry budget before switching player client

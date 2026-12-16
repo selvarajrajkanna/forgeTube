@@ -1033,7 +1033,7 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
     if (!running_ || !t.active) source->abort();
     if (!t.pool) {
         const bool is_video = (t.type == esp::STREAM_VIDEO);
-        t.pool = std::make_shared<media::SamplePool>(is_video ? (512u << 10) : (64u << 10), is_video ? 16 : 8);
+        t.pool = std::make_shared<media::SamplePool>(is_video ? (512u << 10) : (64u << 10), is_video ? 12 : 8);
     }
     reader->set_sample_pool(t.pool);
     const std::string initial_url = source->url();

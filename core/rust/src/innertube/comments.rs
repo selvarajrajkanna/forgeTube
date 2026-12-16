@@ -2,15 +2,16 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::fetch::{FetchResponse, fetch_blocking};
-use crate::net_core::{CancelHandle, log_msg};
+use crate::fetch::{FetchResponse, fetch_async, fetch_blocking};
+use crate::net_core::{CancelHandle, log_msg, runtime};
 
 use super::details::{continuation_token, find_comments_token};
 use super::{
     AccountInfo, Comment, CommentPage, MAX_BODY_BYTES, ProfScope, YtClient, client_def,
     client_headers, dump_body, ensure_visitor, fetch_watch_next_cached, http_error,
-    is_ignored_branch, log_err_preview, post_as_account, post_as_account_fn, res_ok, trimmed, yarr,
-    ybool, yfind, yint, yobj, ypath_str, ystr, ystr_opt, ytext, ythumb,
+    is_ignored_branch, log_err_preview, parse_yt_json, post_as_account, post_as_account_async,
+    post_as_account_fn, res_ok, trimmed, yarr, ybool, yfind, yint, yobj, ypath_str, ystr, ystr_opt,
+    ytext, ythumb,
 };
 
 fn comment_from_entity(p: &Value) -> Comment {
@@ -304,7 +305,7 @@ fn apply_votes(res: &FetchResponse, page: &mut CommentPage) {
         log_msg(&format!("yt: comment votes: http {}", res.status));
         return;
     }
-    let Ok(root) = serde_json::from_slice::<Value>(&res.body) else {
+    let Ok(root) = parse_yt_json(&res.body, false) else {
         return;
     };
     let mut votes = HashMap::new();
@@ -328,15 +329,8 @@ impl YtClient {
     ) -> (Result<Value, String>, Option<FetchResponse>) {
         let headers = client_headers(def, visitor);
         let body = dump_body(def, &[("continuation", token)]);
-        std::thread::scope(|s| {
-            let votes_handle = if access_token.is_empty() {
-                None
-            } else {
-                Some(s.spawn(|| {
-                    post_as_account("next", &[("continuation", token)], access_token, cancel)
-                }))
-            };
-            let res = fetch_blocking(
+        let (res, votes) = runtime().block_on(async {
+            let web_fut = fetch_async(
                 "POST",
                 "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
                 &headers,
@@ -344,16 +338,22 @@ impl YtClient {
                 MAX_BODY_BYTES,
                 cancel,
             );
-            let web_doc = if res_ok(&res) {
-                self.record_response(&res.body);
-                serde_json::from_slice::<Value>(&res.body)
-                    .map_err(|_| "comments: invalid json".to_owned())
+            if access_token.is_empty() {
+                (web_fut.await, None)
             } else {
-                Err(http_error("comments", &res))
-            };
-            let votes = votes_handle.and_then(|h| h.join().ok());
-            (web_doc, votes)
-        })
+                let fields = [("continuation", token)];
+                let votes_fut = post_as_account_async("next", &fields, access_token, cancel);
+                let (w, v) = tokio::join!(web_fut, votes_fut);
+                (w, Some(v))
+            }
+        });
+        let web_doc = if res_ok(&res) {
+            self.record_response(&res.body);
+            parse_yt_json(&res.body, false).map_err(|_| "comments: invalid json".to_owned())
+        } else {
+            Err(http_error("comments", &res))
+        };
+        (web_doc, votes)
     }
 
     pub fn comments(
@@ -378,8 +378,8 @@ impl YtClient {
                 let headers = client_headers(&def, &visitor);
                 let wbody = dump_body(&def, &[("videoId", video_id)]);
                 let key = format!("web:{video_id}");
-                let wres = fetch_watch_next_cached(&key, cancel, || {
-                    fetch_blocking(
+                let wres = fetch_watch_next_cached(&key, cancel, || async {
+                    fetch_async(
                         "POST",
                         "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
                         &headers,
@@ -387,12 +387,13 @@ impl YtClient {
                         MAX_BODY_BYTES,
                         None,
                     )
+                    .await
                 });
                 if !res_ok(&wres) {
                     return Err(http_error("comments", &wres));
                 }
                 self.record_response(&wres.body);
-                let Ok(watch) = serde_json::from_slice::<Value>(&wres.body) else {
+                let Ok(watch) = parse_yt_json(&wres.body, false) else {
                     return Err("comments: invalid json".to_owned());
                 };
                 token = find_comments_token(&watch);
@@ -422,7 +423,7 @@ impl YtClient {
                 return Err(http_error("comments", &wres));
             }
             self.record_response(&wres.body);
-            let Ok(watch) = serde_json::from_slice::<Value>(&wres.body) else {
+            let Ok(watch) = parse_yt_json(&wres.body, false) else {
                 return Err("comments: invalid json".to_owned());
             };
             token = find_comments_token(&watch);
@@ -488,7 +489,7 @@ fn create_comment_request(
     }
     let mut page = CommentPage::default();
     let mut status = String::new();
-    if let Ok(root) = serde_json::from_slice::<Value>(&res.body)
+    if let Ok(root) = parse_yt_json(&res.body, false)
         && root.is_object()
     {
         parse_comments(&root, &mut page);

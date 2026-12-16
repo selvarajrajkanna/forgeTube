@@ -40,10 +40,11 @@ pub fn set_ca_pem(pem: &[u8]) {
 }
 
 fn build_configs() -> Result<TlsConfigs, String> {
+    // Take ownership of the buffered PEM so the ~230 KiB heap copy is freed once RootCertStore is built.
     let pem = CA_PEM_STORE
         .lock()
         .ok()
-        .and_then(|g| g.clone())
+        .and_then(|mut g| g.take())
         .unwrap_or_default();
 
     let mut roots = RootCertStore::empty();
