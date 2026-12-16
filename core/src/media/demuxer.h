@@ -266,64 +266,8 @@ public:
     const std::string& error() const { return error_; }
 
 protected:
-    explicit Demuxer(ReadFn read = {}, uint64_t offset = 0) : read_(std::move(read)), offset_(offset) {}
+    Demuxer() = default;
 
-    // Buffered small-header reads via a 256B cache-aligned lookahead, with zero-copy bypass for >= 256B payloads.
-    size_t read_bytes(void* dst, size_t n) {
-        if (n == 0) return 0;
-        const size_t avail = la_len_ - la_pos_;
-        if (n <= avail) {
-            std::memcpy(dst, lookahead_ + la_pos_, n);
-            la_pos_ += n;
-            offset_ += n;
-            return n;
-        }
-        auto* out = static_cast<uint8_t*>(dst);
-        if (avail > 0) {
-            std::memcpy(out, lookahead_ + la_pos_, avail);
-            la_pos_ = la_len_ = 0;
-            offset_ += avail;
-        }
-        const size_t rem = n - avail;
-        if (rem >= sizeof(lookahead_)) {
-            const size_t got = read_(out + avail, rem);
-            offset_ += got;
-            return avail + got;
-        }
-        la_len_ = read_(lookahead_, sizeof(lookahead_));
-        const size_t take = std::min(rem, la_len_);
-        if (take > 0) std::memcpy(out + avail, lookahead_, take);
-        la_pos_ = take;
-        offset_ += take;
-        return avail + take;
-    }
-
-    bool skip_bytes(uint64_t n) {
-        const uint64_t avail = la_len_ - la_pos_;
-        if (n <= avail) {
-            la_pos_ += static_cast<size_t>(n);
-            offset_ += n;
-            return true;
-        }
-        n -= avail;
-        offset_ += avail;
-        la_pos_ = la_len_ = 0;
-        uint8_t tmp[16 * 1024];
-        while (n > 0) {
-            const size_t want = static_cast<size_t>(std::min<uint64_t>(n, sizeof(tmp)));
-            const size_t got = read_(tmp, want);
-            offset_ += got;
-            if (got != want) return false;
-            n -= got;
-        }
-        return true;
-    }
-
-    ReadFn read_;
-    uint64_t offset_ = 0;
-    alignas(64) uint8_t lookahead_[256]{};
-    size_t la_pos_ = 0;
-    size_t la_len_ = 0;
     TrackInfo track_;
     std::string error_;
     std::vector<Segment> segments_;

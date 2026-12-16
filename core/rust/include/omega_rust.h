@@ -33,6 +33,7 @@ typedef struct OmegaRustRangeReader OmegaRustRangeReader;
 typedef struct OmegaRustLiveReader OmegaRustLiveReader;
 typedef struct OmegaRustWatchReporter OmegaRustWatchReporter;
 typedef struct OmegaRustYtClient OmegaRustYtClient;
+typedef struct OmegaRustDemuxer OmegaRustDemuxer;
 
 typedef void (*OmegaRustLogFn)(const char* msg);
 typedef void (*OmegaRustProfUsFn)(const char* metric, int64_t us);
@@ -526,6 +527,76 @@ bool omega_rust_yt_account_info(const char* access_token, size_t access_token_le
 bool omega_rust_yt_suggest(const char* query, size_t query_len, const OmegaRustCancel* cancel,
                            OmegaRustStrSinkFn str_sink, void* ctx,
                            OmegaRustStrSinkFn err_sink, void* err_ctx);
+
+// Media demuxers (fMP4 + WebM).
+typedef struct OmegaRustTrackInfo {
+    int32_t container;
+    int32_t codec;
+    uint64_t track_number;
+    uint32_t timescale;
+    int64_t media_time;
+    const uint8_t* codec_data;
+    size_t codec_data_len;
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    uint32_t sample_rate;
+    uint32_t default_duration;
+    uint32_t default_size;
+    uint32_t default_flags;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    bool has_color;
+    bool has_hdr;
+    uint16_t color_primaries;
+    uint16_t transfer_characteristics;
+    uint16_t matrix_coefficients;
+    uint8_t color_range;
+    uint32_t bits_per_channel;
+    uint8_t chroma_siting_horz;
+    uint8_t chroma_siting_vert;
+    bool has_mdcv;
+    uint16_t display_primaries_x[3];
+    uint16_t display_primaries_y[3];
+    uint16_t white_point_x;
+    uint16_t white_point_y;
+    uint32_t max_luminance;
+    uint32_t min_luminance;
+    bool has_clli;
+    uint16_t max_cll;
+    uint16_t max_fall;
+} OmegaRustTrackInfo;
+
+typedef struct OmegaRustSegment {
+    uint64_t offset;
+    int64_t start_ms;
+    uint64_t start_dts;
+} OmegaRustSegment;
+
+typedef struct OmegaRustSampleSink {
+    void* ctx;
+    bool (*has_batch_cb)(void* ctx);
+    uint8_t* (*alloc_sample)(void* ctx, size_t len);
+    void (*commit_sample)(void* ctx, int64_t pts_ms, int64_t duration_ms, bool key);
+    void (*set_duration)(void* ctx, size_t rel_idx, int64_t duration_ms);
+    bool (*flush_batch)(void* ctx, size_t count);
+    void (*rollback)(void* ctx);
+} OmegaRustSampleSink;
+
+typedef size_t (*OmegaRustReadRawFn)(void* ctx, uint8_t* dst, size_t n);
+
+OmegaRustDemuxer* omega_rust_demuxer_open(void* read_ctx, OmegaRustReadRawFn read_fn);
+OmegaRustDemuxer* omega_rust_demuxer_resume(void* read_ctx, OmegaRustReadRawFn read_fn,
+                                            const OmegaRustTrackInfo* track,
+                                            const OmegaRustSegment* segment);
+bool omega_rust_demuxer_read_header(OmegaRustDemuxer* demuxer);
+bool omega_rust_demuxer_read_fragment(OmegaRustDemuxer* demuxer, const OmegaRustSampleSink* sink);
+void omega_rust_demuxer_track(const OmegaRustDemuxer* demuxer,
+                              void (*sink)(void*, const OmegaRustTrackInfo*), void* ctx);
+void omega_rust_demuxer_segments(const OmegaRustDemuxer* demuxer,
+                                 void (*sink)(void*, const OmegaRustSegment*), void* ctx);
+void omega_rust_demuxer_error(const OmegaRustDemuxer* demuxer, OmegaRustStrSinkFn sink, void* ctx);
+void omega_rust_demuxer_free(OmegaRustDemuxer* demuxer);
 
 #ifdef __cplusplus
 }

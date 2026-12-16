@@ -4,6 +4,7 @@ pub mod auth;
 pub mod fetch;
 pub mod http_parse;
 pub mod innertube;
+pub mod media;
 pub mod net_core;
 pub mod remote_config;
 pub mod sponsorblock;
@@ -46,11 +47,11 @@ pub struct FfiStreamHooks {
 }
 
 #[derive(Clone, Copy)]
-struct SendPtr(*mut c_void);
+pub(crate) struct SendPtr(pub(crate) *mut c_void);
 
 impl SendPtr {
     #[inline]
-    const fn as_ptr(self) -> *mut c_void {
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
         self.0
     }
 }
