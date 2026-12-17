@@ -283,8 +283,12 @@ namespace ForgeTube.Ui
         // Lightweight action HUD (play/pause, -10s/+10s, long-press seek) + storyboard preview.
         private View actionHud;
         private TextLabel actionHudLabel;
+        private View hudTrack, hudFill;
         private DateTime actionHudUntil;
         private bool actionHudShown;
+        private bool hudTrackShown;
+        private int lastHudFillW = -1;
+        private const int HudTrackW = 1320, HudTrackX = (1920 - HudTrackW) / 2, HudTrackY = 1016, HudTrackH = 5;
         private View sbBox, sbFrame;
         private ImageView sbImage;
         private TextLabel sbTime;
@@ -662,21 +666,41 @@ namespace ForgeTube.Ui
             actionHudLabel.PositionUsesPivotPoint = true;
             actionHud.Add(actionHudLabel);
             Root.Add(actionHud);
+
+            hudTrack = Widgets.Rounded(new Color(1f, 1f, 1f, 0.25f), HudTrackW, HudTrackH, HudTrackH / 2f);
+            hudTrack.Position = new Position(HudTrackX, HudTrackY);
+            hudTrack.Opacity = 0f;
+            hudTrack.Hide();
+            hudFill = Widgets.Rounded(Theme.Accent, 0, HudTrackH, HudTrackH / 2f);
+            hudTrack.Add(hudFill);
+            Root.Add(hudTrack);
         }
 
-        private void ShowActionHud(string text, int durationMs = 1100)
+        private void ShowActionHud(string text, int durationMs = 1100, long? progressMs = null)
         {
             EnsureActionHud();
             actionHudLabel.Text = "   " + text + "   ";
             float w = Math.Max(180f, Math.Min(680f, text.Length * (Theme.BodySize + 2) * 0.62f + 64f));
             actionHud.SizeWidth = w;
             actionHudUntil = DateTime.Now.AddMilliseconds(durationMs);
-            if (!actionHudShown)
+
+            bool showBar = !live && stats.DurationMs > 0;
+            if (showBar)
             {
-                actionHudShown = true;
+                long pos = progressMs ?? (pendingSeekMs >= 0 ? pendingSeekMs : seekingTargetMs >= 0 ? seekingTargetMs : stats.PositionMs);
+                double frac = Math.Max(0, Math.Min(1, (double)pos / stats.DurationMs));
+                int fillW = (int)Math.Round(HudTrackW * frac);
+                if (fillW != lastHudFillW)
+                {
+                    lastHudFillW = fillW;
+                    hudFill.SizeWidth = fillW;
+                }
+            }
+
+            if (!actionHudShown || showBar != hudTrackShown)
+            {
                 float targetOpacity = hdrUiMode ? 0.82f : 1.0f;
-                actionHud.Show();
-                actionHud.RaiseToTop();
+                float barOpacity = hdrUiMode ? 0.78f : 0.90f;
                 if (actionHudAnim == null)
                 {
                     actionHudAnim = new Animation(140);
@@ -686,7 +710,26 @@ namespace ForgeTube.Ui
                     actionHudAnim.Stop();
                     actionHudAnim.Clear();
                 }
-                actionHudAnim.AnimateTo(actionHud, "Opacity", targetOpacity, Widgets.EaseOut);
+                if (!actionHudShown)
+                {
+                    actionHudShown = true;
+                    actionHud.Show();
+                    actionHud.RaiseToTop();
+                    actionHudAnim.AnimateTo(actionHud, "Opacity", targetOpacity, Widgets.EaseOut);
+                }
+                if (showBar && !hudTrackShown)
+                {
+                    hudTrackShown = true;
+                    hudTrack.Show();
+                    hudTrack.RaiseToTop();
+                    actionHudAnim.AnimateTo(hudTrack, "Opacity", barOpacity, Widgets.EaseOut);
+                }
+                else if (!showBar && hudTrackShown)
+                {
+                    hudTrackShown = false;
+                    hudTrack.Opacity = 0f;
+                    hudTrack.Hide();
+                }
                 actionHudAnim.Play();
                 UpdateIdleTickRate();
             }
@@ -694,14 +737,23 @@ namespace ForgeTube.Ui
 
         private void HideActionHud()
         {
-            if (!actionHudShown || actionHud == null)
+            if (!actionHudShown && !hudTrackShown)
             {
                 return;
             }
             actionHudShown = false;
+            hudTrackShown = false;
             actionHudAnim?.Stop();
-            actionHud.Opacity = 0f;
-            actionHud.Hide();
+            if (actionHud != null)
+            {
+                actionHud.Opacity = 0f;
+                actionHud.Hide();
+            }
+            if (hudTrack != null)
+            {
+                hudTrack.Opacity = 0f;
+                hudTrack.Hide();
+            }
         }
 
         private const int SbW = 256, SbH = 144;
@@ -763,7 +815,9 @@ namespace ForgeTube.Ui
             }
             else
             {
-                x = (1920 - (SbW + 8)) / 2f;
+                double frac = Math.Max(0, Math.Min(1, (double)targetMs / stats.DurationMs));
+                float px = HudTrackX + (float)(HudTrackW * frac);
+                x = Math.Max(HudTrackX, Math.Min(HudTrackX + HudTrackW - (SbW + 8), px - (SbW + 8) / 2f));
                 y = 996 - 56 - (SbH + 40) - 18;
             }
             sbBox.Position = new Position(x, y);
@@ -3043,6 +3097,7 @@ namespace ForgeTube.Ui
 
         private void ShowChrome(Focus target)
         {
+            HideActionHud();
             if (!chrome.Visibility)
             {
                 chromeFade = Widgets.FadeIn(chrome, chromeFade, 160);
@@ -4098,7 +4153,7 @@ namespace ForgeTube.Ui
                 string hudText = direction < 0
                     ? $"{arrows}{sign}{absDelta}{speedTag}  ·  {Format(pendingSeekMs)}"
                     : $"{sign}{absDelta}{speedTag}{arrows}  ·  {Format(pendingSeekMs)}";
-                ShowActionHud(hudText, 900);
+                ShowActionHud(hudText, 900, pendingSeekMs);
             }
             UpdateStoryboardPreview(pendingSeekMs);
         }
