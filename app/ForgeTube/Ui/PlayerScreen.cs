@@ -1265,11 +1265,17 @@ namespace ForgeTube.Ui
 
         private async Task ToggleSubscribe(Chip c)
         {
+            string channelId = details.ChannelId.Length > 0 ? details.ChannelId : (info.ChannelId ?? "");
+            if (channelId.Length == 0)
+            {
+                Toast(T("Channel unavailable"));
+                return;
+            }
             socialBusy = true;
             bool subscribe = !c.Active;
             c.Active = subscribe;   // optimistic
             UpdateSocial();
-            string error = await YouTube.Subscribe(details.ChannelId, subscribe, Scope);
+            string error = await YouTube.Subscribe(channelId, subscribe, Scope);
             socialBusy = false;
             if (closing)
             {
@@ -1282,6 +1288,7 @@ namespace ForgeTube.Ui
                 Toast(T("Subscription failed"));
                 return;
             }
+            details.ChannelId = channelId;
             details.Subscribed = subscribe ? 1 : 0;
             App.Home.InvalidateRows();
             Toast(subscribe ? T("Subscription added") : T("Subscription removed"));

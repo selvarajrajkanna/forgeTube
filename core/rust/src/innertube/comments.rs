@@ -458,6 +458,9 @@ pub fn set_subscribed(
     access_token: &str,
     cancel: Option<&CancelHandle>,
 ) -> Result<(), String> {
+    if channel_id.is_empty() {
+        return Err("subscription: missing channelId".to_owned());
+    }
     let endpoint = if subscribe {
         "subscription/subscribe"
     } else {
@@ -470,7 +473,28 @@ pub fn set_subscribed(
         );
     });
     if !res_ok(&res) {
-        return Err(http_error(endpoint, &res));
+        let err = http_error(endpoint, &res);
+        log_err_preview(&err, &res.body, 300);
+        return Err(err);
+    }
+    if let Ok(root) = parse_yt_json(&res.body, false) {
+        if let Some(err_obj) = yobj(&root, "error") {
+            let msg = ystr(err_obj, "message");
+            let err = if msg.is_empty() {
+                format!("{endpoint}: api error")
+            } else {
+                format!("{endpoint}: {msg}")
+            };
+            log_err_preview(&err, &res.body, 300);
+            return Err(err);
+        }
+        if let Some(ar) = yobj(&root, "actionResult")
+            && ystr_opt(ar, "status") == "STATUS_FAILED"
+        {
+            let err = format!("{endpoint}: STATUS_FAILED");
+            log_err_preview(&err, &res.body, 300);
+            return Err(err);
+        }
     }
     Ok(())
 }

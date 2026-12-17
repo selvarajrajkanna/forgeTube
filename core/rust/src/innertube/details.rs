@@ -9,8 +9,8 @@ use crate::remote_config;
 use super::{
     CaptionCue, ChannelBadge, Chapter, MAX_BODY_BYTES, VideoDetails, YtClient, client_def,
     client_headers, dump_body, ensure_visitor, fetch_watch_next_cached_async, http_error,
-    is_ignored_branch, parse_yt_json, post_as_account_async, res_ok, trimmed, yarr, ybool, yfind,
-    yint, yobj, ystr, ystr_opt, ysv, ytext, ythumb,
+    is_ignored_branch, parse_yt_json, post_as_account, post_as_account_async, res_ok, trimmed,
+    yarr, yfind, yint, yobj, ystr, ystr_opt, ysv, ytext, ythumb,
 };
 
 pub(crate) fn continuation_token(node: &Value) -> String {
@@ -316,23 +316,106 @@ fn collect_stack_avatars(owner: &Value) -> Vec<String> {
     out
 }
 
-fn extract_channel_subscribers(item: &Value) -> String {
-    let raw = trimmed(&ytext(yobj(item, "subtitle")));
+fn text_value(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return trimmed(s);
+    }
+    trimmed(&ytext(Some(v)))
+}
+
+fn extract_sub_from_text(raw: &str) -> String {
+    let raw = trimmed(raw);
     if raw.is_empty() {
         return String::new();
     }
-    if raw.contains('\u{2022}') || raw.contains('\u{00B7}') {
-        for part in raw.split(['\u{2022}', '\u{00B7}']) {
-            let p = trimmed(part);
-            if !p.is_empty() && !p.starts_with('@') {
-                return p;
+    let mut fallback = String::new();
+    for part in raw.split(['\u{2022}', '\u{00B7}', '\n']) {
+        let p = trimmed(part);
+        if p.is_empty() || p.starts_with('@') {
+            continue;
+        }
+        if p.bytes().any(|b| b.is_ascii_digit()) {
+            return p;
+        }
+        if fallback.is_empty() {
+            fallback = p;
+        }
+    }
+    fallback
+}
+
+fn extract_channel_subscribers(item: &Value) -> String {
+    if let Some(sub) = item.as_object().and_then(|o| o.get("subtitle")) {
+        let s = extract_sub_from_text(&text_value(sub));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    if let Some(subs) = yarr(item, "subtitles") {
+        for entry in subs {
+            let s = extract_sub_from_text(&text_value(entry));
+            if !s.is_empty() {
+                return s;
             }
         }
     }
-    if raw.starts_with('@') {
-        return String::new();
+    if let Some(sct) = item.as_object().and_then(|o| o.get("subscriberCountText")) {
+        let s = extract_sub_from_text(&text_value(sct));
+        if !s.is_empty() {
+            return s;
+        }
     }
-    raw
+    if let Some(meta) = yobj(item, "metadata")
+        && let Some(parts) = yfind(meta, "metadataParts").and_then(Value::as_array)
+    {
+        for part in parts {
+            let text = part
+                .as_object()
+                .and_then(|o| o.get("text"))
+                .map_or_else(String::new, text_value);
+            let s = extract_sub_from_text(&text);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_channel_header_subscribers(root: &Value) -> (String, String) {
+    let mut subscribers = String::new();
+    let mut avatar = String::new();
+    if let Some(meta) = yfind(root, "channelMetadataRenderer") {
+        avatar = normalize_url(ythumb(yobj(meta, "avatar")));
+    }
+    if let Some(page) = yfind(root, "pageHeaderViewModel")
+        && let Some(rows) = yfind(page, "metadataRows").and_then(Value::as_array)
+    {
+        'rows: for row in rows {
+            if let Some(parts) = yarr(row, "metadataParts") {
+                for part in parts {
+                    let t = part
+                        .as_object()
+                        .and_then(|o| o.get("text"))
+                        .map_or_else(String::new, text_value);
+                    let lower = t.to_ascii_lowercase();
+                    if lower.contains("subscriber") || lower.contains("abonn") {
+                        subscribers = t;
+                        break 'rows;
+                    }
+                }
+            }
+        }
+    }
+    if subscribers.is_empty()
+        && let Some(c4) = yfind(root, "c4TabbedHeaderRenderer")
+    {
+        subscribers = trimmed(&ytext(yobj(c4, "subscriberCountText")));
+        if avatar.is_empty() {
+            avatar = normalize_url(ythumb(yobj(c4, "avatar")));
+        }
+    }
+    (subscribers, avatar)
 }
 
 fn push_unique_channel(out: &mut Vec<ChannelBadge>, badge: ChannelBadge) {
@@ -464,11 +547,13 @@ fn parse_owner_details(root: &Value, out: &mut VideoDetails) {
         out.channel_id = ystr(sub, "channelId");
     }
     out.channel_avatar = normalize_url(std::mem::take(&mut out.channel_avatar));
-    if let Some(first) = out.channels.first_mut()
-        && first.avatar.is_empty()
-        && !out.channel_avatar.is_empty()
-    {
-        first.avatar.clone_from(&out.channel_avatar);
+    if let Some(first) = out.channels.first_mut() {
+        if first.avatar.is_empty() && !out.channel_avatar.is_empty() {
+            first.avatar.clone_from(&out.channel_avatar);
+        }
+        if first.subscribers.is_empty() && !out.subscribers.is_empty() {
+            first.subscribers.clone_from(&out.subscribers);
+        }
     }
     if out.channels.is_empty() && (!out.channel_id.is_empty() || !out.channel.is_empty()) {
         out.channels.push(ChannelBadge {
@@ -507,6 +592,196 @@ fn parse_like_count(root: &Value) -> String {
     like_count
 }
 
+fn find_subscription_entity(
+    node: &Value,
+    target_key: &str,
+    expected_channel_id: &str,
+    best: &mut Option<(u8, bool)>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(sse) = yobj(node, "subscriptionStateEntity")
+                && let Some(subscribed) = sse.get("subscribed").and_then(Value::as_bool)
+            {
+                let key = ystr_opt(sse, "key");
+                let score = if !target_key.is_empty() && key == target_key {
+                    3
+                } else if !expected_channel_id.is_empty() && key.contains(expected_channel_id) {
+                    2
+                } else {
+                    1
+                };
+                if best.is_none_or(|(b, _)| score > b) {
+                    *best = Some((score, subscribed));
+                }
+            }
+            for (k, v) in map {
+                if is_ignored_branch(k) {
+                    continue;
+                }
+                find_subscription_entity(v, target_key, expected_channel_id, best);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                find_subscription_entity(v, target_key, expected_channel_id, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_subscribe_toggle(
+    node: &Value,
+    expected_channel_id: &str,
+    best: &mut Option<(u8, bool, String)>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(tbr) = yobj(node, "toggleButtonRenderer")
+                && let Some(toggled) = tbr.get("isToggled").and_then(Value::as_bool)
+            {
+                let sub_ep =
+                    yobj(tbr, "defaultServiceEndpoint").and_then(|e| yobj(e, "subscribeEndpoint"));
+                let unsub_ep = yobj(tbr, "toggledServiceEndpoint")
+                    .and_then(|e| yobj(e, "unsubscribeEndpoint"));
+                if sub_ep.is_some() || unsub_ep.is_some() {
+                    let cid = sub_ep
+                        .or(unsub_ep)
+                        .and_then(|ep| yarr(ep, "channelIds"))
+                        .and_then(|ids| ids.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let score = if !expected_channel_id.is_empty() && cid == expected_channel_id {
+                        2
+                    } else {
+                        u8::from(cid.is_empty() || expected_channel_id.is_empty())
+                    };
+                    if score > 0 && best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                        *best = Some((score, toggled, cid));
+                    }
+                }
+            }
+            for (k, v) in map {
+                if is_ignored_branch(k) || k == "secondaryResults" || k == "pivot" {
+                    continue;
+                }
+                find_subscribe_toggle(v, expected_channel_id, best);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                find_subscribe_toggle(v, expected_channel_id, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_tv_subscription_state(
+    root: &Value,
+    expected_channel_id: &str,
+) -> (i32, String) {
+    let mut found_channel_id = String::new();
+    let mut state_key = String::new();
+
+    if let Some(sub) = yfind(root, "subscribeButtonRenderer").filter(|s| s.is_object()) {
+        found_channel_id = ystr(sub, "channelId");
+        if let Some(b) = sub.get("subscribed").and_then(Value::as_bool)
+            && (expected_channel_id.is_empty()
+                || found_channel_id.is_empty()
+                || found_channel_id == expected_channel_id)
+        {
+            return (i32::from(b), found_channel_id);
+        }
+    }
+
+    if let Some(vm) = yfind(root, "subscribeButtonViewModel").filter(|s| s.is_object()) {
+        let vm_cid = ystr(vm, "channelId");
+        if found_channel_id.is_empty() {
+            found_channel_id = vm_cid;
+        }
+        state_key = ystr(vm, "subscribeStateEntityKey");
+    }
+
+    let mut entity_best = None;
+    find_subscription_entity(root, &state_key, expected_channel_id, &mut entity_best);
+    if let Some((_, subscribed)) = entity_best {
+        return (i32::from(subscribed), found_channel_id);
+    }
+
+    let mut toggle_best = None;
+    find_subscribe_toggle(root, expected_channel_id, &mut toggle_best);
+    if let Some((_, toggled, cid)) = toggle_best {
+        if found_channel_id.is_empty() {
+            found_channel_id = cid;
+        }
+        return (i32::from(toggled), found_channel_id);
+    }
+
+    (-1, found_channel_id)
+}
+
+fn fill_missing_channel_subscribers(
+    def: &super::ClientDef,
+    headers: &[(String, String)],
+    channels: &mut [ChannelBadge],
+    cancel: Option<&CancelHandle>,
+) {
+    if channels.len() < 2
+        || !channels
+            .iter()
+            .any(|c| !c.id.is_empty() && c.subscribers.is_empty())
+    {
+        return;
+    }
+    let missing: Vec<(usize, Vec<u8>)> = channels
+        .iter()
+        .enumerate()
+        .take(10)
+        .filter(|(_, c)| !c.id.is_empty() && c.subscribers.is_empty())
+        .map(|(idx, c)| (idx, dump_body(def, &[("browseId", &c.id)])))
+        .collect();
+    let fetched: Vec<(usize, FetchResponse)> = runtime().block_on(async {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, req_body) in missing {
+            let hdrs = headers.to_vec();
+            let cancel_tok = cancel.cloned();
+            set.spawn(async move {
+                let r = fetch_async(
+                    "POST",
+                    "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                    &hdrs,
+                    &req_body,
+                    MAX_BODY_BYTES,
+                    cancel_tok.as_ref(),
+                )
+                .await;
+                (idx, r)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(Ok(item)) = set.join_next().await {
+            results.push(item);
+        }
+        results
+    });
+    for (idx, ch_res) in fetched {
+        if res_ok(&ch_res)
+            && let Ok(ch_root) = parse_yt_json(&ch_res.body, false)
+        {
+            let (subs, avatar) = parse_channel_header_subscribers(&ch_root);
+            if !subs.is_empty() {
+                channels[idx].subscribers = subs;
+            }
+            if channels[idx].avatar.is_empty() && !avatar.is_empty() {
+                channels[idx].avatar = avatar;
+            }
+        }
+    }
+}
+
 impl YtClient {
     pub fn details(
         &self,
@@ -519,32 +794,30 @@ impl YtClient {
         let headers = client_headers(&def, &visitor);
         let body = dump_body(&def, &[("videoId", video_id)]);
 
-        let (res, tv): (Arc<FetchResponse>, Option<Arc<FetchResponse>>) =
-            runtime().block_on(async {
-                let web_key = format!("web:{video_id}");
-                let web_fut = fetch_watch_next_cached_async(&web_key, cancel, || async {
-                    fetch_async(
-                        "POST",
-                        "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                        &headers,
-                        &body,
-                        MAX_BODY_BYTES,
-                        None,
-                    )
-                    .await
-                });
-                if access_token.is_empty() {
-                    (web_fut.await, None)
-                } else {
-                    let tv_key = format!("tv:{video_id}:{access_token}");
-                    let tv_fut = fetch_watch_next_cached_async(&tv_key, cancel, || async {
-                        post_as_account_async("next", &[("videoId", video_id)], access_token, None)
-                            .await
-                    });
-                    let (w, t) = tokio::join!(web_fut, tv_fut);
-                    (w, Some(t))
-                }
+        let (res, tv): (Arc<FetchResponse>, Option<FetchResponse>) = runtime().block_on(async {
+            let web_key = format!("web:{video_id}");
+            let web_fut = fetch_watch_next_cached_async(&web_key, cancel, || async {
+                fetch_async(
+                    "POST",
+                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                    &headers,
+                    &body,
+                    MAX_BODY_BYTES,
+                    None,
+                )
+                .await
             });
+            if access_token.is_empty() {
+                (web_fut.await, None)
+            } else {
+                // Always fetch signed-in account state fresh (never from WatchNextCache) so the
+                // subscribe button reflects the live subscription status.
+                let tv_fields = [("videoId", video_id)];
+                let tv_fut = post_as_account_async("next", &tv_fields, access_token, cancel);
+                let (w, t) = tokio::join!(web_fut, tv_fut);
+                (w, Some(t))
+            }
+        });
 
         if !res_ok(&res) {
             return Err(http_error("next", &res));
@@ -562,32 +835,47 @@ impl YtClient {
         out.chapters = extract_chapters(&root);
         drop(root);
 
+        // For multi-channel videos where YouTube's dialog omitted per-channel subscriber counts,
+        // resolve the missing channel headers concurrently so the picker shows every channel's sub count.
+        fill_missing_channel_subscribers(&def, &headers, &mut out.channels, cancel);
+
         if !access_token.is_empty() {
             if let Some(tv_res) = tv.as_ref()
                 && res_ok(tv_res)
                 && let Ok(t) = parse_yt_json(&tv_res.body, false)
                 && t.is_object()
             {
-                if let Some(sub) = yfind(&t, "subscribeButtonRenderer").filter(|s| s.is_object()) {
-                    if sub.get("subscribed").is_some() {
-                        out.subscribed = i32::from(ybool(sub, "subscribed", false));
-                    }
-                    if out.channel_id.is_empty() {
-                        out.channel_id = ystr(sub, "channelId");
-                    }
+                let (sub_state, tv_cid) = parse_tv_subscription_state(&t, &out.channel_id);
+                if sub_state >= 0 {
+                    out.subscribed = sub_state;
                 }
-                if out.subscribed < 0
-                    && let Some(sse) =
-                        yfind(&t, "subscriptionStateEntity").filter(|s| s.is_object())
-                    && sse.get("subscribed").is_some()
-                {
-                    out.subscribed = i32::from(ybool(sse, "subscribed", false));
+                if out.channel_id.is_empty() && !tv_cid.is_empty() {
+                    out.channel_id = tv_cid;
                 }
             } else {
                 let diag = tv
                     .as_ref()
                     .map_or_else(|| "failed".to_owned(), |r| http_error("tv next", r));
                 log_msg(&format!("yt: details {video_id}: account state {diag}"));
+            }
+            // If TV /next did not include subscription state for this channel (e.g. some layouts or
+            // collaborated videos), fall back to a fresh signed-in TV /browse on the channel.
+            if out.subscribed < 0 && !out.channel_id.is_empty() {
+                let br = post_as_account(
+                    "browse",
+                    &[("browseId", &out.channel_id)],
+                    access_token,
+                    cancel,
+                );
+                if res_ok(&br)
+                    && let Ok(b) = parse_yt_json(&br.body, false)
+                    && b.is_object()
+                {
+                    let (sub_state, _) = parse_tv_subscription_state(&b, &out.channel_id);
+                    if sub_state >= 0 {
+                        out.subscribed = sub_state;
+                    }
+                }
             }
         }
         Ok(out)
@@ -889,5 +1177,95 @@ mod tests {
         assert_eq!(d2.channels[0].avatar, "https://img/1.jpg");
         assert_eq!(d2.channels[1].id, "UC_2");
         assert_eq!(d2.channels[1].avatar, "https://img/2.jpg");
+    }
+
+    #[test]
+    fn parse_tv_subscription_state_handles_renderer_viewmodel_and_toggle() {
+        let renderer_doc = json!({
+            "subscribeButtonRenderer": {
+                "channelId": "UC_MAIN",
+                "subscribed": true
+            }
+        });
+        assert_eq!(
+            parse_tv_subscription_state(&renderer_doc, "UC_MAIN"),
+            (1, "UC_MAIN".to_owned())
+        );
+
+        let viewmodel_doc = json!({
+            "subscribeButtonViewModel": {
+                "channelId": "UC_VM",
+                "subscribeStateEntityKey": "E_TARGET"
+            },
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": [
+                        { "payload": { "subscriptionStateEntity": { "key": "E_OTHER", "subscribed": false } } },
+                        { "payload": { "subscriptionStateEntity": { "key": "E_TARGET", "subscribed": true } } }
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            parse_tv_subscription_state(&viewmodel_doc, "UC_VM"),
+            (1, "UC_VM".to_owned())
+        );
+
+        let toggle_doc = json!({
+            "contents": {
+                "toggleButtonRenderer": {
+                    "isToggled": false,
+                    "defaultServiceEndpoint": {
+                        "subscribeEndpoint": { "channelIds": ["UC_TOG"] }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_tv_subscription_state(&toggle_doc, "UC_TOG"),
+            (0, "UC_TOG".to_owned())
+        );
+    }
+
+    #[test]
+    fn extract_channel_subscribers_handles_subtitles_array_and_header_fallback() {
+        let item_arr = json!({
+            "subtitles": [
+                { "content": "@handle" },
+                { "content": "3.4M subscribers" }
+            ]
+        });
+        assert_eq!(extract_channel_subscribers(&item_arr), "3.4M subscribers");
+
+        let item_str = json!({ "subtitle": "520K subscribers" });
+        assert_eq!(extract_channel_subscribers(&item_str), "520K subscribers");
+
+        let header = json!({
+            "channelMetadataRenderer": {
+                "avatar": { "thumbnails": [{ "url": "//yt3.ggpht.com/ch.jpg" }] }
+            },
+            "pageHeaderViewModel": {
+                "metadata": {
+                    "contentMetadataViewModel": {
+                        "metadataRows": [
+                            { "metadataParts": [{ "text": { "content": "@acme" } }] },
+                            {
+                                "metadataParts": [
+                                    { "text": { "content": "4.2M subscribers" } },
+                                    { "text": { "content": "120 videos" } }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_channel_header_subscribers(&header),
+            (
+                "4.2M subscribers".to_owned(),
+                "https://yt3.ggpht.com/ch.jpg".to_owned()
+            )
+        );
     }
 }

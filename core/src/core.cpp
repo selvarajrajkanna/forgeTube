@@ -1058,7 +1058,7 @@ char* omega_yt_details(const char* video_id) {
     md.add_str(r, "subscribers", d.subscribers);
     md.add_str(r, "date", d.date);
     md.add_str(r, "likeCount", d.like_count);
-    md.add_bool(r, "subscribed", d.subscribed);
+    md.add_int(r, "subscribed", d.subscribed);
     yyjson_mut_val* chapters = md.arr();
     for (const auto& c : d.chapters) {
         yyjson_mut_val* co = md.obj();
