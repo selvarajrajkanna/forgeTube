@@ -739,7 +739,7 @@ namespace ForgeTube.Ui
         {
             if (storyboard == null || live || stats.DurationMs <= 0)
             {
-                sbBox?.Hide();
+                HideStoryboardPreview();
                 return;
             }
             EnsureStoryboardUi();
@@ -3986,6 +3986,11 @@ namespace ForgeTube.Ui
 
         private void BeginSeekKey(int direction)
         {
+            if (live || ended || stats.DurationMs <= 0)
+            {
+                SeekBy(direction);
+                return;
+            }
             if (heldSeekDir != direction)
             {
                 StopHoldSeek();
