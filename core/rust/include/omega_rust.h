@@ -338,6 +338,8 @@ typedef struct OmegaRustFeedItem {
     size_t title_len;
     const char* channel;
     size_t channel_len;
+    const char* channel_avatar;
+    size_t channel_avatar_len;
     const char* duration;
     size_t duration_len;
     const char* views;

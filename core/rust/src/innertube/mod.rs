@@ -82,6 +82,7 @@ pub struct FeedItem {
     pub video_id: String,
     pub title: String,
     pub channel: String,
+    pub channel_avatar: String,
     pub duration: String,
     pub views: String,
     pub published: String,

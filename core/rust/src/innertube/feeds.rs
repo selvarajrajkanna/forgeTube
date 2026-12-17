@@ -29,6 +29,94 @@ fn playlist_kind(playlist_id: &str) -> String {
     }
 }
 
+fn normalize_avatar_url(mut url: String) -> String {
+    if url.starts_with("//") {
+        url.insert_str(0, "https:");
+    }
+    url
+}
+
+fn extract_feed_channel_avatar(node: &Value) -> String {
+    if let Some(t) = yobj(node, "channelThumbnailSupportedRenderers")
+        .and_then(|r| yobj(r, "channelThumbnailWithLinkRenderer"))
+        .and_then(|r| yobj(r, "thumbnail"))
+    {
+        let u = ythumb(Some(t));
+        if !u.is_empty() {
+            return normalize_avatar_url(u);
+        }
+    }
+    if let Some(t) = yobj(node, "channelThumbnail") {
+        let u = ythumb(Some(t));
+        if !u.is_empty() {
+            return normalize_avatar_url(u);
+        }
+    }
+    if let Some(av) = yfind(node, "avatarViewModel")
+        && let Some(last) = yobj(av, "image")
+            .and_then(|img| yarr(img, "sources"))
+            .and_then(|s| s.last())
+    {
+        let u = ystr(last, "url");
+        if !u.is_empty() {
+            return normalize_avatar_url(u);
+        }
+    }
+    if let Some(av) = yfind(node, "avatar") {
+        let u = ythumb(Some(av));
+        if !u.is_empty() {
+            return normalize_avatar_url(u);
+        }
+    }
+    String::new()
+}
+
+fn push_meta_parts(text: &str, parts: &mut Vec<String>) {
+    for seg in text.split(['\u{2022}', '\u{00B7}']) {
+        let clean = trimmed(seg);
+        if !clean.is_empty() {
+            parts.push(clean);
+        }
+    }
+}
+
+fn is_relative_time_unit(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "second"
+            | "seconds"
+            | "minute"
+            | "minutes"
+            | "hour"
+            | "hours"
+            | "day"
+            | "days"
+            | "week"
+            | "weeks"
+            | "month"
+            | "months"
+            | "year"
+            | "years"
+    )
+}
+
+fn extract_relative_date(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for win in words.windows(3) {
+        let num = win[0];
+        let unit = win[1];
+        let tail = win[2].trim_end_matches([',', '.', ';', ')']);
+        if !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && is_relative_time_unit(unit)
+            && tail.eq_ignore_ascii_case("ago")
+        {
+            return format!("{num} {unit} ago");
+        }
+    }
+    String::new()
+}
+
 fn parse_video_renderer(v: &Value, out: &mut Feed) {
     if !v.is_object() {
         return;
@@ -41,6 +129,7 @@ fn parse_video_renderer(v: &Value, out: &mut Feed) {
     item.title = ytext(yobj(v, "title"));
     let owner = yobj(v, "ownerText").or_else(|| yobj(v, "longBylineText"));
     item.channel = ytext(owner);
+    item.channel_avatar = extract_feed_channel_avatar(v);
     item.duration = ytext(yobj(v, "lengthText"));
     let views_obj = yobj(v, "shortViewCountText").or_else(|| yobj(v, "viewCountText"));
     item.views = ytext(views_obj);
@@ -120,9 +209,7 @@ fn parse_tile(t: &Value, out: &mut Feed) {
                 for li in items {
                     let text =
                         ytext(yobj(li, "lineItemRenderer").and_then(|lir| yobj(lir, "text")));
-                    if !text.is_empty() && text != "\u{2022}" && text != " \u{2022} " {
-                        parts.push(text);
-                    }
+                    push_meta_parts(&text, &mut parts);
                 }
             }
         }
@@ -137,6 +224,17 @@ fn parse_tile(t: &Value, out: &mut Feed) {
     if let Some(pb) = it.next() {
         item.published = pb;
     }
+    if item.published.is_empty()
+        && let Some(label) = yfind(t, "accessibilityData")
+            .and_then(|a| a.get("label"))
+            .and_then(Value::as_str)
+    {
+        item.published = extract_relative_date(label);
+    }
+    item.channel_avatar = meta
+        .map(extract_feed_channel_avatar)
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| extract_feed_channel_avatar(t));
     item.thumbnail = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id);
     let overlays_val = header.and_then(|h| h.get("thumbnailOverlays"));
     if let Some(overlays) = overlays_val.and_then(Value::as_array) {
@@ -193,9 +291,7 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
             if let Some(mparts) = yarr(row, "metadataParts") {
                 for part in mparts {
                     let text = ytext(yobj(part, "text"));
-                    if !text.is_empty() {
-                        parts.push(text);
-                    }
+                    push_meta_parts(&text, &mut parts);
                 }
             }
         }
@@ -210,6 +306,10 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
     if let Some(pb) = it.next() {
         item.published = pb;
     }
+    item.channel_avatar = meta
+        .map(extract_feed_channel_avatar)
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| extract_feed_channel_avatar(l));
     item.thumbnail = format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", item.video_id);
     let content_image = yobj(l, "contentImage");
     if let Some(badge) = content_image.and_then(|ci| yfind(ci, "thumbnailBadgeViewModel"))
@@ -1095,5 +1195,61 @@ mod tests {
         assert_eq!(about.description, "Legacy bio text");
         assert_eq!(about.joined_date, "Joined Jan 2, 2010");
         assert_eq!(about.view_count, "500,000 views");
+    }
+
+    #[test]
+    fn parse_tile_extracts_split_date_accessibility_fallback_and_channel_avatar() {
+        let tree = json!({
+            "items": [
+                {
+                    "tileRenderer": {
+                        "onSelectCommand": { "watchEndpoint": { "videoId": "tile1234567" } },
+                        "metadata": {
+                            "tileMetadataRenderer": {
+                                "title": { "simpleText": "Home Tile A" },
+                                "lines": [
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "Channel A" } } }] } },
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "1.2M views · 3 days ago" } } }] } }
+                                ]
+                            }
+                        },
+                        "header": {
+                            "tileHeaderRenderer": {
+                                "avatar": { "thumbnails": [{ "url": "//yt3.ggpht.com/a.jpg" }] }
+                            }
+                        }
+                    }
+                },
+                {
+                    "tileRenderer": {
+                        "onSelectCommand": { "watchEndpoint": { "videoId": "tile7654321" } },
+                        "accessibility": {
+                            "accessibilityData": {
+                                "label": "Home Tile B by Channel B 45K views 2 weeks ago 12 minutes"
+                            }
+                        },
+                        "metadata": {
+                            "tileMetadataRenderer": {
+                                "title": { "simpleText": "Home Tile B" },
+                                "lines": [
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "Channel B" } } }] } },
+                                    { "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "45K views" } } }] } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let mut feed = Feed::default();
+        collect(&tree, &mut feed, None);
+        assert_eq!(feed.items.len(), 2);
+        assert_eq!(feed.items[0].channel, "Channel A");
+        assert_eq!(feed.items[0].views, "1.2M views");
+        assert_eq!(feed.items[0].published, "3 days ago");
+        assert_eq!(feed.items[0].channel_avatar, "https://yt3.ggpht.com/a.jpg");
+        assert_eq!(feed.items[1].channel, "Channel B");
+        assert_eq!(feed.items[1].views, "45K views");
+        assert_eq!(feed.items[1].published, "2 weeks ago");
     }
 }

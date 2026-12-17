@@ -26,10 +26,12 @@ namespace ForgeTube.Ui
         private readonly View infoTopPatch;
         private readonly View progress;
         private TextLabel duration, title, meta, channel;
+        private ImageView channelIcon;
         private Animation zoom;
         private bool focused;
         private bool thumbLoaded;
         private string loadedThumbUrl;
+        private string loadedChannelAvatarUrl;
 
         private const int PreloadDwellMs = 1000;
         private const long PreloadClientTtlMs = 40000;
@@ -250,6 +252,7 @@ namespace ForgeTube.Ui
             channel = Widgets.Label(Item.Channel ?? "", Theme.SmallSize, Theme.TextDim, width - 24, 26);
             channel.Position = new Position(12, 72);
             info.Add(channel);
+            SyncChannelIcon(Item.ChannelAvatar);
             ApplyFocusColors();
 
             if (!string.IsNullOrEmpty(Item.Thumbnail))
@@ -264,6 +267,37 @@ namespace ForgeTube.Ui
             loadedThumbUrl = url;
             (int dw, int dh) = ThumbDecodeSize(url, width, (int)thumb.SizeHeight);
             Widgets.RoundedImage(thumb, url, Theme.CardRadius, dw, dh);
+        }
+
+        private void SyncChannelIcon(string url)
+        {
+            if (!string.IsNullOrEmpty(url))
+            {
+                if (channelIcon == null)
+                {
+                    channelIcon = Widgets.Round(new ImageView { Size = new Size(20, 20), Position = new Position(12, 75), BackgroundColor = Theme.SurfaceHigh }, 10);
+                    info.Add(channelIcon);
+                }
+                if (loadedChannelAvatarUrl != url)
+                {
+                    loadedChannelAvatarUrl = url;
+                    Widgets.RoundedImage(channelIcon, url, 10, 24, 24);
+                }
+                channel.PositionX = 38;
+                channel.SizeWidth = width - 50;
+            }
+            else
+            {
+                if (channelIcon != null)
+                {
+                    info.Remove(channelIcon);
+                    channelIcon.Dispose();
+                    channelIcon = null;
+                }
+                loadedChannelAvatarUrl = null;
+                channel.PositionX = 12;
+                channel.SizeWidth = width - 24;
+            }
         }
 
         // Releases GPU thumbnail texture and rendered text surfaces while keeping the lightweight card frame.
@@ -304,6 +338,13 @@ namespace ForgeTube.Ui
                 channel.Dispose();
                 channel = null;
             }
+            if (channelIcon != null)
+            {
+                info.Remove(channelIcon);
+                channelIcon.Dispose();
+                channelIcon = null;
+            }
+            loadedChannelAvatarUrl = null;
         }
 
         // The same video in a fresher page (or a recycled card bound to another video): keeps or updates texts & thumb.
@@ -316,6 +357,7 @@ namespace ForgeTube.Ui
                 title.Text = item.Title;
                 meta.Text = StatsLine(item);
                 channel.Text = item.Channel ?? "";
+                SyncChannelIcon(item.ChannelAvatar);
                 string badge = item.Live ? T("LIVE") : item.Duration;
                 if (!string.IsNullOrEmpty(badge))
                 {

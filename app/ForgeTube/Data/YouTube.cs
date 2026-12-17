@@ -12,7 +12,7 @@ namespace ForgeTube.Data
 {
     public class VideoItem
     {
-        public string Id, Title, Channel, Duration, Views, Likes, Published, Thumbnail;
+        public string Id, Title, Channel, ChannelAvatar, Duration, Views, Likes, Published, Thumbnail;
         public bool Live;
         public int WatchedPercent;   // account progress reported by YouTube (0 when unknown)
         // Playlist / mix card: plays Id within PlaylistId. Videos of a playlist keep Kind "video" + PlaylistId.
@@ -880,6 +880,7 @@ namespace ForgeTube.Data
                     Id = r.Str(),
                     Title = r.Str(),
                     Channel = r.Str(),
+                    ChannelAvatar = r.Str(),
                     Duration = r.Str(),
                     Views = r.Str(),
                     Published = r.Str(),

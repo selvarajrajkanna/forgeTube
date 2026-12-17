@@ -990,6 +990,7 @@ void write_feed_items(BinWriter& w, const std::vector<omega::yt::FeedItem>& list
         w.str(it.video_id);
         w.str(it.title);
         w.str(it.channel);
+        w.str(it.channel_avatar);
         w.str(it.duration);
         w.str(it.views);
         w.str(it.published);

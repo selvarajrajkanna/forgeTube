@@ -44,7 +44,7 @@ struct Format {
 
 // One entry of a feed (search results, channel videos...).
 struct FeedItem {
-    std::string video_id, title, channel, duration, views, published, thumbnail;
+    std::string video_id, title, channel, channel_avatar, duration, views, published, thumbnail;
     // Playlists and mixes: playlist_id + the first video to play (video_id). Videos inside a playlist
     // (Client::playlist) keep kind "video" with the playlist_id they belong to.
     std::string playlist_id;

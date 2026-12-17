@@ -138,6 +138,7 @@ FeedItem from_ffi_item(const OmegaRustFeedItem& i) {
     out.video_id = to_str(i.video_id, i.video_id_len);
     out.title = to_str(i.title, i.title_len);
     out.channel = to_str(i.channel, i.channel_len);
+    out.channel_avatar = to_str(i.channel_avatar, i.channel_avatar_len);
     out.duration = to_str(i.duration, i.duration_len);
     out.views = to_str(i.views, i.views_len);
     out.published = to_str(i.published, i.published_len);
