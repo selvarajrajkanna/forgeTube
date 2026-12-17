@@ -7,10 +7,12 @@
     <RootNamespace>ForgeTube</RootNamespace>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <!-- 4x Cortex-A72 runtime tuning: no PGO instrumentation tier (steady UI/stat code is short-lived), no
-         background-GC thread (small heap: short blocking gen2 beats a competing 5th thread). -->
+    <!-- 4x Cortex-A72 runtime tuning: no PGO/QuickJIT tiering (compile directly with RyuJIT to avoid
+         background re-JIT stalls during scrolling), non-concurrent GC with .NET 8 DATAS heap adaptation. -->
     <TieredPGO>false</TieredPGO>
+    <TieredCompilationQuickJit>false</TieredCompilationQuickJit>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
   </PropertyGroup>
 
 </Project>

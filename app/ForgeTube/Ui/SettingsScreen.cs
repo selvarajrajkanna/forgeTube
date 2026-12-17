@@ -90,7 +90,7 @@ namespace ForgeTube.Ui
 
             // Subtitle style sample (Sous-titres et audio).
             preview = Widgets.Rounded(Theme.Surface, ListW, 200, Theme.PanelRadius);
-            preview.ClippingMode = ClippingModeType.ClipChildren;
+            preview.ClippingMode = ClippingModeType.ClipToBoundingBox;
             var sky = Widgets.Box(new Color(0.20f, 0.30f, 0.42f, 1f), ListW, 120);
             preview.Add(sky);
             var ground = Widgets.Box(new Color(0.22f, 0.32f, 0.20f, 1f), ListW, 80);
