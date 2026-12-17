@@ -335,6 +335,10 @@ impl RangeReader {
         {
             match drain_small_body(body, cl_usize, &self.cancel) {
                 Ok(buf) => {
+                    if buf.is_empty() {
+                        "empty range response".clone_into(&mut self.error);
+                        return false;
+                    }
                     self.active = Some(ActiveStream::from_buffered(buf));
                 }
                 Err((partial, e)) => {
@@ -506,12 +510,12 @@ impl RangeReader {
             return false;
         }
 
-        // Silently retry the first non-refusal hiccup immediately over HTTP/2 (covers both
-        // mid-chunk resets and stale pooled connections on chunk boundaries) without flashing
-        // the reconnecting overlay while the playback queue still has plenty of buffer.
-        let silent_first_retry = !refusal && self.failures == 1;
-        if !silent_first_retry {
-            self.hooks.notify_recovering(true);
+        // Always signal recovery so the UI can show "Reconnecting…" if the playback buffer
+        // actually starves (PlayerScreen already suppresses the spinner while >= 1 s is buffered).
+        // Retry the first non-refusal hiccup immediately (0 ms wait) over HTTP/2.
+        let fast_first_retry = !refusal && self.failures == 1;
+        self.hooks.notify_recovering(true);
+        if !fast_first_retry {
             log_msg(&format!(
                 "range: {} at byte {} (http {}), retry {}",
                 self.error, self.pos, self.last_status, self.failures
@@ -566,7 +570,7 @@ impl RangeReader {
 
         let shift = self.failures.clamp(0, 5);
         let backoff = (250i32 << shift).min(if refusal { 2000 } else { 5000 });
-        let mut wait_ms = if silent_first_retry || got_new_url {
+        let mut wait_ms = if fast_first_retry || got_new_url {
             0
         } else {
             backoff

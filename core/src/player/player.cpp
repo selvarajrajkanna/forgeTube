@@ -1039,10 +1039,21 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
     reader->set_sample_pool(t.pool);
     const std::string initial_url = source->url();
     int64_t batch_wait_us = 0;
-    reader->set_batch_cb([this, &t, &batch_wait_us](std::deque<media::Sample>& batch) {
+    int64_t skip_audio_before_ms = -1;
+    auto filter_and_push = [&](std::deque<media::Sample>& samples) {
+        if (samples.empty()) return;
+        if (t.type == esp::STREAM_AUDIO && skip_audio_before_ms >= 0) {
+            while (!samples.empty() && samples.front().pts_ms - live_base_ms_ < skip_audio_before_ms) {
+                samples.pop_front();
+            }
+            if (!samples.empty()) skip_audio_before_ms = -1;
+        }
+        if (!samples.empty()) push_samples(t, samples);
+    };
+    media::Demuxer::BatchCb batch_cb = [this, &t, &batch_wait_us, &filter_and_push](std::deque<media::Sample>& batch) {
         if (!running_ || !t.active) return false;
         if (!batch.empty()) {
-            push_samples(t, batch);
+            filter_and_push(batch);
             batch.clear();
         }
         // Enforce queue backpressure mid-fragment so large 4K60 fragments never overshoot max_queue_bytes.
@@ -1054,8 +1065,10 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
         });
         batch_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - wait_t0).count();
         return running_ && t.active;
-    });
+    };
+    reader->set_batch_cb(batch_cb);
     std::deque<media::Sample> fragment;
+    int mid_recoveries = 0;
     while (running_) {
         {
             std::unique_lock<std::mutex> lock(t.mutex);
@@ -1080,14 +1093,67 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
         }
         if (!got_frag) {
             if (!running_ || !t.active) break;
-            if (!reader->error().empty() || !source->error().empty()) {
+            const bool had_error = !reader->error().empty() || !source->error().empty();
+            const bool ended_early =
+                (source->total_size() > 0 && source->position() + 4096 < static_cast<uint64_t>(source->total_size()));
+            if (had_error) {
                 OLOG("%s demux error at byte %llu/%lld (%s%s%s)", stream_name(t.type),
                      static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()),
                      reader->error().c_str(), source->error().empty() ? "" : ", http: ", source->error().c_str());
-            } else if (source->total_size() > 0 &&
-                       source->position() + 4096 < static_cast<uint64_t>(source->total_size())) {
+            } else if (ended_early) {
                 OLOG("%s demux ended early at byte %llu/%lld", stream_name(t.type),
                      static_cast<unsigned long long>(source->position()), static_cast<long long>(source->total_size()));
+            }
+            // Self-heal mid-stream VOD failures instead of permanently killing the track until manual seek.
+            if ((had_error || ended_early) && !cfg_.live && !t.segments.empty() &&
+                prepared_.load(std::memory_order_relaxed) && mid_recoveries < 5) {
+                ++mid_recoveries;
+                t.reconnecting.store(true, std::memory_order_relaxed);
+                int64_t resume_ms = std::max(position_ms_.load(std::memory_order_relaxed),
+                                             t.submitted_ms.load(std::memory_order_relaxed));
+                {
+                    std::lock_guard<std::mutex> lock(t.mutex);
+                    if (!t.queue.empty()) {
+                        resume_ms = std::max(resume_ms, t.queue.back().pts_ms + t.queue.back().duration_ms);
+                    }
+                }
+                auto it = std::upper_bound(t.segments.begin(), t.segments.end(), resume_ms,
+                                           [](int64_t ms, const media::Segment& s) { return ms < s.start_ms; });
+                const media::Segment seg = (it == t.segments.begin()) ? t.segments.front() : *std::prev(it);
+                OLOG("%s demux: self-healing #%d from %lld ms (seg %lld ms, off=%llu)", stream_name(t.type),
+                     mid_recoveries, static_cast<long long>(resume_ms), static_cast<long long>(seg.start_ms),
+                     static_cast<unsigned long long>(seg.offset));
+                auto refreshed = fresh_url(t);
+                std::string url = refreshed.url;
+                net::Headers headers = refreshed.headers;
+                if (url.empty()) {
+                    std::lock_guard<std::mutex> lock(t.mutex);
+                    url = t.url;
+                    headers = t.stream_headers;
+                }
+                if (!running_ || !t.active) break;
+                auto next_source = std::make_unique<net::RangeReader>(url, headers, track_range_bytes(t.type),
+                                                                      seg.offset, t.type == esp::STREAM_VIDEO);
+                attach_hooks(t, *next_source);
+                net::StreamSource* next_http = next_source.get();
+                auto next_reader = media::resume_demuxer(
+                    [next_http](void* dst, size_t n) { return next_http->read(dst, n); },
+                    t.info, seg);
+                next_reader->set_sample_pool(t.pool);
+                next_reader->set_batch_cb(batch_cb);
+                {
+                    std::lock_guard<std::mutex> lock(t.source_mu);
+                    t.active_source = next_source.get();
+                }
+                // Destroy old reader before old source so its read callback never dangles.
+                reader = std::move(next_reader);
+                source = std::move(next_source);
+                skip_audio_before_ms = resume_ms;
+                if (!running_ || !t.active) {
+                    source->abort();
+                    break;
+                }
+                continue;
             }
             if (source->refused() && !prepared_.load(std::memory_order_relaxed)) {
                 stream_refused_.store(true, std::memory_order_relaxed);
@@ -1099,7 +1165,11 @@ void Player::demux_loop(Track& t, media::Demuxer* reader_raw, net::StreamSource*
             }
             break;
         }
-        if (!fragment.empty()) push_samples(t, fragment);
+        if (mid_recoveries > 0) {
+            mid_recoveries = 0;
+            t.reconnecting.store(false, std::memory_order_relaxed);
+        }
+        if (!fragment.empty()) filter_and_push(fragment);
     }
     {
         std::lock_guard<std::mutex> lock(t.mutex);
@@ -1194,7 +1264,21 @@ void Player::feed_loop(Track& t) {
         media::Sample s;
         {
             std::unique_lock<std::mutex> lock(t.mutex);
-            t.cv.wait(lock, [&] { return !running_ || !t.active || !t.queue.empty() || t.demux_done; });
+            if (t.type == esp::STREAM_AUDIO && t.queue.empty() && !t.demux_done &&
+                prepared_.load(std::memory_order_relaxed) && !seek_pending_.load(std::memory_order_relaxed)) {
+                const auto starve_t0 = Clock::now();
+                const int64_t pos_at = position_ms_.load(std::memory_order_relaxed);
+                const int64_t sub_at = t.submitted_ms.load(std::memory_order_relaxed);
+                t.cv.wait(lock, [&] { return !running_ || !t.active || !t.queue.empty() || t.demux_done; });
+                const int64_t starve_ms = ms_since(starve_t0);
+                if (running_ && t.active && starve_ms >= 250) {
+                    OLOG("audio feed: queue starved %lld ms at pos=%lld ms (a_sub=%lld ms, demux_done=%d)",
+                         static_cast<long long>(starve_ms), static_cast<long long>(pos_at),
+                         static_cast<long long>(sub_at), t.demux_done ? 1 : 0);
+                }
+            } else {
+                t.cv.wait(lock, [&] { return !running_ || !t.active || !t.queue.empty() || t.demux_done; });
+            }
             if (!running_ || !t.active) break;
             if (t.queue.empty()) {
                 lock.unlock();
