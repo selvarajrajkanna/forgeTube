@@ -226,7 +226,7 @@ namespace ForgeTube.Ui
         {
             if (!Visibility)
             {
-                openAnim = Widgets.SlideFadeIn(this, 0, 0, -48, 0, openAnim, 180);
+                openAnim = Widgets.SlideFadeIn(this, 1920 - PanelWidth, 0, 48, 0, openAnim, 180);
             }
             else
             {
