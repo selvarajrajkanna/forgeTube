@@ -1,9 +1,12 @@
 [target.armv7-unknown-linux-gnueabi]
 linker = "arm-linux-gnueabi-gcc"
 ar = "arm-linux-gnueabi-ar"
+# Note: `armv7-unknown-linux-gnueabi` sets `+soft-float` in its built-in target spec;
+# adding `+neon`/`+fp-armv8` here causes LLVM to ICE ("Do not know how to soften this operator's operand!").
+# `-C target-cpu=cortex-a72` already enables Cortex-A72's ARMv8-A integer ISA, CRC, UDIV/SDIV, and scheduler,
+# while C/ASM crypto (`aws-lc-sys`) uses full `crypto-neon-fp-armv8` via `CFLAGS_armv7_unknown_linux_gnueabi` below.
 rustflags = [
     "-C", "target-cpu=cortex-a72",
-    "-C", "target-feature=+v8,+neon,+fp-armv8,+d32,+crc,+thumb2",
     "-C", "relocation-model=pic",
 ]
 
