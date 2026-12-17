@@ -69,10 +69,11 @@ esp::AudioMime pcm_mime(int bits) {
     }
 }
 
-// Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe,
-// while matching ~30 s of Opus (~max_queue_ms) per range to avoid excessive range round-trips and idle resets.
+// Separate range sizes so audio (~16-20 KB/s) never blasts 4-8 MiB over Wi-Fi while 4K video fetches its first keyframe.
+// Audio uses 256 KiB (~16 s of Opus, strictly below max_queue_ms) so RangeReader drains each range in one short burst
+// and closes the HTTP stream cleanly instead of holding an idle stream open mid-body while the queue sleeps or is paused.
 constexpr uint64_t kVideoRangeBytes = 4 * 1024 * 1024;
-constexpr uint64_t kAudioRangeBytes = 512 * 1024;
+constexpr uint64_t kAudioRangeBytes = 256 * 1024;
 constexpr uint64_t kVideoResumeProbeBytes = 256 * 1024;
 constexpr uint64_t kAudioResumeProbeBytes = 64 * 1024;
 

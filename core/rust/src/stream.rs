@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 
 use crate::http_parse;
@@ -48,8 +48,13 @@ fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
+// Small audio ranges (<= 256 KiB, ~16 s of Opus) are drained in one short burst and closed
+// immediately so audio never holds an idle HTTP/3 or HTTP/2 stream open mid-body while the
+// demux queue sleeps or playback is paused.
+const EAGER_DRAIN_MAX_BYTES: u64 = 256 * 1024;
+
 struct ActiveStream {
-    body: ResponseBody,
+    body: Option<ResponseBody>,
     buf: Bytes,
     remaining: Option<u64>,
     done: bool,
@@ -57,11 +62,22 @@ struct ActiveStream {
 
 impl ActiveStream {
     fn new(body: ResponseBody, content_length: Option<u64>) -> Self {
+        let done = content_length == Some(0);
         Self {
-            body,
+            body: if done { None } else { Some(body) },
             buf: Bytes::new(),
             remaining: content_length,
-            done: content_length == Some(0),
+            done,
+        }
+    }
+
+    fn from_buffered(buf: Bytes) -> Self {
+        let rem = buf.len() as u64;
+        Self {
+            body: None,
+            buf,
+            remaining: Some(rem),
+            done: rem == 0,
         }
     }
 
@@ -78,7 +94,11 @@ impl ActiveStream {
             return Ok(0);
         }
         while self.buf.is_empty() {
-            match runtime().block_on(self.body.next_chunk(Some(cancel))) {
+            let Some(body) = self.body.as_mut() else {
+                self.done = true;
+                return Ok(0);
+            };
+            match runtime().block_on(body.next_chunk(Some(cancel))) {
                 Ok(Some(chunk)) => {
                     if !chunk.is_empty() {
                         self.buf = chunk;
@@ -86,6 +106,7 @@ impl ActiveStream {
                     }
                 }
                 Ok(None) => {
+                    self.body = None;
                     self.done = true;
                     if let Some(rem) = self.remaining
                         && rem > 0
@@ -95,6 +116,7 @@ impl ActiveStream {
                     return Ok(0);
                 }
                 Err(e) => {
+                    self.body = None;
                     self.done = true;
                     return Err(e);
                 }
@@ -106,10 +128,43 @@ impl ActiveStream {
         if let Some(rem) = &mut self.remaining {
             *rem = rem.saturating_sub(take as u64);
             if *rem == 0 {
+                self.body = None;
                 self.done = true;
             }
         }
         Ok(take)
+    }
+}
+
+fn drain_small_body(
+    mut body: ResponseBody,
+    expected_len: usize,
+    cancel: &CancelHandle,
+) -> Result<Bytes, (Bytes, String)> {
+    let mut out = BytesMut::with_capacity(expected_len);
+    let err = runtime().block_on(async {
+        while out.len() < expected_len {
+            match body.next_chunk(Some(cancel)).await {
+                Ok(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        let take = chunk.len().min(expected_len - out.len());
+                        out.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Ok(None) => {
+                    if out.len() < expected_len {
+                        return Some("premature eof".to_owned());
+                    }
+                    return None;
+                }
+                Err(e) => return Some(e),
+            }
+        }
+        None
+    });
+    match err {
+        None => Ok(out.freeze()),
+        Some(e) => Err((out.freeze(), e)),
     }
 }
 
@@ -216,6 +271,32 @@ impl RangeReader {
         ok
     }
 
+    fn attach_body(&mut self, body: ResponseBody, cl: Option<u64>, req_chunk: u64) -> bool {
+        if !self.sequential
+            && !self.large_rcvbuf
+            && req_chunk <= EAGER_DRAIN_MAX_BYTES
+            && let Some(cl_u64) = cl
+            && cl_u64 <= EAGER_DRAIN_MAX_BYTES
+            && let Ok(cl_usize) = usize::try_from(cl_u64)
+        {
+            match drain_small_body(body, cl_usize, &self.cancel) {
+                Ok(buf) => {
+                    self.active = Some(ActiveStream::from_buffered(buf));
+                }
+                Err((partial, e)) => {
+                    if partial.is_empty() || e == "aborted" || self.cancel.is_aborted() {
+                        self.error = format!("range body ended early: {e}");
+                        return false;
+                    }
+                    self.active = Some(ActiveStream::from_buffered(partial));
+                }
+            }
+        } else {
+            self.active = Some(ActiveStream::new(body, cl));
+        }
+        true
+    }
+
     fn open_next_inner(&mut self) -> bool {
         self.chunk_bytes_read = 0;
         if self.total >= 0 && self.pos >= self.total.cast_unsigned() {
@@ -248,10 +329,13 @@ impl RangeReader {
                     return false;
                 }
             };
+            // On retries (`failures > 0`), bypass HTTP/3 and use TCP/HTTP/2 directly so a
+            // flaky QUIC/UDP path never stalls recovery.
             let resp = match runtime().block_on(send_media_get(
                 &parsed,
                 &req_headers,
                 self.large_rcvbuf,
+                self.failures == 0,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,
@@ -307,7 +391,9 @@ impl RangeReader {
                 return false;
             }
 
-            self.active = Some(ActiveStream::new(resp.body, cl));
+            if !self.attach_body(resp.body, cl, req_chunk) {
+                return false;
+            }
             self.chunks_opened += 1;
             return true;
         }
@@ -359,8 +445,11 @@ impl RangeReader {
             return false;
         }
 
-        let idle_partial_reset = !refusal && self.failures == 1 && self.chunk_bytes_read > 0;
-        if !idle_partial_reset {
+        // Silently retry the first non-refusal hiccup immediately over HTTP/2 (covers both
+        // mid-chunk resets and stale pooled connections on chunk boundaries) without flashing
+        // the reconnecting overlay while the playback queue still has plenty of buffer.
+        let silent_first_retry = !refusal && self.failures == 1;
+        if !silent_first_retry {
             self.hooks.notify_recovering(true);
             log_msg(&format!(
                 "range: {} at byte {} (http {}), retry {}",
@@ -411,7 +500,7 @@ impl RangeReader {
 
         let shift = self.failures.clamp(0, 5);
         let backoff = (250i32 << shift).min(if refusal { 2000 } else { 5000 });
-        let mut wait_ms = if idle_partial_reset || got_new_url {
+        let mut wait_ms = if silent_first_retry || got_new_url {
             0
         } else {
             backoff
@@ -593,7 +682,8 @@ impl LiveReader {
         req_headers.push(("Range".to_owned(), "bytes=0-0".to_owned()));
         for redirects in 0..=5 {
             let parsed = ParsedUrl::parse(&cur_url)?;
-            let resp = runtime().block_on(send_media_get(&parsed, &req_headers, true, None))?;
+            let resp =
+                runtime().block_on(send_media_get(&parsed, &req_headers, true, true, None))?;
             let status = resp.status;
             if is_redirect(status) {
                 let loc = resp
@@ -698,6 +788,7 @@ impl LiveReader {
                 &parsed,
                 &req_headers,
                 true,
+                self.failures == 0,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,
@@ -848,5 +939,31 @@ impl LiveReader {
             }
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_active_stream_reads_and_completes_without_body() {
+        let cancel = CancelHandle::new();
+        let mut s = ActiveStream::from_buffered(Bytes::from_static(b"abcdef"));
+        assert_eq!(s.remaining_bytes(), Some(6));
+        assert!(!s.is_done());
+
+        let mut out = [0u8; 4];
+        assert_eq!(s.read_some(&mut out, &cancel), Ok(4));
+        assert_eq!(&out, b"abcd");
+        assert_eq!(s.remaining_bytes(), Some(2));
+        assert!(!s.is_done());
+
+        let mut tail = [0u8; 4];
+        assert_eq!(s.read_some(&mut tail, &cancel), Ok(2));
+        assert_eq!(&tail[..2], b"ef");
+        assert_eq!(s.remaining_bytes(), Some(0));
+        assert!(s.is_done());
+        assert_eq!(s.read_some(&mut tail, &cancel), Ok(0));
     }
 }

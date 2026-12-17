@@ -141,6 +141,7 @@ const DNS_MAX_ENTRIES: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MEDIA_IO_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct DnsEntry {
     key: String,
@@ -578,8 +579,16 @@ pub fn build_request(
 // -----------------------------------------------------------------------------
 
 pub enum ResponseBody {
-    Hyper(Incoming),
-    H3(Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>),
+    Hyper {
+        incoming: Incoming,
+        h2_key: Option<String>,
+        timeout: Duration,
+    },
+    H3 {
+        stream: Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
+        host_key: String,
+        timeout: Duration,
+    },
 }
 
 impl ResponseBody {
@@ -589,25 +598,52 @@ impl ResponseBody {
     ) -> Result<Option<Bytes>, String> {
         cancellable(cancel, async {
             match self {
-                Self::Hyper(incoming) => loop {
-                    let frame_res = tokio::time::timeout(IO_TIMEOUT, incoming.frame())
-                        .await
-                        .map_err(|_| "recv timeout".to_owned())?;
+                Self::Hyper {
+                    incoming,
+                    h2_key,
+                    timeout,
+                } => loop {
+                    let Ok(frame_res) = tokio::time::timeout(*timeout, incoming.frame()).await
+                    else {
+                        if let Some(k) = h2_key.as_deref() {
+                            remove_h2(k);
+                        }
+                        return Err("recv timeout".to_owned());
+                    };
                     let Some(frame) = frame_res else {
                         return Ok(None);
                     };
-                    let frame = frame.map_err(|e| format!("recv error: {e}"))?;
+                    let frame = match frame {
+                        Ok(f) => f,
+                        Err(e) => {
+                            if let Some(k) = h2_key.as_deref() {
+                                remove_h2(k);
+                            }
+                            return Err(format!("recv error: {e}"));
+                        }
+                    };
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
                     {
                         return Ok(Some(data));
                     }
                 },
-                Self::H3(stream) => loop {
-                    let chunk = tokio::time::timeout(IO_TIMEOUT, stream.recv_data())
-                        .await
-                        .map_err(|_| "h3 recv timeout".to_owned())?
-                        .map_err(|e| format!("h3 recv error: {e}"))?;
+                Self::H3 {
+                    stream,
+                    host_key,
+                    timeout,
+                } => loop {
+                    let chunk = match tokio::time::timeout(*timeout, stream.recv_data()).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
+                            evict_h3_on_error(host_key);
+                            return Err(format!("h3 recv error: {e}"));
+                        }
+                        Err(_) => {
+                            evict_h3_on_error(host_key);
+                            return Err("h3 recv timeout".to_owned());
+                        }
+                    };
                     let Some(mut buf) = chunk else {
                         return Ok(None);
                     };
@@ -781,9 +817,11 @@ async fn connect_hyper(
     if is_h2 {
         let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         builder.adaptive_window(true);
-        if large_rcvbuf {
+        if large_rcvbuf || url.host.ends_with(".googlevideo.com") {
+            // Connection window = 4x stream window so a backpressured 4K video stream can never
+            // starve multiplexed audio on the same googlevideo.com connection.
             builder.initial_stream_window_size(2 * 1024 * 1024);
-            builder.initial_connection_window_size(4 * 1024 * 1024);
+            builder.initial_connection_window_size(8 * 1024 * 1024);
         }
         let (sender, conn) = builder
             .handshake::<_, Full<Bytes>>(TokioIo::new(io))
@@ -806,13 +844,25 @@ async fn connect_hyper(
 }
 
 /// Sends an HTTP/2 or HTTP/1.1 request using the shared pool (retrying once on stale pooled socket).
-#[allow(clippy::too_many_lines)]
 pub async fn send_h1_h2(
     method: &str,
     url: &ParsedUrl,
     headers: &[(String, String)],
     body: Bytes,
     large_rcvbuf: bool,
+    cancel: Option<&CancelHandle>,
+) -> Result<StreamResponse, String> {
+    send_h1_h2_with_timeout(method, url, headers, body, large_rcvbuf, IO_TIMEOUT, cancel).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn send_h1_h2_with_timeout(
+    method: &str,
+    url: &ParsedUrl,
+    headers: &[(String, String)],
+    body: Bytes,
+    large_rcvbuf: bool,
+    timeout: Duration,
     cancel: Option<&CancelHandle>,
 ) -> Result<StreamResponse, String> {
     let key = url.host_key();
@@ -822,7 +872,7 @@ pub async fn send_h1_h2(
         let req = build_request(method, url, headers, body.clone(), true)?;
         let res = cancellable(cancel, async {
             if sender.ready().await.is_ok() {
-                tokio::time::timeout(IO_TIMEOUT, sender.send_request(req))
+                tokio::time::timeout(timeout, sender.send_request(req))
                     .await
                     .map_err(|_| "h2 response timeout".to_owned())?
                     .map_err(|e| format!("h2 send: {e}"))
@@ -837,7 +887,11 @@ pub async fn send_h1_h2(
                 return Ok(StreamResponse {
                     status: parts.status,
                     headers: parts.headers,
-                    body: ResponseBody::Hyper(incoming),
+                    body: ResponseBody::Hyper {
+                        incoming,
+                        h2_key: Some(key),
+                        timeout,
+                    },
                 });
             }
             Err(e) if e == "aborted" => return Err(e),
@@ -852,7 +906,7 @@ pub async fn send_h1_h2(
         let req = build_request(method, url, headers, body.clone(), false)?;
         let res = cancellable(cancel, async {
             if sender.ready().await.is_ok() {
-                tokio::time::timeout(IO_TIMEOUT, sender.send_request(req))
+                tokio::time::timeout(timeout, sender.send_request(req))
                     .await
                     .map_err(|_| "h1 response timeout".to_owned())?
                     .map_err(|e| format!("h1 send: {e}"))
@@ -868,7 +922,11 @@ pub async fn send_h1_h2(
                 return Ok(StreamResponse {
                     status: parts.status,
                     headers: parts.headers,
-                    body: ResponseBody::Hyper(incoming),
+                    body: ResponseBody::Hyper {
+                        incoming,
+                        h2_key: None,
+                        timeout,
+                    },
                 });
             }
             Err(e) if e == "aborted" => return Err(e),
@@ -884,7 +942,7 @@ pub async fn send_h1_h2(
         let req = build_request(method, url, headers, body, true)?;
         let resp = cancellable(cancel, async {
             sender.ready().await.map_err(|e| format!("h2 ready: {e}"))?;
-            tokio::time::timeout(IO_TIMEOUT, sender.send_request(req))
+            tokio::time::timeout(timeout, sender.send_request(req))
                 .await
                 .map_err(|_| "h2 response timeout".to_owned())?
                 .map_err(|e| format!("h2 send: {e}"))
@@ -896,7 +954,11 @@ pub async fn send_h1_h2(
                 Ok(StreamResponse {
                     status: parts.status,
                     headers: parts.headers,
-                    body: ResponseBody::Hyper(incoming),
+                    body: ResponseBody::Hyper {
+                        incoming,
+                        h2_key: Some(key),
+                        timeout,
+                    },
                 })
             }
             Err(e) => {
@@ -909,7 +971,7 @@ pub async fn send_h1_h2(
         let req = build_request(method, url, headers, body, false)?;
         let resp = cancellable(cancel, async {
             sender.ready().await.map_err(|e| format!("h1 ready: {e}"))?;
-            tokio::time::timeout(IO_TIMEOUT, sender.send_request(req))
+            tokio::time::timeout(timeout, sender.send_request(req))
                 .await
                 .map_err(|_| "h1 response timeout".to_owned())?
                 .map_err(|e| format!("h1 send: {e}"))
@@ -920,7 +982,11 @@ pub async fn send_h1_h2(
         Ok(StreamResponse {
             status: parts.status,
             headers: parts.headers,
-            body: ResponseBody::Hyper(incoming),
+            body: ResponseBody::Hyper {
+                incoming,
+                h2_key: None,
+                timeout,
+            },
         })
     }
 }
@@ -930,7 +996,9 @@ pub async fn send_h1_h2(
 // -----------------------------------------------------------------------------
 
 const H3_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const H3_HEADER_TIMEOUT: Duration = Duration::from_secs(4);
 const H3_BLOCK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const H3_ERROR_WINDOW: Duration = Duration::from_secs(60);
 const H3_IDLE_TTL: Duration = Duration::from_secs(20);
 const H3_MAX_CONNS: usize = 4;
 
@@ -944,6 +1012,8 @@ struct H3State {
     v4_endpoint: Option<quinn::Endpoint>,
     v6_endpoint: Option<quinn::Endpoint>,
     blocked_until: Option<Instant>,
+    error_window_start: Option<Instant>,
+    stream_errors: u32,
     conns: HashMap<String, H3Entry>,
 }
 
@@ -964,7 +1034,36 @@ pub fn should_try_h3(url: &ParsedUrl) -> bool {
 fn mark_h3_blocked() {
     if let Ok(mut s) = h3_state().lock() {
         s.blocked_until = Some(Instant::now() + H3_BLOCK_COOLDOWN);
+        s.stream_errors = 0;
+        s.error_window_start = None;
         s.conns.clear();
+    }
+}
+
+fn evict_h3_on_error(key: &str) {
+    let mut tripped = false;
+    if let Ok(mut s) = h3_state().lock() {
+        s.conns.remove(key);
+        let now = Instant::now();
+        let reset = s
+            .error_window_start
+            .is_none_or(|t| now.saturating_duration_since(t) > H3_ERROR_WINDOW);
+        if reset {
+            s.error_window_start = Some(now);
+            s.stream_errors = 1;
+        } else {
+            s.stream_errors = s.stream_errors.saturating_add(1);
+            if s.stream_errors >= 2 {
+                s.blocked_until = Some(now + H3_BLOCK_COOLDOWN);
+                s.stream_errors = 0;
+                s.error_window_start = None;
+                s.conns.clear();
+                tripped = true;
+            }
+        }
+    }
+    if tripped {
+        log_msg("net: repeated h3 stream errors, falling back to HTTP/2 for 5 min");
     }
 }
 
@@ -978,7 +1077,8 @@ fn make_quinn_client_config() -> Result<quinn::ClientConfig, String> {
         transport.max_idle_timeout(Some(idle));
     }
     transport.keep_alive_interval(Some(Duration::from_secs(8)));
-    transport.receive_window((4u32 * 1024 * 1024).into());
+    // Connection window = 4x stream window so a paused 4K video stream never starves audio.
+    transport.receive_window((8u32 * 1024 * 1024).into());
     transport.stream_receive_window((2u32 * 1024 * 1024).into());
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
@@ -1010,6 +1110,7 @@ fn get_quinn_endpoint(is_ipv6: bool) -> Result<quinn::Endpoint, String> {
 
 async fn send_h3_on(
     sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    host_key: &str,
     url: &ParsedUrl,
     headers: &[(String, String)],
     cancel: Option<&CancelHandle>,
@@ -1037,23 +1138,31 @@ async fn send_h3_on(
     let req = builder.body(()).map_err(|e| format!("h3 req: {e}"))?;
 
     cancellable(cancel, async {
-        let mut stream = tokio::time::timeout(IO_TIMEOUT, sender.send_request(req))
-            .await
-            .map_err(|_| "h3 send timeout".to_owned())?
-            .map_err(|e| format!("h3 send: {e}"))?;
-        stream
-            .finish()
-            .await
-            .map_err(|e| format!("h3 finish: {e}"))?;
-        let resp = tokio::time::timeout(IO_TIMEOUT, stream.recv_response())
-            .await
-            .map_err(|_| "h3 resp timeout".to_owned())?
-            .map_err(|e| format!("h3 resp: {e}"))?;
-        Ok(StreamResponse {
-            status: resp.status(),
-            headers: resp.headers().clone(),
-            body: ResponseBody::H3(Box::new(stream)),
+        tokio::time::timeout(H3_HEADER_TIMEOUT, async {
+            let mut stream = sender
+                .send_request(req)
+                .await
+                .map_err(|e| format!("h3 send: {e}"))?;
+            stream
+                .finish()
+                .await
+                .map_err(|e| format!("h3 finish: {e}"))?;
+            let resp = stream
+                .recv_response()
+                .await
+                .map_err(|e| format!("h3 resp: {e}"))?;
+            Ok(StreamResponse {
+                status: resp.status(),
+                headers: resp.headers().clone(),
+                body: ResponseBody::H3 {
+                    stream: Box::new(stream),
+                    host_key: host_key.to_owned(),
+                    timeout: MEDIA_IO_TIMEOUT,
+                },
+            })
         })
+        .await
+        .map_err(|_| "h3 header timeout".to_owned())?
     })
     .await
 }
@@ -1077,13 +1186,14 @@ pub async fn try_send_h3_get(
         })
     });
     if let Some(mut sender) = cached {
-        match send_h3_on(&mut sender, url, headers, cancel).await {
+        match send_h3_on(&mut sender, &key, url, headers, cancel).await {
             Ok(resp) => return Ok(resp),
             Err(e) if e == "aborted" => return Err(e),
             Err(_) => {
-                if let Ok(mut s) = h3_state().lock() {
-                    s.conns.remove(&key);
-                }
+                evict_h3_on_error(&key);
+                // Fall straight back to HTTP/2 on a stale/broken pooled H3 connection instead of
+                // blocking another QUIC handshake on the same media read.
+                return Err("pooled h3 failed".to_owned());
             }
         }
     }
@@ -1145,11 +1255,11 @@ pub async fn try_send_h3_get(
             },
         );
     }
-    match send_h3_on(&mut sender, url, headers, cancel).await {
+    match send_h3_on(&mut sender, &key, url, headers, cancel).await {
         Ok(resp) => Ok(resp),
         Err(e) => {
-            if let Ok(mut s) = h3_state().lock() {
-                s.conns.remove(&key);
+            if e != "aborted" {
+                evict_h3_on_error(&key);
             }
             Err(e)
         }
@@ -1161,14 +1271,24 @@ pub async fn send_media_get(
     url: &ParsedUrl,
     headers: &[(String, String)],
     large_rcvbuf: bool,
+    prefer_h3: bool,
     cancel: Option<&CancelHandle>,
 ) -> Result<StreamResponse, String> {
-    if should_try_h3(url) {
+    if prefer_h3 && should_try_h3(url) {
         match try_send_h3_get(url, headers, cancel).await {
             Ok(resp) => return Ok(resp),
             Err(e) if e == "aborted" => return Err(e),
             Err(_) => {}
         }
     }
-    send_h1_h2("GET", url, headers, Bytes::new(), large_rcvbuf, cancel).await
+    send_h1_h2_with_timeout(
+        "GET",
+        url,
+        headers,
+        Bytes::new(),
+        large_rcvbuf,
+        MEDIA_IO_TIMEOUT,
+        cancel,
+    )
+    .await
 }
