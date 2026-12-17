@@ -858,9 +858,9 @@ impl YtClient {
                     .map_or_else(|| "failed".to_owned(), |r| http_error("tv next", r));
                 log_msg(&format!("yt: details {video_id}: account state {diag}"));
             }
-            // If TV /next did not include subscription state for this channel (e.g. some layouts or
-            // collaborated videos), fall back to a fresh signed-in TV /browse on the channel.
-            if out.subscribed < 0 && !out.channel_id.is_empty() {
+            // If TV /next did not include subscription state for this single-channel video,
+            // fall back to a fresh signed-in TV /browse on the channel.
+            if out.subscribed < 0 && out.channels.len() < 2 && !out.channel_id.is_empty() {
                 let br = post_as_account(
                     "browse",
                     &[("browseId", &out.channel_id)],

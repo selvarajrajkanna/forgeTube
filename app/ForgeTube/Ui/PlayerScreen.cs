@@ -1210,7 +1210,11 @@ namespace ForgeTube.Ui
             }
             Chip sub = ChipOf(Social.Subscribe);
             sub.Active = d.Subscribed == 1;
-            Widgets.SetVisible(sub.View, d.ChannelId.Length > 0);
+            Widgets.SetVisible(sub.View, !multiChannel && d.ChannelId.Length > 0);
+            if (chipIndex < 0 || chipIndex >= chips.Count || !chips[chipIndex].View.Visibility || !chips[chipIndex].Selectable)
+            {
+                chipIndex = 0;
+            }
             UpdateSocial();
         }
 
