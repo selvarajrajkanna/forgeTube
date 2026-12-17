@@ -385,6 +385,15 @@ typedef struct OmegaRustChapter {
     size_t title_len;
 } OmegaRustChapter;
 
+typedef struct OmegaRustChannelBadge {
+    const char* id;
+    size_t id_len;
+    const char* name;
+    size_t name_len;
+    const char* avatar;
+    size_t avatar_len;
+} OmegaRustChannelBadge;
+
 typedef struct OmegaRustChannelInfo {
     const char* title;
     size_t title_len;
@@ -393,6 +402,19 @@ typedef struct OmegaRustChannelInfo {
     const char* subscribers;
     size_t subscribers_len;
 } OmegaRustChannelInfo;
+
+typedef struct OmegaRustChannelAbout {
+    const char* name;
+    size_t name_len;
+    const char* description;
+    size_t description_len;
+    const char* joined_date;
+    size_t joined_date_len;
+    const char* view_count;
+    size_t view_count_len;
+    const char* subscribers;
+    size_t subscribers_len;
+} OmegaRustChannelAbout;
 
 typedef struct OmegaRustComment {
     const char* id;
@@ -483,6 +505,10 @@ bool omega_rust_yt_channel(const OmegaRustYtClient* client, const char* channel_
                            const OmegaRustFeedSinks* sinks,
                            void (*header_sink)(void*, const OmegaRustChannelInfo*), void* header_ctx,
                            OmegaRustStrSinkFn err_sink, void* err_ctx);
+bool omega_rust_yt_channel_about(const OmegaRustYtClient* client, const char* channel_id, size_t channel_id_len,
+                                 const OmegaRustCancel* cancel,
+                                 void (*about_sink)(void*, const OmegaRustChannelAbout*), void* about_ctx,
+                                 OmegaRustStrSinkFn err_sink, void* err_ctx);
 bool omega_rust_yt_browse(const OmegaRustYtClient* client, const char* browse_id, size_t browse_id_len,
                           const char* continuation, size_t continuation_len, const char* access_token,
                           size_t access_token_len, const OmegaRustCancel* cancel,
@@ -490,7 +516,8 @@ bool omega_rust_yt_browse(const OmegaRustYtClient* client, const char* browse_id
 bool omega_rust_yt_details(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
                            const char* access_token, size_t access_token_len, const OmegaRustCancel* cancel,
                            void (*meta_sink)(void*, const OmegaRustVideoDetailsMeta*),
-                           void (*chapter_sink)(void*, const OmegaRustChapter*), void* ctx,
+                           void (*chapter_sink)(void*, const OmegaRustChapter*),
+                           void (*channel_sink)(void*, const OmegaRustChannelBadge*), void* ctx,
                            OmegaRustStrSinkFn err_sink, void* err_ctx);
 bool omega_rust_yt_comments(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
                             const char* continuation, size_t continuation_len, const char* access_token,

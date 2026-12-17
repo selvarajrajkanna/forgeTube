@@ -166,6 +166,13 @@ pub struct Chapter {
     pub title: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelBadge {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoDetails {
     pub channel_id: String,
@@ -176,6 +183,7 @@ pub struct VideoDetails {
     pub like_count: String,
     pub subscribed: i32,
     pub chapters: Vec<Chapter>,
+    pub channels: Vec<ChannelBadge>,
 }
 
 impl Default for VideoDetails {
@@ -189,6 +197,7 @@ impl Default for VideoDetails {
             like_count: String::new(),
             subscribed: -1,
             chapters: Vec::new(),
+            channels: Vec::new(),
         }
     }
 }
@@ -197,6 +206,15 @@ impl Default for VideoDetails {
 pub struct ChannelInfo {
     pub title: String,
     pub avatar: String,
+    pub subscribers: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelAbout {
+    pub name: String,
+    pub description: String,
+    pub joined_date: String,
+    pub view_count: String,
     pub subscribers: String,
 }
 
@@ -272,6 +290,11 @@ pub(crate) struct YtClientInner {
     pub cached_comments_video_id: String,
     pub cached_comments_token: String,
     pub cached_comments_at: Option<Instant>,
+    pub cached_about_channel_id: String,
+    pub cached_about_token: String,
+    pub cached_about_title: String,
+    pub cached_about_desc: String,
+    pub cached_about_at: Option<Instant>,
 }
 
 pub struct YtClient {
@@ -391,6 +414,36 @@ impl YtClient {
         video_id.clone_into(&mut g.cached_comments_video_id);
         token.clone_into(&mut g.cached_comments_token);
         g.cached_comments_at = Some(Instant::now());
+    }
+
+    pub(crate) fn cached_about_hint(&self, channel_id: &str) -> (String, String, String) {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.cached_about_channel_id == channel_id
+            && let Some(at) = g.cached_about_at
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return (
+                g.cached_about_token.clone(),
+                g.cached_about_title.clone(),
+                g.cached_about_desc.clone(),
+            );
+        }
+        (String::new(), String::new(), String::new())
+    }
+
+    pub(crate) fn store_about_hint(&self, channel_id: &str, token: &str, title: &str, desc: &str) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        channel_id.clone_into(&mut g.cached_about_channel_id);
+        token.clone_into(&mut g.cached_about_token);
+        title.clone_into(&mut g.cached_about_title);
+        desc.clone_into(&mut g.cached_about_desc);
+        g.cached_about_at = Some(Instant::now());
     }
 
     pub fn warm_visitor(&self, cancel: Option<&CancelHandle>) -> Result<(), String> {

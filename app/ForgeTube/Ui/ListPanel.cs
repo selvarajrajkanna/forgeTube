@@ -12,13 +12,14 @@ namespace ForgeTube.Ui
         public class Item
         {
             public string Text, Detail, SubText, Badge;
+            public string AvatarUrl;   // non-null: show a circular channel icon instead of a checkmark
             public bool Checked;
         }
 
         private class RowViews
         {
             public View Root, Badge;
-            public ImageView Check;
+            public ImageView Check, Avatar;
             public TextLabel Text, Detail, SubText, BadgeText;
         }
 
@@ -47,8 +48,8 @@ namespace ForgeTube.Ui
             Hide();
         }
 
-        // Shows the list with its bottom-right corner at (right, bottom).
-        public void Open(string heading, List<Item> list, int right, int bottom, int width = 460)
+        // Shows the list with its bottom-right corner at (anchorX, bottom), or bottom-left when alignLeft is true.
+        public void Open(string heading, List<Item> list, int anchorX, int bottom, int width = 460, bool alignLeft = false)
         {
             foreach (RowViews r in rows)
             {
@@ -67,10 +68,34 @@ namespace ForgeTube.Ui
                 Item item = list[i];
                 var row = Widgets.Rounded(Color.Transparent, rowW, rowH, 12);
                 row.Position = new Position(Pad, i * LineH);
-                var check = Widgets.Icon("check", 26);
-                check.Position = new Position(14, (rowH - 26) / 2);
-                Widgets.SetVisible(check, item.Checked);
-                row.Add(check);
+                bool hasAvatar = item.AvatarUrl != null;
+                ImageView check = null;
+                ImageView avatar = null;
+                int textX = 50;
+                if (hasAvatar)
+                {
+                    avatar = Widgets.Round(
+                        new ImageView
+                        {
+                            Size = new Size(34, 34),
+                            Position = new Position(12, (rowH - 34) / 2),
+                            BackgroundColor = Theme.SurfaceHigh,
+                        },
+                        17);
+                    if (item.AvatarUrl.Length > 0)
+                    {
+                        Widgets.RoundedImage(avatar, item.AvatarUrl, 17, 34, 34);
+                    }
+                    row.Add(avatar);
+                    textX = 58;
+                }
+                else
+                {
+                    check = Widgets.Icon("check", 26);
+                    check.Position = new Position(14, (rowH - 26) / 2);
+                    Widgets.SetVisible(check, item.Checked);
+                    row.Add(check);
+                }
 
                 bool detail = !string.IsNullOrEmpty(item.Detail);
                 bool hasBadge = !string.IsNullOrEmpty(item.Badge);
@@ -79,16 +104,16 @@ namespace ForgeTube.Ui
                 int rightUsed = hasBadge ? badgeW + 20 : 12;
                 int subW = hasSub ? 175 : 0;
 
-                var text = Widgets.Label(item.Text, Theme.BodySize - 2, Theme.Text, rowW - 56 - rightUsed - (hasSub ? subW + 8 : 0), detail ? 28 : rowH);
+                var text = Widgets.Label(item.Text, Theme.BodySize - 2, Theme.Text, rowW - textX - 6 - rightUsed - (hasSub ? subW + 8 : 0), detail ? 28 : rowH);
                 text.VerticalAlignment = detail ? VerticalAlignment.Bottom : VerticalAlignment.Center;
-                text.Position = new Position(50, detail ? 2 : 0);
+                text.Position = new Position(textX, detail ? 2 : 0);
                 row.Add(text);
 
                 TextLabel detailLabel = null;
                 if (detail)
                 {
-                    detailLabel = Widgets.Label(item.Detail, Theme.SmallSize - 2, Theme.TextDim, rowW - 56 - rightUsed, 20);
-                    detailLabel.Position = new Position(50, 28);
+                    detailLabel = Widgets.Label(item.Detail, Theme.SmallSize - 2, Theme.TextDim, rowW - textX - 6 - rightUsed, 20);
+                    detailLabel.Position = new Position(textX, 28);
                     row.Add(detailLabel);
                 }
 
@@ -118,14 +143,14 @@ namespace ForgeTube.Ui
                 lines.Add(row);
                 rows.Add(new RowViews
                 {
-                    Root = row, Check = check, Text = text, Detail = detailLabel,
+                    Root = row, Check = check, Avatar = avatar, Text = text, Detail = detailLabel,
                     SubText = subLabel, Badge = badgeView, BadgeText = badgeLabel,
                 });
             }
             int visible = Math.Min(MaxVisible, list.Count);
             Size = new Size(width, Top + visible * LineH + 12);
             clip.Size = new Size(width, visible * LineH);
-            Position = new Position(right - width, bottom - SizeHeight);
+            Position = new Position(alignLeft ? anchorX : anchorX - width, bottom - SizeHeight);
             lines.PositionY = 0;
             Show();
             Refresh(false);
@@ -144,7 +169,10 @@ namespace ForgeTube.Ui
                 bool f = i == Index;
                 RowViews r = rows[i];
                 r.Root.BackgroundColor = f ? Theme.CardInfoFocused : Color.Transparent;
-                r.Check.Color = f ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
+                if (r.Check != null)
+                {
+                    r.Check.Color = f ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
+                }
                 r.Text.TextColor = f ? Theme.CardTextFocused : Theme.Text;
                 if (r.Detail != null)
                 {

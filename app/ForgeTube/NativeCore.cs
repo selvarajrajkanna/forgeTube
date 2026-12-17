@@ -104,7 +104,7 @@ namespace ForgeTube
         private static delegate* unmanaged[Cdecl]<IntPtr, double, int> _playerSetRate;
         private static delegate* unmanaged[Cdecl]<IntPtr, int, void> _playerSetAudioDelay;
         private static delegate* unmanaged[Cdecl]<IntPtr, PlayerStats*, void> _playerGetStats;
-        private static delegate* unmanaged[Cdecl]<byte*, IntPtr> _ytSuggest, _reportUpload, _authPoll, _ytDetails, _sbSegments, _authSwitch;
+        private static delegate* unmanaged[Cdecl]<byte*, IntPtr> _ytSuggest, _reportUpload, _authPoll, _ytDetails, _ytChannelAbout, _sbSegments, _authSwitch;
         private static delegate* unmanaged[Cdecl]<byte*, byte*, IntPtr> _ytPostComment;
         private static delegate* unmanaged[Cdecl]<byte*, byte*, byte*, IntPtr> _ytPostReply, _ytCommentAction;
         private static delegate* unmanaged[Cdecl]<byte*, int, IntPtr> _ytSubscribe;
@@ -161,6 +161,7 @@ namespace ForgeTube
             _ytDetails = (delegate* unmanaged[Cdecl]<byte*, IntPtr>)Export("omega_yt_details");
             _ytSubscribe = (delegate* unmanaged[Cdecl]<byte*, int, IntPtr>)Export("omega_yt_subscribe");
             _ytChannel = (delegate* unmanaged[Cdecl]<byte*, byte*, uint*, IntPtr>)Export("omega_yt_channel");
+            _ytChannelAbout = (delegate* unmanaged[Cdecl]<byte*, IntPtr>)Export("omega_yt_channel_about");
             _ytComments = (delegate* unmanaged[Cdecl]<byte*, byte*, uint*, IntPtr>)Export("omega_yt_comments");
             _ytPostComment = (delegate* unmanaged[Cdecl]<byte*, byte*, IntPtr>)Export("omega_yt_post_comment");
             _ytPostReply = (delegate* unmanaged[Cdecl]<byte*, byte*, byte*, IntPtr>)Export("omega_yt_post_reply");
@@ -418,6 +419,7 @@ namespace ForgeTube
         public static IntPtr YtPostReply(string videoId, string commentId, string text) => CallPtrSSS(_ytPostReply, videoId, commentId, text);
         public static IntPtr YtCommentAction(string videoId, string commentId, string action) => CallPtrSSS(_ytCommentAction, videoId, commentId, action);
         public static IntPtr YtChannel(string channelId, string continuation, out uint len) => CallBinSS(_ytChannel, channelId, continuation, out len);
+        public static IntPtr YtChannelAbout(string channelId) => CallPtrS(_ytChannelAbout, channelId);
         public static IntPtr AuthAccount() => _authAccount();
         public static IntPtr AuthAccounts() => _authAccounts();
         public static IntPtr AuthSwitch(string id) => CallPtrS(_authSwitch, id);

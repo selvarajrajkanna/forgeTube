@@ -112,16 +112,25 @@ struct Chapter {
     std::string title;
 };
 
+struct ChannelBadge {
+    std::string id, name, avatar;
+};
+
 struct VideoDetails {
     std::string channel_id, channel, channel_avatar, subscribers;  // subscribers: display text ("1,2 M d'abonnés")
     std::string date;           // display text ("12 mars 2023")
     std::string like_count;     // display count ("12K", "1,2 M"), empty when hidden/unavailable
     int subscribed = -1;        // 1 / 0, -1 unknown
     std::vector<Chapter> chapters;
+    std::vector<ChannelBadge> channels;
 };
 
 struct ChannelInfo {
     std::string title, avatar, subscribers;
+};
+
+struct ChannelAbout {
+    std::string name, description, joined_date, view_count, subscribers;
 };
 
 // A top-level comment of a video (texts as YouTube displays them, in the request language).
@@ -183,6 +192,8 @@ public:
     // A channel's videos tab (WEB browse), newest first; the first page also fills the channel header.
     bool channel(const std::string& channel_id, const std::string& continuation, Feed& out, struct ChannelInfo& header,
                  std::string& error);
+    // A channel's About metadata (name, full description, created/joined date, total views).
+    bool channel_about(const std::string& channel_id, struct ChannelAbout& out, std::string& error);
     // Comments of a video (WEB "next"): continuation empty = the first page (top comments) with the header;
     // else a page continuation or one of the sort tokens.
     // access_token (may be empty): also fills the account's votes (Comment::liked / disliked). A reply_token as

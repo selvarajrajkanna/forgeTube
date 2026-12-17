@@ -80,6 +80,17 @@ namespace ForgeTube.Data
         public Dictionary<string, string> Translations = new Dictionary<string, string>();  // code -> name
     }
 
+    public class ChannelBadge
+    {
+        public string Id = "", Name = "", Avatar = "";
+    }
+
+    public class ChannelAbout
+    {
+        public string Name = "", Description = "", JoinedDate = "", ViewCount = "", Subscribers = "";
+        public string Error;
+    }
+
     // Watch-page details and the account's state for the playing video.
     public class VideoDetails
     {
@@ -87,6 +98,7 @@ namespace ForgeTube.Data
         public string LikeCount = "";              // display count ("12K"), empty when unavailable
         public int Subscribed = -1;                // 1 / 0 / -1 unknown
         public List<VideoChapter> Chapters = new List<VideoChapter>();
+        public List<ChannelBadge> Channels = new List<ChannelBadge>();
         public string Error;
     }
 
@@ -248,6 +260,23 @@ namespace ForgeTube.Data
             RunScoped(scope, () => ParsePageBin(NativeCore.YtChannel(channelId, continuation ?? "", out uint len), len),
                       () => new FeedPage { Error = "cancelled" });
 
+        public static Task<ChannelAbout> ChannelAbout(string channelId, AsyncScope scope = null)
+        {
+            return RunScoped(scope, () => ParseNative(
+                NativeCore.YtChannelAbout(channelId),
+                root => new ChannelAbout
+                {
+                    Name = Json.Str(root, "name"),
+                    Description = Json.Str(root, "description"),
+                    JoinedDate = Json.Str(root, "joinedDate"),
+                    ViewCount = Json.Str(root, "viewCount"),
+                    Subscribers = Json.Str(root, "subscribers"),
+                    Error = Json.Str(root, "error", null),
+                },
+                err => new ChannelAbout { Error = err }),
+                () => new ChannelAbout { Error = "cancelled" });
+        }
+
         public static Task<VideoDetails> Details(string videoId, AsyncScope scope = null)
         {
             return RunScoped(scope, () => ParseNative(
@@ -273,6 +302,19 @@ namespace ForgeTube.Data
                             }
                         }
                         d.Chapters.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
+                    }
+                    if (Json.TryArr(root, "channels", out JsonElement channelsArr))
+                    {
+                        foreach (JsonElement o in channelsArr.EnumerateArray())
+                        {
+                            string id = Json.Str(o, "id").Trim();
+                            string name = Json.Str(o, "name").Trim();
+                            string avatar = Json.Str(o, "avatar").Trim();
+                            if (id.Length > 0 || name.Length > 0)
+                            {
+                                d.Channels.Add(new ChannelBadge { Id = id, Name = name, Avatar = avatar });
+                            }
+                        }
                     }
                     return d;
                 },

@@ -5,8 +5,9 @@ use crate::{StrSinkFn, emit_str, str_from_raw};
 
 use super::player::DecipherOps;
 use super::{
-    AccountInfo, CaptionCue, CaptionTrack, ChannelInfo, Chapter, Comment, CommentPage, Feed,
-    FeedItem, Format, VideoDetails, VideoInfo, YtClient, comments, details, feeds,
+    AccountInfo, CaptionCue, CaptionTrack, ChannelAbout, ChannelBadge, ChannelInfo, Chapter,
+    Comment, CommentPage, Feed, FeedItem, Format, VideoDetails, VideoInfo, YtClient, comments,
+    details, feeds,
 };
 
 #[inline]
@@ -245,11 +246,35 @@ pub struct FfiChapter {
 }
 
 #[repr(C)]
+pub struct FfiChannelBadge {
+    pub id: *const c_char,
+    pub id_len: usize,
+    pub name: *const c_char,
+    pub name_len: usize,
+    pub avatar: *const c_char,
+    pub avatar_len: usize,
+}
+
+#[repr(C)]
 pub struct FfiChannelInfo {
     pub title: *const c_char,
     pub title_len: usize,
     pub avatar: *const c_char,
     pub avatar_len: usize,
+    pub subscribers: *const c_char,
+    pub subscribers_len: usize,
+}
+
+#[repr(C)]
+pub struct FfiChannelAbout {
+    pub name: *const c_char,
+    pub name_len: usize,
+    pub description: *const c_char,
+    pub description_len: usize,
+    pub joined_date: *const c_char,
+    pub joined_date_len: usize,
+    pub view_count: *const c_char,
+    pub view_count_len: usize,
     pub subscribers: *const c_char,
     pub subscribers_len: usize,
 }
@@ -525,6 +550,7 @@ unsafe fn emit_feed(sinks: *const FfiFeedSinks, feed: &Feed) {
 unsafe fn emit_details(
     meta_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiVideoDetailsMeta)>,
     chapter_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChapter)>,
+    channel_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChannelBadge)>,
     ctx: *mut c_void,
     d: &VideoDetails,
 ) {
@@ -558,6 +584,20 @@ unsafe fn emit_details(
             unsafe { cb(ctx, &raw const fc) };
         }
     }
+    if let Some(cb) = channel_sink {
+        for ChannelBadge { id, name, avatar } in &d.channels {
+            let fb = FfiChannelBadge {
+                id: id.as_ptr().cast(),
+                id_len: id.len(),
+                name: name.as_ptr().cast(),
+                name_len: name.len(),
+                avatar: avatar.as_ptr().cast(),
+                avatar_len: avatar.len(),
+            };
+            // SAFETY: Synchronous callback.
+            unsafe { cb(ctx, &raw const fb) };
+        }
+    }
 }
 
 unsafe fn emit_channel_info(
@@ -576,6 +616,29 @@ unsafe fn emit_channel_info(
         };
         // SAFETY: Synchronous callback.
         unsafe { cb(ctx, &raw const fi) };
+    }
+}
+
+unsafe fn emit_channel_about(
+    sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChannelAbout)>,
+    ctx: *mut c_void,
+    about: &ChannelAbout,
+) {
+    if let Some(cb) = sink {
+        let fa = FfiChannelAbout {
+            name: about.name.as_ptr().cast(),
+            name_len: about.name.len(),
+            description: about.description.as_ptr().cast(),
+            description_len: about.description.len(),
+            joined_date: about.joined_date.as_ptr().cast(),
+            joined_date_len: about.joined_date.len(),
+            view_count: about.view_count.as_ptr().cast(),
+            view_count_len: about.view_count.len(),
+            subscribers: about.subscribers.as_ptr().cast(),
+            subscribers_len: about.subscribers.len(),
+        };
+        // SAFETY: Synchronous callback.
+        unsafe { cb(ctx, &raw const fa) };
     }
 }
 
@@ -983,6 +1046,40 @@ pub unsafe extern "C" fn omega_rust_yt_channel(
 /// All non-null pointers must be valid for the duration of the FFI call.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_channel_about(
+    client: *const YtClient,
+    channel_id: *const c_char,
+    channel_id_len: usize,
+    cancel: *const CancelHandle,
+    about_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChannelAbout)>,
+    about_ctx: *mut c_void,
+    err_sink: Option<StrSinkFn>,
+    err_ctx: *mut c_void,
+) -> bool {
+    if client.is_null() {
+        return false;
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let cid = unsafe { str_from_raw(channel_id, channel_id_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).channel_about(&cid, opt_cancel(cancel)) } {
+        Ok(about) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_channel_about(about_sink, about_ctx, &about) };
+            true
+        }
+        Err(e) => {
+            // SAFETY: Guaranteed by caller contract.
+            unsafe { emit_str(err_sink, err_ctx, &e) };
+            false
+        }
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn omega_rust_yt_browse(
     client: *const YtClient,
     browse_id: *const c_char,
@@ -1033,6 +1130,7 @@ pub unsafe extern "C" fn omega_rust_yt_details(
     cancel: *const CancelHandle,
     meta_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiVideoDetailsMeta)>,
     chapter_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChapter)>,
+    channel_sink: Option<unsafe extern "C" fn(*mut c_void, *const FfiChannelBadge)>,
     ctx: *mut c_void,
     err_sink: Option<StrSinkFn>,
     err_ctx: *mut c_void,
@@ -1048,7 +1146,7 @@ pub unsafe extern "C" fn omega_rust_yt_details(
     match unsafe { (*client).details(&vid, &tok, opt_cancel(cancel)) } {
         Ok(d) => {
             // SAFETY: Guaranteed by caller contract.
-            unsafe { emit_details(meta_sink, chapter_sink, ctx, &d) };
+            unsafe { emit_details(meta_sink, chapter_sink, channel_sink, ctx, &d) };
             true
         }
         Err(e) => {

@@ -36,12 +36,13 @@ namespace ForgeTube.Ui
         private enum Focus { Hidden, Actions, Timeline, Buttons, Playlist, Suggestions, Panel, Comments, UpNext }
         private enum Social { Channel, Subscribe, Like }
 
-        // A pill of the actions row: icon or avatar, then text; sized from its text.
+        // A pill of the actions row: icon or avatar(s), then text; sized from its text.
         private class Chip
         {
             public Social Kind;
             public View View;
             public ImageView Image;
+            public ImageView SecondImage;   // collaborating channel's grouped avatar (multi-channel videos)
             public TextLabel Label;
             public bool Active;      // subscribed
             public bool Selectable = true;
@@ -272,6 +273,8 @@ namespace ForgeTube.Ui
         private CommentsPanel commentsPanel;
         private bool hdrUiMode;
         private Focus focus = Focus.Hidden;
+        private Focus panelReturnFocus = Focus.Buttons;
+        private List<ChannelBadge> pickerChannels;
         private int buttonIndex;
         private Action panelKind;
         private Animation slide;
@@ -1042,9 +1045,14 @@ namespace ForgeTube.Ui
                                   PivotPoint = Tizen.NUI.PivotPoint.Center, PositionUsesPivotPoint = false };
             Widgets.Round(view, ChipH / 2f);
             ImageView image = null;
+            ImageView secondImage = null;
             if (kind == Social.Channel)
             {
                 image = Widgets.Round(new ImageView { Size = new Size(24, 24), Position = new Position(6, 6), BackgroundColor = Theme.SurfaceHigh }, 12);
+                secondImage = Widgets.Round(new ImageView { Size = new Size(24, 24), Position = new Position(22, 6), BackgroundColor = Theme.SurfaceHigh }, 12);
+                secondImage.BorderlineWidth = 2f;
+                secondImage.BorderlineColor = M3Surface;
+                secondImage.Hide();
             }
             else if (icon != null)
             {
@@ -1054,12 +1062,16 @@ namespace ForgeTube.Ui
             {
                 view.Add(image);
             }
-            var label = Widgets.Label(text, Theme.SmallSize - 1, Theme.Text, 380, ChipH);
+            if (secondImage != null)
+            {
+                view.Add(secondImage);
+            }
+            var label = Widgets.Label(text, Theme.SmallSize - 1, Theme.Text, 440, ChipH);
             label.VerticalAlignment = VerticalAlignment.Center;
             label.Position = new Position(image != null ? (kind == Social.Channel ? 36 : 38) : 16, 0);
             view.Add(label);
             chipsHost.Add(view);
-            var chip = new Chip { Kind = kind, View = view, Image = image, Label = label, Selectable = selectable };
+            var chip = new Chip { Kind = kind, View = view, Image = image, SecondImage = secondImage, Label = label, Selectable = selectable };
             chips.Add(chip);
             return chip;
         }
@@ -1074,10 +1086,15 @@ namespace ForgeTube.Ui
                 {
                     continue;
                 }
+                if (c.Kind == Social.Channel)
+                {
+                    c.Label.PositionX = c.SecondImage != null && c.SecondImage.Visibility ? 52 : 36;
+                }
                 string text = c.Label.Text ?? "";
                 int textW = Math.Max(48, (int)Math.Ceiling(text.Length * (Theme.SmallSize - 1) * 0.66f) + 12);
                 int width = (int)c.Label.PositionX + textW + 14;
-                width = Math.Min(c.Kind == Social.Channel ? 380 : 240, width);
+                int maxChannelW = c.SecondImage != null && c.SecondImage.Visibility ? 440 : 380;
+                width = Math.Min(c.Kind == Social.Channel ? maxChannelW : 240, width);
                 c.View.SizeWidth = width;
                 c.Label.Ellipsis = c.Kind == Social.Channel;
                 c.Label.SizeWidth = width - c.Label.PositionX - 10;
@@ -1094,8 +1111,13 @@ namespace ForgeTube.Ui
                 Chip c = chips[i];
                 bool f = focus == Focus.Actions && i == chipIndex && c.Selectable;
                 // Unfocused: Material 3 tonal pills, red "Subscribe" as on YouTube.
-                c.View.BackgroundColor = f ? Theme.CardInfoFocused
-                                       : c.Kind == Social.Subscribe && !c.Active ? Theme.Accent : M3Surface;
+                Color bg = f ? Theme.CardInfoFocused
+                             : c.Kind == Social.Subscribe && !c.Active ? Theme.Accent : M3Surface;
+                c.View.BackgroundColor = bg;
+                if (c.SecondImage != null)
+                {
+                    c.SecondImage.BorderlineColor = bg;
+                }
                 c.Label.TextColor = f ? Theme.CardTextFocused : Theme.Text;
                 c.View.Scale = f ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One;
             }
@@ -1152,13 +1174,39 @@ namespace ForgeTube.Ui
             }
             SetMeta(MetaLine());
             Chip channel = ChipOf(Social.Channel);
-            if (d.Channel.Length > 0)
+            bool multiChannel = d.Channels != null && d.Channels.Count >= 2;
+            string channelLabel = d.Channel;
+            if (multiChannel && string.IsNullOrEmpty(channelLabel))
             {
-                channel.Label.Text = d.Subscribers.Length > 0 ? d.Channel + "  ·  " + d.Subscribers : d.Channel;
+                channelLabel = d.Channels.Count == 2
+                    ? d.Channels[0].Name + " & " + d.Channels[1].Name
+                    : d.Channels[0].Name + " & " + T("{0} more", d.Channels.Count - 1);
             }
-            if (d.ChannelAvatar.Length > 0)
+            if (channelLabel.Length > 0)
             {
-                Widgets.RoundedImage(channel.Image, d.ChannelAvatar, 12, 24, 24);
+                channel.Label.Text = d.Subscribers.Length > 0 ? channelLabel + "  ·  " + d.Subscribers : channelLabel;
+            }
+            string firstAvatar = multiChannel && !string.IsNullOrEmpty(d.Channels[0].Avatar)
+                ? d.Channels[0].Avatar
+                : d.ChannelAvatar;
+            if (!string.IsNullOrEmpty(firstAvatar))
+            {
+                Widgets.RoundedImage(channel.Image, firstAvatar, 12, 24, 24);
+            }
+            if (channel.SecondImage != null)
+            {
+                if (multiChannel)
+                {
+                    if (!string.IsNullOrEmpty(d.Channels[1].Avatar))
+                    {
+                        Widgets.RoundedImage(channel.SecondImage, d.Channels[1].Avatar, 12, 24, 24);
+                    }
+                    channel.SecondImage.Show();
+                }
+                else
+                {
+                    channel.SecondImage.Hide();
+                }
             }
             Chip sub = ChipOf(Social.Subscribe);
             sub.Active = d.Subscribed == 1;
@@ -1184,6 +1232,15 @@ namespace ForgeTube.Ui
             }
             if (c.Kind == Social.Channel)
             {
+                if (details?.Channels != null)
+                {
+                    var valid = details.Channels.FindAll(ch => !string.IsNullOrEmpty(ch.Id));
+                    if (valid.Count >= 2)
+                    {
+                        OpenChannelPicker(valid);
+                        return;
+                    }
+                }
                 string id = details != null && details.ChannelId.Length > 0 ? details.ChannelId : info.ChannelId;
                 if (string.IsNullOrEmpty(id))
                 {
@@ -2909,7 +2966,7 @@ namespace ForgeTube.Ui
                             break;
                         case "Return":
                             ActivateChip(chips[chipIndex]);
-                            if (closing)
+                            if (closing || focus != Focus.Actions)
                             {
                                 return true;
                             }
@@ -3130,8 +3187,29 @@ namespace ForgeTube.Ui
 
         // ---------------------------------------------------------------- option panels
 
+        private void OpenChannelPicker(List<ChannelBadge> channels)
+        {
+            pickerChannels = channels;
+            panelReturnFocus = Focus.Actions;
+            var items = new List<ListPanel.Item>(channels.Count);
+            foreach (ChannelBadge ch in channels)
+            {
+                items.Add(new ListPanel.Item
+                {
+                    Text = !string.IsNullOrEmpty(ch.Name) ? ch.Name : ch.Id,
+                    AvatarUrl = ch.Avatar ?? "",
+                });
+            }
+            tooltip?.Hide();
+            EnsurePanel();
+            panel.Open(T("Channels"), items, ProgressX, ActionsY - 14, 480, alignLeft: true);
+            focus = Focus.Panel;
+        }
+
         private void OpenPanel(Action kind)
         {
+            pickerChannels = null;
+            panelReturnFocus = Focus.Buttons;
             panelKind = kind;
             var items = new List<ListPanel.Item>();
             string title = "";
@@ -3235,7 +3313,10 @@ namespace ForgeTube.Ui
                     return;
                 case "Return":
                     PanelChoose(panel.Index);
-                    ClosePanel();
+                    if (!closing)
+                    {
+                        ClosePanel();
+                    }
                     return;
                 case "XF86Back":
                 case "Escape":
@@ -3246,6 +3327,18 @@ namespace ForgeTube.Ui
 
         private void PanelChoose(int i)
         {
+            if (pickerChannels != null)
+            {
+                if (i >= 0 && i < pickerChannels.Count)
+                {
+                    ChannelBadge ch = pickerChannels[i];
+                    pickerChannels = null;
+                    panel?.Hide();
+                    int subState = details != null && ch.Id == details.ChannelId ? details.Subscribed : -1;
+                    App.Replace(new ChannelScreen(App, ch.Id, ch.Name, ch.Avatar, subState));
+                }
+                return;
+            }
             PlayerOptions p = App.Config.Player;
             switch (panelKind)
             {
@@ -3312,8 +3405,9 @@ namespace ForgeTube.Ui
 
         private void ClosePanel()
         {
+            pickerChannels = null;
             panel?.Hide();
-            focus = Focus.Buttons;
+            focus = panelReturnFocus;
             ShowChrome(Focus.Hidden);
         }
 

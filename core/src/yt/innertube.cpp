@@ -188,6 +188,16 @@ void channel_info_cb(void* ctx, const OmegaRustChannelInfo* c) {
     out->subscribers = to_str(c->subscribers, c->subscribers_len);
 }
 
+void channel_about_cb(void* ctx, const OmegaRustChannelAbout* a) {
+    if (!ctx || !a) return;
+    auto* out = static_cast<ChannelAbout*>(ctx);
+    out->name = to_str(a->name, a->name_len);
+    out->description = to_str(a->description, a->description_len);
+    out->joined_date = to_str(a->joined_date, a->joined_date_len);
+    out->view_count = to_str(a->view_count, a->view_count_len);
+    out->subscribers = to_str(a->subscribers, a->subscribers_len);
+}
+
 void details_meta_cb(void* ctx, const OmegaRustVideoDetailsMeta* m) {
     if (!ctx || !m) return;
     auto* out = static_cast<VideoDetails*>(ctx);
@@ -203,6 +213,12 @@ void details_meta_cb(void* ctx, const OmegaRustVideoDetailsMeta* m) {
 void details_chapter_cb(void* ctx, const OmegaRustChapter* ch) {
     if (!ctx || !ch) return;
     static_cast<VideoDetails*>(ctx)->chapters.push_back({ch->start_ms, to_str(ch->title, ch->title_len)});
+}
+
+void details_channel_cb(void* ctx, const OmegaRustChannelBadge* ch) {
+    if (!ctx || !ch) return;
+    static_cast<VideoDetails*>(ctx)->channels.push_back(
+        {to_str(ch->id, ch->id_len), to_str(ch->name, ch->name_len), to_str(ch->avatar, ch->avatar_len)});
 }
 
 Comment from_ffi_comment(const OmegaRustComment& c) {
@@ -348,7 +364,8 @@ bool Client::details(const std::string& video_id, const std::string& access_toke
     out = VideoDetails{};
     error.clear();
     return omega_rust_yt_details(raw_, video_id.data(), video_id.size(), access_token.data(), access_token.size(),
-                                 current_cancel(), &details_meta_cb, &details_chapter_cb, &out, &str_sink, &error);
+                                 current_cancel(), &details_meta_cb, &details_chapter_cb, &details_channel_cb, &out,
+                                 &str_sink, &error);
 }
 
 bool Client::channel(const std::string& channel_id, const std::string& continuation, Feed& out, ChannelInfo& header,
@@ -360,6 +377,14 @@ bool Client::channel(const std::string& channel_id, const std::string& continuat
     OmegaRustFeedSinks sinks = make_feed_sinks(out);
     return omega_rust_yt_channel(raw_, channel_id.data(), channel_id.size(), continuation.data(), continuation.size(),
                                  current_cancel(), &sinks, &channel_info_cb, &header, &str_sink, &error);
+}
+
+bool Client::channel_about(const std::string& channel_id, ChannelAbout& out, std::string& error) {
+    net::ensure_init();
+    out = ChannelAbout{};
+    error.clear();
+    return omega_rust_yt_channel_about(raw_, channel_id.data(), channel_id.size(), current_cancel(), &channel_about_cb,
+                                       &out, &str_sink, &error);
 }
 
 bool Client::comments(const std::string& video_id, const std::string& continuation, const std::string& access_token,

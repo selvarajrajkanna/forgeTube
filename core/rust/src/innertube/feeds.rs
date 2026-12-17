@@ -8,11 +8,11 @@ use crate::net_core::{CancelHandle, log_msg};
 use crate::remote_config;
 
 use super::{
-    ChannelInfo, Feed, FeedItem, MAX_BODY_BYTES, ProfScope, Shelf, YtClient, client_def,
-    client_headers, dump_body, ensure_visitor, fetch_watch_next_cached, http_error,
+    ChannelAbout, ChannelInfo, Feed, FeedItem, MAX_BODY_BYTES, ProfScope, Shelf, YtClient,
+    client_def, client_headers, dump_body, ensure_visitor, fetch_watch_next_cached, http_error,
     is_ignored_branch, parse_yt_json, post_as_account, post_as_account_async, res_ok,
-    seed_visitor_from_response, yarr, ybool, ycontains_str, yfind, yobj, ystr, ystr_opt, ysv,
-    ytext, ythumb, ywatched,
+    seed_visitor_from_response, trimmed, yarr, ybool, ycontains_str, yfind, yobj, ystr, ystr_opt,
+    ysv, ytext, ythumb, ywatched,
 };
 
 fn already_listed(out: &Feed, item: &FeedItem) -> bool {
@@ -351,6 +351,92 @@ fn texts_under(node: &Value, key: &str, out: &mut Vec<String>) {
     }
 }
 
+fn field_text(obj: &Value, key: &str) -> String {
+    let Some(v) = obj.as_object().and_then(|o| o.get(key)) else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return trimmed(s);
+    }
+    trimmed(&ytext(Some(v)))
+}
+
+pub(crate) fn extract_about_token(root: &Value) -> String {
+    if let Some(page) = yfind(root, "pageHeaderViewModel") {
+        // Modern YouTube web puts the "About" continuation token on the description preview
+        // (or attribution) showEngagementPanelEndpoint / showDialogCommand inside pageHeaderViewModel.
+        for key in [
+            "description",
+            "attribution",
+            "showEngagementPanelEndpoint",
+            "showDialogCommand",
+        ] {
+            if let Some(branch) = yfind(page, key)
+                && let Some(cc) = yfind(branch, "continuationCommand")
+            {
+                let tok = ystr(cc, "token");
+                if !tok.is_empty() {
+                    return tok;
+                }
+            }
+        }
+        if let Some(cc) = yfind(page, "continuationCommand") {
+            let tok = ystr(cc, "token");
+            if !tok.is_empty() {
+                return tok;
+            }
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn parse_channel_about(root: &Value, out: &mut ChannelAbout) {
+    if let Some(meta) = yfind(root, "channelMetadataRenderer") {
+        if out.name.is_empty() {
+            out.name = field_text(meta, "title");
+        }
+        if out.description.is_empty() {
+            out.description = field_text(meta, "description");
+        }
+    }
+    if let Some(about) = yfind(root, "aboutChannelViewModel") {
+        let desc = field_text(about, "description");
+        if !desc.is_empty() {
+            out.description = desc;
+        }
+        let joined = field_text(about, "joinedDateText");
+        if !joined.is_empty() {
+            out.joined_date = joined;
+        }
+        let views = field_text(about, "viewCountText");
+        if !views.is_empty() {
+            out.view_count = views;
+        }
+        let subs = field_text(about, "subscriberCountText");
+        if !subs.is_empty() {
+            out.subscribers = subs;
+        }
+        let title = field_text(about, "title");
+        if out.name.is_empty() && !title.is_empty() {
+            out.name = title;
+        }
+    }
+    if let Some(full) = yfind(root, "channelAboutFullMetadataRenderer") {
+        if out.name.is_empty() {
+            out.name = field_text(full, "title");
+        }
+        if out.description.is_empty() {
+            out.description = field_text(full, "description");
+        }
+        if out.joined_date.is_empty() {
+            out.joined_date = field_text(full, "joinedDateText");
+        }
+        if out.view_count.is_empty() {
+            out.view_count = field_text(full, "viewCountText");
+        }
+    }
+}
+
 fn contains_any(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| s.contains(w))
 }
@@ -674,9 +760,11 @@ impl YtClient {
         let mut out = Feed::default();
         let mut header = ChannelInfo::default();
         collect(&root, &mut out, None);
+        let mut about_desc = String::new();
         if let Some(meta) = yfind(&root, "channelMetadataRenderer") {
             header.title = ystr(meta, "title");
             header.avatar = ythumb(yobj(meta, "avatar"));
+            about_desc = field_text(meta, "description");
         }
         if let Some(page) = yfind(&root, "pageHeaderViewModel") {
             let mut parts = Vec::new();
@@ -685,6 +773,12 @@ impl YtClient {
                 if contains_any(&p, &["abonn", "subscriber"]) {
                     header.subscribers = p;
                 }
+            }
+        }
+        if continuation.is_empty() {
+            let about_tok = extract_about_token(&root);
+            if !about_tok.is_empty() || !header.title.is_empty() || !about_desc.is_empty() {
+                self.store_about_hint(channel_id, &about_tok, &header.title, &about_desc);
             }
         }
         for item in &mut out.items {
@@ -697,6 +791,60 @@ impl YtClient {
             }
         }
         Ok((out, header))
+    }
+
+    pub fn channel_about(
+        &self,
+        channel_id: &str,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<ChannelAbout, String> {
+        let _prof = ProfScope::new(c"yt.channel_about");
+        let (visitor, web_ver) = ensure_visitor(cancel)?;
+        let def = client_def("search", &visitor, &web_ver);
+        let headers = client_headers(&def, &visitor);
+        let (cached_tok, cached_title, cached_desc) = self.cached_about_hint(channel_id);
+        let mut out = ChannelAbout {
+            name: cached_title,
+            description: cached_desc,
+            ..ChannelAbout::default()
+        };
+
+        let fetch_browse = |fields: &[(&str, &str)]| -> Result<Value, String> {
+            let body = dump_body(&def, fields);
+            let res = fetch_blocking(
+                "POST",
+                "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                &headers,
+                &body,
+                MAX_BODY_BYTES,
+                cancel,
+            );
+            if !res_ok(&res) {
+                return Err(http_error("channel_about", &res));
+            }
+            parse_yt_json(&res.body, false).map_err(|_| "channel_about: invalid json".to_owned())
+        };
+
+        if !cached_tok.is_empty()
+            && let Ok(root) = fetch_browse(&[("continuation", &cached_tok)])
+        {
+            parse_channel_about(&root, &mut out);
+        }
+
+        if out.joined_date.is_empty() && out.view_count.is_empty() {
+            let root = fetch_browse(&[("browseId", channel_id), ("params", "EgVhYm91dA==")])?;
+            parse_channel_about(&root, &mut out);
+            if out.joined_date.is_empty() && out.view_count.is_empty() {
+                let tok = extract_about_token(&root);
+                if !tok.is_empty()
+                    && tok != cached_tok
+                    && let Ok(about_root) = fetch_browse(&[("continuation", &tok)])
+                {
+                    parse_channel_about(&about_root, &mut out);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn browse(
@@ -850,5 +998,102 @@ mod tests {
         assert_eq!(feed.shelves[0].items.len(), 1);
         assert_eq!(feed.shelves[0].continuation, "ROW_TOK");
         assert_eq!(feed.continuation, "PAGE_TOK");
+    }
+
+    #[test]
+    fn extract_about_token_and_parse_about_view_model() {
+        let page = json!({
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "description": {
+                                "descriptionPreviewViewModel": {
+                                    "rendererContext": {
+                                        "commandContext": {
+                                            "onTap": {
+                                                "innertubeCommand": {
+                                                    "showEngagementPanelEndpoint": {
+                                                        "engagementPanel": {
+                                                            "engagementPanelSectionListRenderer": {
+                                                                "content": {
+                                                                    "sectionListRenderer": {
+                                                                        "contents": [{
+                                                                            "itemSectionRenderer": {
+                                                                                "contents": [{
+                                                                                    "continuationItemRenderer": {
+                                                                                        "continuationEndpoint": {
+                                                                                            "continuationCommand": {
+                                                                                                "token": "ABOUT_TOK_123"
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }]
+                                                                            }
+                                                                        }]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(extract_about_token(&page), "ABOUT_TOK_123");
+
+        let about_resp = json!({
+            "onResponseReceivedEndpoints": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "aboutChannelRenderer": {
+                            "metadata": {
+                                "aboutChannelViewModel": {
+                                    "description": "Official channel description.",
+                                    "joinedDateText": { "content": "Joined Mar 15, 2014" },
+                                    "viewCountText": "1,234,567,890 views",
+                                    "subscriberCountText": "10M subscribers"
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let mut about = ChannelAbout {
+            name: "Acme TV".to_owned(),
+            ..ChannelAbout::default()
+        };
+        parse_channel_about(&about_resp, &mut about);
+        assert_eq!(about.name, "Acme TV");
+        assert_eq!(about.description, "Official channel description.");
+        assert_eq!(about.joined_date, "Joined Mar 15, 2014");
+        assert_eq!(about.view_count, "1,234,567,890 views");
+        assert_eq!(about.subscribers, "10M subscribers");
+    }
+
+    #[test]
+    fn parse_channel_about_supports_legacy_full_metadata() {
+        let legacy = json!({
+            "channelAboutFullMetadataRenderer": {
+                "title": { "simpleText": "Classic Channel" },
+                "description": { "simpleText": "Legacy bio text" },
+                "joinedDateText": { "runs": [{ "text": "Joined " }, { "text": "Jan 2, 2010" }] },
+                "viewCountText": { "simpleText": "500,000 views" }
+            }
+        });
+        let mut about = ChannelAbout::default();
+        parse_channel_about(&legacy, &mut about);
+        assert_eq!(about.name, "Classic Channel");
+        assert_eq!(about.description, "Legacy bio text");
+        assert_eq!(about.joined_date, "Joined Jan 2, 2010");
+        assert_eq!(about.view_count, "500,000 views");
     }
 }

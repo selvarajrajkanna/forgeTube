@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 using ForgeTube.Data;
 using Tizen.NUI;
@@ -6,20 +7,30 @@ using static ForgeTube.I18n;
 
 namespace ForgeTube.Ui
 {
-    // A channel: header (avatar, name, subscribers, subscribe button) above a grid of its videos, newest first.
-    // Up from the grid's first row reaches the subscribe button.
+    // A channel: header (avatar, name, info icon, subscribers, subscribe button) above a grid of its videos,
+    // newest first. Up from the grid's first row reaches the header (info icon / subscribe button).
     public class ChannelScreen : Screen
     {
         private const int GridTop = 210;
+        private const int NameX = 230;
+        private const int MaxNameWidth = 1180;
+        private const int InfoBtnSize = 48;
+
+        private enum FocusArea { Grid, Info, Subscribe, InfoPanel }
 
         private readonly string channelId;
         private readonly ImageView avatar;
         private readonly TextLabel nameLabel, subsLabel;
+        private readonly View infoButton;
+        private readonly ImageView infoIcon;
         private readonly Widgets.PillButton subscribeButton;
         private readonly FeedGrid grid;
+        private ChannelInfoPanel infoPanel;
+        private ChannelAbout cachedAbout;
+        private bool aboutLoading;
         private readonly bool signedIn;
         private int subscribed;    // 1 / 0 / -1 unknown
-        private bool onButton;
+        private FocusArea focusArea = FocusArea.Grid;
         private bool busy;
         private bool loaded;
         private bool avatarLoaded;
@@ -41,10 +52,26 @@ namespace ForgeTube.Ui
                 Widgets.RoundedImage(avatar, avatarUrl, 60, 120, 120);
             }
             Root.Add(avatar);
-            nameLabel = Widgets.Label(name ?? "", Theme.TitleSize + 10, Theme.Text, 1100, 64);
-            nameLabel.Position = new Position(230, 58);
+            nameLabel = Widgets.Label(name ?? "", Theme.TitleSize + 10, Theme.Text, MaxNameWidth, 64);
+            nameLabel.Position = new Position(NameX, 58);
             Root.Add(nameLabel);
-            subsLabel = Widgets.Label("", Theme.BodySize + 2, Theme.TextDim, 1100, 40);
+
+            infoButton = new View
+            {
+                Size = new Size(InfoBtnSize, InfoBtnSize),
+                Position = new Position(NameX + 120, 66),
+                BackgroundColor = Theme.SurfaceHigh,
+                PivotPoint = Tizen.NUI.PivotPoint.Center,
+                PositionUsesPivotPoint = false,
+            };
+            Widgets.Round(infoButton, InfoBtnSize / 2f);
+            infoIcon = Widgets.Icon("info_outline", 28);
+            infoIcon.Position = new Position((InfoBtnSize - 28) / 2, (InfoBtnSize - 28) / 2);
+            infoButton.Add(infoIcon);
+            Root.Add(infoButton);
+            LayoutHeader();
+
+            subsLabel = Widgets.Label("", Theme.BodySize + 2, Theme.TextDim, 1180, 40);
             subsLabel.Position = new Position(232, 126);
             Root.Add(subsLabel);
 
@@ -56,7 +83,16 @@ namespace ForgeTube.Ui
             grid = new FeedGrid(1920 - 60, 1080 - GridTop) { Position = new Position(30, GridTop) };
             Root.Add(grid);
             grid.Show(LoadPage, T("No videos"));
-            RefreshButton();
+            RefreshFocus();
+        }
+
+        private void LayoutHeader()
+        {
+            string title = nameLabel.Text ?? "";
+            int est = (int)Math.Ceiling(Widgets.EstimateTextWidth(title, Theme.TitleSize + 10) * 1.15f) + 16;
+            int width = Math.Max(80, Math.Min(MaxNameWidth, est));
+            nameLabel.SizeWidth = width;
+            infoButton.Position = new Position(NameX + width + 16, 66);
         }
 
         // The first page also carries the channel header.
@@ -72,6 +108,7 @@ namespace ForgeTube.Ui
                 if (page.Title.Length > 0)
                 {
                     nameLabel.Text = page.Title;
+                    LayoutHeader();
                 }
                 if (page.Avatar.Length > 0 && !avatarLoaded)
                 {
@@ -82,22 +119,79 @@ namespace ForgeTube.Ui
                 if (!loaded)
                 {
                     loaded = true;
-                    grid.SetFocused(!onButton);
+                    grid.SetFocused(focusArea == FocusArea.Grid);
                 }
             }
             return page;
         }
 
-        private void RefreshButton()
+        private void RefreshFocus()
         {
+            bool infoFocused = focusArea == FocusArea.Info;
+            infoButton.BackgroundColor = infoFocused ? Theme.CardInfoFocused : Theme.SurfaceHigh;
+            infoIcon.Color = infoFocused ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
+            infoButton.Scale = infoFocused ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One;
+
+            bool subFocused = focusArea == FocusArea.Subscribe;
             subscribeButton.Text = subscribed == 1 ? T("Subscribed") : T("Subscribe");
-            subscribeButton.SetFocused(onButton);
-            if (!onButton)
+            subscribeButton.SetFocused(subFocused);
+            if (!subFocused)
             {
                 // Unfocused: YouTube's red "Subscribe", grey once subscribed.
                 subscribeButton.BackgroundColor = subscribed == 1 ? Theme.SurfaceHigh : Theme.Accent;
             }
-            grid.SetFocused(!onButton);
+            grid.SetFocused(focusArea == FocusArea.Grid);
+        }
+
+        private void EnsureInfoPanel()
+        {
+            if (infoPanel != null)
+            {
+                return;
+            }
+            infoPanel = new ChannelInfoPanel();
+            Root.Add(infoPanel);
+        }
+
+        private void OpenInfoPanel()
+        {
+            EnsureInfoPanel();
+            focusArea = FocusArea.InfoPanel;
+            RefreshFocus();
+            if (cachedAbout != null)
+            {
+                infoPanel.ShowAbout(cachedAbout, nameLabel.Text);
+                return;
+            }
+            infoPanel.ShowLoading(nameLabel.Text);
+            if (!aboutLoading)
+            {
+                UiGuard.Fire("ChannelScreen.LoadAbout", LoadAbout);
+            }
+        }
+
+        private async Task LoadAbout()
+        {
+            aboutLoading = true;
+            ChannelAbout about = await YouTube.ChannelAbout(channelId, Scope);
+            aboutLoading = false;
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (about.Error != null)
+            {
+                if (focusArea == FocusArea.InfoPanel && infoPanel != null)
+                {
+                    infoPanel.ShowError(nameLabel.Text, about.Error);
+                }
+                return;
+            }
+            cachedAbout = about;
+            if (focusArea == FocusArea.InfoPanel && infoPanel != null)
+            {
+                infoPanel.ShowAbout(cachedAbout, nameLabel.Text);
+            }
         }
 
         private async Task ToggleSubscription()
@@ -123,7 +217,7 @@ namespace ForgeTube.Ui
             {
                 subsLabel.Text = T("Failed: {0}", error);
             }
-            RefreshButton();
+            RefreshFocus();
         }
 
         public override void OnShow()
@@ -140,32 +234,70 @@ namespace ForgeTube.Ui
         public override void OnDestroy()
         {
             base.OnDestroy();
+            infoPanel?.Dispose();
+            infoPanel = null;
             grid.Dispose();
         }
 
         public override bool OnKey(string key)
         {
+            if (focusArea == FocusArea.InfoPanel)
+            {
+                if (infoPanel == null || !infoPanel.HandleKey(key))
+                {
+                    focusArea = FocusArea.Info;
+                    RefreshFocus();
+                }
+                return true;
+            }
             if (key == "XF86Back" || key == "Escape")
             {
-                if (onButton)
+                if (focusArea == FocusArea.Info || focusArea == FocusArea.Subscribe)
                 {
-                    onButton = false;
-                    RefreshButton();
-                    return true;
+                    if (grid.Count > 0)
+                    {
+                        focusArea = FocusArea.Grid;
+                        RefreshFocus();
+                        return true;
+                    }
+                    return false;
                 }
                 return false;
             }
-            if (onButton)
+            if (focusArea == FocusArea.Info)
+            {
+                if (key == "Return")
+                {
+                    OpenInfoPanel();
+                }
+                else if (key == "Right" && signedIn)
+                {
+                    focusArea = FocusArea.Subscribe;
+                    RefreshFocus();
+                }
+                else if (key == "Down" && grid.Count > 0)
+                {
+                    focusArea = FocusArea.Grid;
+                    RefreshFocus();
+                }
+                return true;
+            }
+            if (focusArea == FocusArea.Subscribe)
             {
                 if (key == "Return")
                 {
                     UiGuard.Fire("ChannelScreen.ToggleSubscription", ToggleSubscription);
                 }
+                else if (key == "Left")
+                {
+                    focusArea = FocusArea.Info;
+                    RefreshFocus();
+                }
                 else if (key == "Down" && grid.Count > 0)
                 {
-                    onButton = false;
+                    focusArea = FocusArea.Grid;
+                    RefreshFocus();
                 }
-                RefreshButton();
                 return true;
             }
             if (key == "Return")
@@ -176,10 +308,10 @@ namespace ForgeTube.Ui
                 }
                 return true;
             }
-            if (!grid.Move(key) && key == "Up" && signedIn)
+            if (!grid.Move(key) && key == "Up")
             {
-                onButton = true;
-                RefreshButton();
+                focusArea = FocusArea.Info;
+                RefreshFocus();
             }
             return true;
         }

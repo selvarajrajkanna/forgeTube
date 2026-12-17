@@ -1067,6 +1067,15 @@ char* omega_yt_details(const char* video_id) {
         md.arr_append(chapters, co);
     }
     md.add_val(r, "chapters", chapters);
+    yyjson_mut_val* channels = md.arr();
+    for (const auto& ch : d.channels) {
+        yyjson_mut_val* co = md.obj();
+        md.add_str(co, "id", ch.id);
+        md.add_str(co, "name", ch.name);
+        md.add_str(co, "avatar", ch.avatar);
+        md.arr_append(channels, co);
+    }
+    md.add_val(r, "channels", channels);
     return md.dump_malloc(r);
 }
 
@@ -1100,6 +1109,20 @@ uint8_t* omega_yt_channel(const char* channel_id, const char* continuation, uint
                                             error))
         return bin_error(error, out_len);
     return feed_to_bin(feed, header.title, header.avatar, header.subscribers, out_len);
+}
+
+char* omega_yt_channel_about(const char* channel_id) {
+    omega::yt::ChannelAbout about;
+    std::string error;
+    if (!omega::yt::shared_client().channel_about(channel_id ? channel_id : "", about, error)) return json_error(error);
+    omega::yjson::MutDoc md;
+    yyjson_mut_val* r = md.obj();
+    md.add_str(r, "name", about.name);
+    md.add_str(r, "description", about.description);
+    md.add_str(r, "joinedDate", about.joined_date);
+    md.add_str(r, "viewCount", about.view_count);
+    md.add_str(r, "subscribers", about.subscribers);
+    return md.dump_malloc(r);
 }
 
 namespace {
