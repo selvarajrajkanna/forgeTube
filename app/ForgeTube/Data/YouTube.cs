@@ -285,8 +285,7 @@ namespace ForgeTube.Data
                 {
                     var d = new VideoDetails
                     {
-                        ChannelId = Json.Str(root, "channelId"),
-                        StoryboardSpec = Json.Str(root, "storyboardSpec"), Channel = Json.Str(root, "channel"),
+                        ChannelId = Json.Str(root, "channelId"), Channel = Json.Str(root, "channel"),
                         ChannelAvatar = Json.Str(root, "channelAvatar"), Subscribers = Json.Str(root, "subscribers"),
                         Date = Json.Str(root, "date"), LikeCount = Json.Str(root, "likeCount"),
                         Subscribed = (int)Json.Long(root, "subscribed", -1), Error = Json.Str(root, "error", null),

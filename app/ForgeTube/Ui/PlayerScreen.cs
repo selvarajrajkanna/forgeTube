@@ -688,7 +688,7 @@ namespace ForgeTube.Ui
                 }
                 actionHudAnim.AnimateTo(actionHud, "Opacity", targetOpacity, Widgets.EaseOut);
                 actionHudAnim.Play();
-                UpdateTickInterval();
+                UpdateIdleTickRate();
             }
         }
 
