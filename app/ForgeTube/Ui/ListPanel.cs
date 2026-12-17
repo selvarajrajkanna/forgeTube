@@ -29,7 +29,7 @@ namespace ForgeTube.Ui
         private readonly View clip, lines;
         private readonly List<RowViews> rows = new List<RowViews>();
         private List<Item> items = new List<Item>();
-        private Animation scroll;
+        private Animation scroll, openAnim;
 
         public int Index { get; private set; }
 
@@ -150,9 +150,10 @@ namespace ForgeTube.Ui
             int visible = Math.Min(MaxVisible, list.Count);
             Size = new Size(width, Top + visible * LineH + 12);
             clip.Size = new Size(width, visible * LineH);
-            Position = new Position(alignLeft ? anchorX : anchorX - width, bottom - SizeHeight);
+            float targetX = alignLeft ? anchorX : anchorX - width;
+            float targetY = bottom - SizeHeight;
             lines.PositionY = 0;
-            Show();
+            openAnim = Widgets.SlideFadeIn(this, targetX, targetY, 0, 18, openAnim, 160);
             Refresh(false);
         }
 
@@ -208,6 +209,12 @@ namespace ForgeTube.Ui
                 scroll.Stop();
                 scroll.Dispose();
                 scroll = null;
+            }
+            if (openAnim != null)
+            {
+                openAnim.Stop();
+                openAnim.Dispose();
+                openAnim = null;
             }
             if (type == DisposeTypes.Explicit)
             {

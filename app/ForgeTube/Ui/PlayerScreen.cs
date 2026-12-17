@@ -278,7 +278,7 @@ namespace ForgeTube.Ui
         private List<ChannelBadge> pickerChannels;
         private int buttonIndex;
         private Action panelKind;
-        private Animation slide;
+        private Animation slide, chromeFade;
 
         // End of video: "up next" card
         private View upNext;
@@ -1555,6 +1555,12 @@ namespace ForgeTube.Ui
                 slide.Dispose();
                 slide = null;
             }
+            if (chromeFade != null)
+            {
+                chromeFade.Stop();
+                chromeFade.Dispose();
+                chromeFade = null;
+            }
             SavePosition();
             PlayerHandle old = playerHandle;
             playerHandle = null;
@@ -2745,7 +2751,15 @@ namespace ForgeTube.Ui
 
         private void ShowChrome(Focus target)
         {
-            chrome.Show();
+            if (!chrome.Visibility)
+            {
+                chromeFade = Widgets.FadeIn(chrome, chromeFade, 160);
+            }
+            else
+            {
+                chromeFade?.Stop();
+                chrome.Opacity = 1f;
+            }
             SyncChannelMarquee(true);
             if (!loadingShown)
             {
@@ -2798,6 +2812,8 @@ namespace ForgeTube.Ui
         {
             ExitChapterSeekMode();
             focus = Focus.Hidden;
+            chromeFade?.Stop();
+            chrome.Opacity = 1f;
             chrome.Hide();
             SyncChannelMarquee(false);
             chrome.PositionY = 0;

@@ -27,7 +27,7 @@ namespace ForgeTube.Ui
         private readonly List<View> dynamicViews = new List<View>();
         private float totalHeight;
         private float scrollY;
-        private Animation scrollAnim;
+        private Animation scrollAnim, openAnim;
 
         public ChannelInfoPanel()
         {
@@ -86,6 +86,19 @@ namespace ForgeTube.Ui
             Hide();
         }
 
+        private void ShowAnimated()
+        {
+            if (!Visibility)
+            {
+                openAnim = Widgets.SlideFadeIn(this, 1920 - PanelWidth, 0, 48, 0, openAnim, 180);
+            }
+            else
+            {
+                Show();
+            }
+            RaiseToTop();
+        }
+
         public void ShowLoading(string channelName)
         {
             ClearContent();
@@ -103,8 +116,7 @@ namespace ForgeTube.Ui
             statusLabel.Text = T("Loading…");
             statusLabel.Show();
             scrollTrack.Hide();
-            Show();
-            RaiseToTop();
+            ShowAnimated();
         }
 
         public void ShowError(string channelName, string message)
@@ -120,8 +132,7 @@ namespace ForgeTube.Ui
             statusLabel.Text = string.IsNullOrEmpty(message) ? T("Channel info unavailable") : message;
             statusLabel.Show();
             scrollTrack.Hide();
-            Show();
-            RaiseToTop();
+            ShowAnimated();
         }
 
         public void ShowAbout(ChannelAbout about, string fallbackName)
@@ -205,8 +216,7 @@ namespace ForgeTube.Ui
             scrollY = 0;
             content.PositionY = 0;
             UpdateScrollbar();
-            Show();
-            RaiseToTop();
+            ShowAnimated();
         }
 
         public bool HandleKey(string key)
@@ -293,6 +303,12 @@ namespace ForgeTube.Ui
                 scrollAnim.Dispose();
                 scrollAnim = null;
             }
+            if (openAnim != null)
+            {
+                openAnim.Stop();
+                openAnim.Dispose();
+                openAnim = null;
+            }
             foreach (View v in dynamicViews)
             {
                 content.Remove(v);
@@ -311,6 +327,12 @@ namespace ForgeTube.Ui
                 scrollAnim.Stop();
                 scrollAnim.Dispose();
                 scrollAnim = null;
+            }
+            if (openAnim != null)
+            {
+                openAnim.Stop();
+                openAnim.Dispose();
+                openAnim = null;
             }
             if (type == DisposeTypes.Explicit)
             {

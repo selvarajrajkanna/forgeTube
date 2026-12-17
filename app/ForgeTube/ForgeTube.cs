@@ -144,6 +144,7 @@ namespace ForgeTube
             }
             stack.Add(screen);
             Window.Default.Add(screen.Root);
+            FadeInScreen(screen);
             try
             {
                 screen.OnShow();
@@ -172,6 +173,16 @@ namespace ForgeTube
 
         private bool ShowingReport => stack.Count > 0 && (stack[stack.Count - 1] is ReportScreen || stack[stack.Count - 1] is SafeErrorScreen);
         private bool reporting;
+        private Animation screenFade;
+
+        private void FadeInScreen(Screen screen)
+        {
+            if (screen == null || screen is PlayerScreen)
+            {
+                return;
+            }
+            screenFade = Widgets.FadeIn(screen.Root, screenFade, 150);
+        }
 
         // A UI error caught by UiGuard: shown as a bug report over the current screen; Back returns to the app.
         // While a report is on screen further errors are only logged (no report loops).
@@ -263,6 +274,7 @@ namespace ForgeTube
             }
             Screen below = stack[stack.Count - 1];
             below.Root.Show();
+            FadeInScreen(below);
             if (wasReport)
             {
                 // Never trap the user in a report-screen loop if the screen behind it also throws on re-show.
@@ -328,6 +340,7 @@ namespace ForgeTube
             }
             stack.Add(screen);
             Window.Default.Add(screen.Root);
+            FadeInScreen(screen);
             try
             {
                 screen.OnShow();
@@ -473,6 +486,12 @@ namespace ForgeTube
                 catch (Exception)
                 {
                 }
+            }
+            if (screenFade != null)
+            {
+                screenFade.Stop();
+                screenFade.Dispose();
+                screenFade = null;
             }
             Data.LocalStore.Flush(sync: true);
             Ui.Widgets.ClearQrCache();

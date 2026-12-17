@@ -433,7 +433,7 @@ namespace ForgeTube.Ui
             Widgets.SetVisible(focusBack, focused);
             if (zoom == null)
             {
-                zoom = new Animation(140);
+                zoom = new Animation(160);
             }
             else
             {

@@ -91,7 +91,7 @@ namespace ForgeTube.Ui
         private Action<long> onSelectChapter;
         private string commentsTitle = T("Comments");
         private float scrollY;
-        private Animation scrollAnim;
+        private Animation scrollAnim, openAnim;
         private float formTop, listTop, total;
         private int focusIndex;   // 0 sort, 1 form, 2.. comments
         private bool started, loading, newest, disabled;
@@ -222,6 +222,18 @@ namespace ForgeTube.Ui
             Hide();
         }
 
+        private void ShowAnimated()
+        {
+            if (!Visibility)
+            {
+                openAnim = Widgets.SlideFadeIn(this, 0, 0, -48, 0, openAnim, 180);
+            }
+            else
+            {
+                Show();
+            }
+        }
+
         public void Open()
         {
             if (closed)
@@ -239,7 +251,7 @@ namespace ForgeTube.Ui
             list.Show();
             Widgets.SetVisible(sortButton, !disabled && (sortTop.Length > 0 || sortNewest.Length > 0));
             UpdateForm();
-            Show();
+            ShowAnimated();
             Begin();
             focusIndex = 0;
             toolIndex = -1;
@@ -296,7 +308,7 @@ namespace ForgeTube.Ui
             content.SizeHeight = Math.Max(ViewportHeight, total);
             scrollY = 0;
             content.PositionY = 0;
-            Show();
+            ShowAnimated();
         }
 
         public void OpenChapters(IReadOnlyList<VideoChapter> items, long currentPosMs, Action<long> onSelect)
@@ -418,7 +430,7 @@ namespace ForgeTube.Ui
             }
             content.PositionY = -scrollY;
             PaintChapters();
-            Show();
+            ShowAnimated();
         }
 
         private void ClearChapters()
@@ -511,6 +523,12 @@ namespace ForgeTube.Ui
                 scrollAnim.Stop();
                 scrollAnim.Dispose();
                 scrollAnim = null;
+            }
+            if (openAnim != null)
+            {
+                openAnim.Stop();
+                openAnim.Dispose();
+                openAnim = null;
             }
             ClearEntries();
             ClearChapters();

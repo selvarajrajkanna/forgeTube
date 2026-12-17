@@ -84,8 +84,8 @@ namespace ForgeTube.Ui
             }
         }
 
-        // One instance per easing: animations are created on key presses, the curves need not be.
-        public static readonly AlphaFunction EaseOut = new AlphaFunction(AlphaFunction.BuiltinFunctions.EaseOut);
+        // Material 3 cubic-bezier decelerate curve: feels silky and natural at 60 fps on DALi's GPU render thread.
+        public static readonly AlphaFunction EaseOut = new AlphaFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
 
         public static View Box(Color color, int width, int height)
         {
@@ -362,17 +362,70 @@ namespace ForgeTube.Ui
             return path;
         }
 
-        // Smoothly moves a view; returns the animation so callers can stop a running one.
-        public static Animation Slide(View view, float x, float y, Animation previous, int ms = 180)
+        // Smoothly moves a view; reuses the previous Animation handle to avoid native alloc/dispose churn during key repeat.
+        public static Animation Slide(View view, float x, float y, Animation previous, int ms = 200)
         {
+            Animation anim;
             if (previous != null)
             {
                 previous.Stop();
-                previous.Dispose();   // one per key press under key repeat: hand the native handle back at once
+                previous.Clear();
+                previous.Duration = ms;
+                anim = previous;
             }
-            var anim = new Animation(ms);
+            else
+            {
+                anim = new Animation(ms);
+            }
             anim.AnimateTo(view, "PositionX", x, EaseOut);
             anim.AnimateTo(view, "PositionY", y, EaseOut);
+            anim.Play();
+            return anim;
+        }
+
+        // GPU-composited opacity fade-in (zero CPU work per frame).
+        public static Animation FadeIn(View view, Animation previous, int ms = 150, float fromOpacity = 0f)
+        {
+            Animation anim;
+            if (previous != null)
+            {
+                previous.Stop();
+                previous.Clear();
+                previous.Duration = ms;
+                anim = previous;
+            }
+            else
+            {
+                anim = new Animation(ms);
+            }
+            view.Opacity = fromOpacity;
+            view.Show();
+            anim.AnimateTo(view, "Opacity", 1f, EaseOut);
+            anim.Play();
+            return anim;
+        }
+
+        // GPU-composited slide + fade entrance for drawers and pop-up panels.
+        public static Animation SlideFadeIn(View view, float targetX, float targetY, float offsetX, float offsetY, Animation previous, int ms = 180)
+        {
+            Animation anim;
+            if (previous != null)
+            {
+                previous.Stop();
+                previous.Clear();
+                previous.Duration = ms;
+                anim = previous;
+            }
+            else
+            {
+                anim = new Animation(ms);
+            }
+            view.Position = new Position(targetX + offsetX, targetY + offsetY);
+            view.Opacity = 0f;
+            view.Show();
+            if (offsetX != 0f) anim.AnimateTo(view, "PositionX", targetX, EaseOut);
+            if (offsetY != 0f) anim.AnimateTo(view, "PositionY", targetY, EaseOut);
+            anim.AnimateTo(view, "Opacity", 1f, EaseOut);
             anim.Play();
             return anim;
         }
