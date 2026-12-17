@@ -278,7 +278,7 @@ namespace ForgeTube.Ui
         private List<ChannelBadge> pickerChannels;
         private int buttonIndex;
         private Action panelKind;
-        private Animation slide, chromeFade;
+        private Animation slide, chromeFade, chipScaleAnim, btnScaleAnim;
 
         // End of video: "up next" card
         private View upNext;
@@ -1130,6 +1130,15 @@ namespace ForgeTube.Ui
 
         private void RefreshChips()
         {
+            if (chipScaleAnim == null)
+            {
+                chipScaleAnim = new Animation(120);
+            }
+            else
+            {
+                chipScaleAnim.Stop();
+                chipScaleAnim.Clear();
+            }
             for (int i = 0; i < chips.Count; i++)
             {
                 Chip c = chips[i];
@@ -1143,7 +1152,11 @@ namespace ForgeTube.Ui
                     c.SecondImage.BorderlineColor = bg;
                 }
                 c.Label.TextColor = f ? Theme.CardTextFocused : Theme.Text;
-                c.View.Scale = f ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One;
+                chipScaleAnim.AnimateTo(c.View, "Scale", f ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One, Widgets.EaseOut);
+            }
+            if (chips.Count > 0)
+            {
+                chipScaleAnim.Play();
             }
         }
 
@@ -1560,6 +1573,18 @@ namespace ForgeTube.Ui
                 chromeFade.Stop();
                 chromeFade.Dispose();
                 chromeFade = null;
+            }
+            if (chipScaleAnim != null)
+            {
+                chipScaleAnim.Stop();
+                chipScaleAnim.Dispose();
+                chipScaleAnim = null;
+            }
+            if (btnScaleAnim != null)
+            {
+                btnScaleAnim.Stop();
+                btnScaleAnim.Dispose();
+                btnScaleAnim = null;
             }
             SavePosition();
             PlayerHandle old = playerHandle;
@@ -2829,11 +2854,24 @@ namespace ForgeTube.Ui
 
         private void RefreshButtons()
         {
+            if (btnScaleAnim == null)
+            {
+                btnScaleAnim = new Animation(120);
+            }
+            else
+            {
+                btnScaleAnim.Stop();
+                btnScaleAnim.Clear();
+            }
             for (int i = 0; i < buttons.Count; i++)
             {
                 bool f = focus == Focus.Buttons && i == buttonIndex;
                 buttons[i].View.BackgroundColor = f ? Theme.Accent : M3Surface;
-                buttons[i].View.Scale = f ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One;
+                btnScaleAnim.AnimateTo(buttons[i].View, "Scale", f ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One, Widgets.EaseOut);
+            }
+            if (buttons.Count > 0)
+            {
+                btnScaleAnim.Play();
             }
             UpdateTooltip();
         }

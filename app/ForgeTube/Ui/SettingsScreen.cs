@@ -58,7 +58,7 @@ namespace ForgeTube.Ui
         private int category, index;
         private bool inRows;
         private HomeRow moving;            // "Menu": section being moved
-        private Animation scroll;
+        private Animation scroll, rowScaleAnim;
         private bool relabel;              // the app language changed: every part has to be rebuilt
 
         // startCategory / startRow: where to come back after a rebuild (app language change).
@@ -161,6 +161,11 @@ namespace ForgeTube.Ui
 
         private void BuildRows()
         {
+            if (rowScaleAnim != null)
+            {
+                rowScaleAnim.Stop();
+                rowScaleAnim.Clear();
+            }
             foreach (View v in new List<View>(list.Children))
             {
                 if (v != preview)
@@ -391,6 +396,15 @@ namespace ForgeTube.Ui
                 c.Label.TextColor = focused ? Theme.CardTextFocused : selected ? Theme.Text : Theme.TextDim;
                 c.IconView.Color = focused ? new Color(0.16f, 0.16f, 0.16f, 1f) : selected ? Color.White : new Color(0.67f, 0.67f, 0.67f, 1f);
             }
+            if (rowScaleAnim == null)
+            {
+                rowScaleAnim = new Animation(120);
+            }
+            else
+            {
+                rowScaleAnim.Stop();
+                rowScaleAnim.Clear();
+            }
             for (int i = 0; i < rows.Count; i++)
             {
                 Row r = rows[i];
@@ -398,7 +412,7 @@ namespace ForgeTube.Ui
                 bool lifted = r.Home != null && r.Home == moving;
                 bool dark = f && !lifted;   // focused row is light with dark text
                 r.View.BackgroundColor = lifted ? Theme.Accent : f ? Theme.CardInfoFocused : Theme.Panel;
-                r.View.Scale = f ? new Vector3(1.015f, 1.06f, 1f) : Vector3.One;
+                rowScaleAnim.AnimateTo(r.View, "Scale", f ? new Vector3(1.015f, 1.06f, 1f) : Vector3.One, Widgets.EaseOut);
                 Color text = dark ? Theme.CardTextFocused : Theme.Text;
                 r.TitleLabel.TextColor = text;
                 if (r.HintLabel != null)
@@ -415,6 +429,10 @@ namespace ForgeTube.Ui
                     r.ValueLabel.Text = f && r.Change != null && v.Length > 0 ? "‹   " + v + "   ›" : v;
                     r.ValueLabel.TextColor = dark ? Theme.CardTextFocused : Theme.TextDim;
                 }
+            }
+            if (rows.Count > 0)
+            {
+                rowScaleAnim.Play();
             }
             if (categories[category].CaptionPreview)
             {
@@ -590,6 +608,12 @@ namespace ForgeTube.Ui
                 scroll.Stop();
                 scroll.Dispose();
                 scroll = null;
+            }
+            if (rowScaleAnim != null)
+            {
+                rowScaleAnim.Stop();
+                rowScaleAnim.Dispose();
+                rowScaleAnim = null;
             }
         }
 

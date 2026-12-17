@@ -71,6 +71,7 @@ namespace ForgeTube.Ui
                 var label = Widgets.Label(entries[i].Label, Theme.BodySize + 2, Theme.Text, 220, ItemHeight - 12);
                 label.VerticalAlignment = VerticalAlignment.Center;
                 label.Position = new Position(80, 0);
+                label.Opacity = 0f;
                 label.Hide();
                 item.Add(label);
                 list.Add(item);
@@ -110,23 +111,36 @@ namespace ForgeTube.Ui
                 return;   // asked on every key press: only a change needs animating
             }
             focused = value;
-            if (widen != null)
+            if (widen == null)
+            {
+                widen = new Animation(200);
+            }
+            else
             {
                 widen.Stop();
-                widen.Dispose();
+                widen.Clear();
             }
-            widen = new Animation(160);
             float w = value ? Theme.RailExpandedWidth : Theme.RailWidth;
             widen.AnimateTo(panel, "SizeWidth", w, Widgets.EaseOut);
-            widen.Play();
             foreach (View item in items)
             {
-                item.SizeWidth = (value ? Theme.RailExpandedWidth : Theme.RailWidth) - 28;
+                widen.AnimateTo(item, "SizeWidth", w - 28, Widgets.EaseOut);
             }
             foreach (TextLabel l in labels)
             {
-                Widgets.SetVisible(l, value);
+                if (value)
+                {
+                    l.Opacity = 0f;
+                    l.Show();
+                    widen.AnimateTo(l, "Opacity", 1f, Widgets.EaseOut);
+                }
+                else
+                {
+                    l.Hide();
+                    l.Opacity = 0f;
+                }
             }
+            widen.Play();
             panel.BackgroundColor = value ? Theme.Surface : Theme.Background;
             Refresh();
         }

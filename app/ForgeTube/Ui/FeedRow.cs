@@ -13,7 +13,7 @@ namespace ForgeTube.Ui
     // (texts, thumbnail) by UiWork nearest the focus first.
     public class FeedRow : View
     {
-        private const int VisibleAhead = 6;
+        private const int VisibleAhead = 8;
         private const int StripY = 64;
 
         public string Title { get; }
@@ -97,6 +97,7 @@ namespace ForgeTube.Ui
                 while (cardPool.Count > 0)
                 {
                     Card c = cardPool.Pop();
+                    c.Unload(force: true);
                     strip.Remove(c);
                     c.Dispose();
                 }
@@ -169,7 +170,6 @@ namespace ForgeTube.Ui
             {
                 Card recycled = cardPool.Pop();
                 recycled.SetFocused(false);
-                recycled.Unload(force: true);
                 recycled.Rebind(item);
                 return recycled;
             }
@@ -181,14 +181,15 @@ namespace ForgeTube.Ui
         private void ReturnToPool(Card card)
         {
             card.SetFocused(false);
-            card.Unload(force: true);
             card.SetShown(false);
             if (cardPool.Count < MaxPoolSize)
             {
+                card.Unload(force: true, keepLabels: true);
                 cardPool.Push(card);
             }
             else
             {
+                card.Unload(force: true);
                 strip.Remove(card);
                 card.Dispose();
             }

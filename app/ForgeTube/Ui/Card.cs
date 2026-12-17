@@ -231,27 +231,51 @@ namespace ForgeTube.Ui
             string badge = Item.Live ? T("LIVE") : Item.Duration;
             if (!string.IsNullOrEmpty(badge))
             {
-                duration = Widgets.Label(" " + badge + " ", Theme.SmallSize - 2, Theme.Text);
+                if (duration == null)
+                {
+                    duration = Widgets.Label(" " + badge + " ", Theme.SmallSize - 2, Theme.Text);
+                    Widgets.Round(duration, 4);
+                    duration.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
+                    duration.PivotPoint = Tizen.NUI.PivotPoint.BottomRight;
+                    duration.PositionUsesPivotPoint = true;
+                    duration.Position = new Position(width - 8, thumbH - 10);
+                    thumb.Add(duration);
+                }
+                else
+                {
+                    duration.Text = " " + badge + " ";
+                    duration.Show();
+                }
                 duration.BackgroundColor = Item.Live ? Theme.Accent : BadgeBg;
-                Widgets.Round(duration, 4);
-                duration.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
-                duration.PivotPoint = Tizen.NUI.PivotPoint.BottomRight;
-                duration.PositionUsesPivotPoint = true;
-                duration.Position = new Position(width - 8, thumbH - 10);
-                thumb.Add(duration);
+            }
+            else if (duration != null)
+            {
+                duration.Hide();
             }
 
-            title = Widgets.Label(Item.Title, Theme.BodySize, Theme.Text, width - 24, 32);
-            title.Position = new Position(12, 8);
-            info.Add(title);
+            if (title == null)
+            {
+                title = Widgets.Label(Item.Title, Theme.BodySize, Theme.Text, width - 24, 32);
+                title.Position = new Position(12, 8);
+                info.Add(title);
 
-            meta = Widgets.Label(StatsLine(Item), Theme.SmallSize - 1, Theme.TextDim, width - 24, 26);
-            meta.Position = new Position(12, 43);
-            info.Add(meta);
+                meta = Widgets.Label(StatsLine(Item), Theme.SmallSize - 1, Theme.TextDim, width - 24, 26);
+                meta.Position = new Position(12, 43);
+                info.Add(meta);
 
-            channel = Widgets.Label(Item.Channel ?? "", Theme.SmallSize, Theme.TextDim, width - 24, 26);
-            channel.Position = new Position(12, 72);
-            info.Add(channel);
+                channel = Widgets.Label(Item.Channel ?? "", Theme.SmallSize, Theme.TextDim, width - 24, 26);
+                channel.Position = new Position(12, 72);
+                info.Add(channel);
+            }
+            else
+            {
+                title.Text = Item.Title;
+                title.Show();
+                meta.Text = StatsLine(Item);
+                meta.Show();
+                channel.Text = Item.Channel ?? "";
+                channel.Show();
+            }
             SyncChannelIcon(Item.ChannelAvatar);
             ApplyFocusColors();
 
@@ -278,6 +302,10 @@ namespace ForgeTube.Ui
                     channelIcon = Widgets.Round(new ImageView { Size = new Size(20, 20), Position = new Position(12, 75), BackgroundColor = Theme.SurfaceHigh }, 10);
                     info.Add(channelIcon);
                 }
+                else
+                {
+                    channelIcon.Show();
+                }
                 if (loadedChannelAvatarUrl != url)
                 {
                     loadedChannelAvatarUrl = url;
@@ -290,9 +318,8 @@ namespace ForgeTube.Ui
             {
                 if (channelIcon != null)
                 {
-                    info.Remove(channelIcon);
-                    channelIcon.Dispose();
-                    channelIcon = null;
+                    channelIcon.ResourceUrl = "";
+                    channelIcon.Hide();
                 }
                 loadedChannelAvatarUrl = null;
                 channel.PositionX = 12;
@@ -300,10 +327,10 @@ namespace ForgeTube.Ui
             }
         }
 
-        // Releases GPU thumbnail texture and rendered text surfaces while keeping the lightweight card frame.
-        public void Unload(bool force = false)
+        // Releases GPU thumbnail texture and (unless keepLabels is true for pooled cards) disposes text views.
+        public void Unload(bool force = false, bool keepLabels = false)
         {
-            if (!Filled || (focused && !force))
+            if ((!Filled && (keepLabels || (title == null && duration == null && channelIcon == null))) || (focused && !force))
             {
                 return;
             }
@@ -313,6 +340,20 @@ namespace ForgeTube.Ui
                 thumbLoaded = false;
                 loadedThumbUrl = null;
                 thumb.ResourceUrl = "";
+            }
+            loadedChannelAvatarUrl = null;
+            if (keepLabels)
+            {
+                duration?.Hide();
+                title?.Hide();
+                meta?.Hide();
+                channel?.Hide();
+                if (channelIcon != null)
+                {
+                    channelIcon.ResourceUrl = "";
+                    channelIcon.Hide();
+                }
+                return;
             }
             if (duration != null)
             {
@@ -344,7 +385,6 @@ namespace ForgeTube.Ui
                 channelIcon.Dispose();
                 channelIcon = null;
             }
-            loadedChannelAvatarUrl = null;
         }
 
         // The same video in a fresher page (or a recycled card bound to another video): keeps or updates texts & thumb.
@@ -374,14 +414,13 @@ namespace ForgeTube.Ui
                     else
                     {
                         duration.Text = " " + badge + " ";
+                        duration.Show();
                     }
                     duration.BackgroundColor = item.Live ? Theme.Accent : BadgeBg;
                 }
                 else if (duration != null)
                 {
-                    thumb.Remove(duration);
-                    duration.Dispose();
-                    duration = null;
+                    duration.Hide();
                 }
                 if (changed || (!thumbLoaded && !string.IsNullOrEmpty(item.Thumbnail)))
                 {

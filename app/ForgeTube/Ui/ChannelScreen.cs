@@ -23,6 +23,7 @@ namespace ForgeTube.Ui
         private readonly TextLabel nameLabel, subsLabel;
         private readonly View infoButton;
         private readonly ImageView infoIcon;
+        private Animation infoScaleAnim;
         private readonly Widgets.PillButton subscribeButton;
         private readonly FeedGrid grid;
         private ChannelInfoPanel infoPanel;
@@ -130,7 +131,17 @@ namespace ForgeTube.Ui
             bool infoFocused = focusArea == FocusArea.Info;
             infoButton.BackgroundColor = infoFocused ? Theme.CardInfoFocused : Theme.SurfaceHigh;
             infoIcon.Color = infoFocused ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
-            infoButton.Scale = infoFocused ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One;
+            if (infoScaleAnim == null)
+            {
+                infoScaleAnim = new Animation(120);
+            }
+            else
+            {
+                infoScaleAnim.Stop();
+                infoScaleAnim.Clear();
+            }
+            infoScaleAnim.AnimateTo(infoButton, "Scale", infoFocused ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One, Widgets.EaseOut);
+            infoScaleAnim.Play();
 
             bool subFocused = focusArea == FocusArea.Subscribe;
             subscribeButton.Text = subscribed == 1 ? T("Subscribed") : T("Subscribe");
@@ -234,6 +245,12 @@ namespace ForgeTube.Ui
         public override void OnDestroy()
         {
             base.OnDestroy();
+            if (infoScaleAnim != null)
+            {
+                infoScaleAnim.Stop();
+                infoScaleAnim.Dispose();
+                infoScaleAnim = null;
+            }
             infoPanel?.Dispose();
             infoPanel = null;
             grid.Dispose();
