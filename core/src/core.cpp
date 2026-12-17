@@ -222,22 +222,54 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
                 client_id = info.client_id.empty() ? info.client : info.client_id;
     int video_itag = video->itag, audio_itag = audio->itag;
     bool used_auth = info.used_auth;
-    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, client_id, used_auth,
-                        skipped_clients](std::string& v, std::string& a, omega::net::Headers& headers) {
+    struct RefreshState {
+        std::string active_client;
+        bool active_used_auth = false;
+        std::vector<std::string> skipped;
+        std::chrono::steady_clock::time_point last_refresh_at{};
+    };
+    auto refresh_state = std::make_shared<RefreshState>(RefreshState{client_id, used_auth, skipped_clients, {}});
+    cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, refresh_state](
+                           std::string& v, std::string& a, omega::net::Headers& headers) {
+        const auto now = std::chrono::steady_clock::now();
+        // If another refresh is needed within 2 minutes of the previous one, the active client's
+        // fresh URLs are still being refused mid-stream (e.g. IP bot-blocked on VISIONOS):
+        // escalate past it to the next client (such as signed-in TVHTML5) and put it on cooldown.
+        if (refresh_state->last_refresh_at != std::chrono::steady_clock::time_point{} &&
+            now - refresh_state->last_refresh_at < std::chrono::minutes(2) && !refresh_state->active_client.empty()) {
+            const std::string bad = refresh_state->active_client;
+            if (std::find(refresh_state->skipped.begin(), refresh_state->skipped.end(), bad) ==
+                refresh_state->skipped.end()) {
+                refresh_state->skipped.push_back(bad);
+            }
+            remember_refused_client(bad);
+            OLOG("refresh %s: escalating past %s after repeated mid-stream refusals", id.c_str(), bad.c_str());
+            refresh_state->active_client.clear();
+        }
         omega::yt::Client fresh_client;
-        for (const auto& name : skipped_clients) fresh_client.skip_client(name);
+        for (const auto& name : refresh_state->skipped) fresh_client.skip_client(name);
         omega::yt::VideoInfo fresh;
         std::string err;
         bool ok = false;
-        if (!client_id.empty() &&
-            std::find(skipped_clients.begin(), skipped_clients.end(), client_id) == skipped_clients.end()) {
-            ok = fresh_client.player(id, fresh, err, client_id, used_auth);
+        if (!refresh_state->active_client.empty() &&
+            std::find(refresh_state->skipped.begin(), refresh_state->skipped.end(), refresh_state->active_client) ==
+                refresh_state->skipped.end()) {
+            ok = fresh_client.player(id, fresh, err, refresh_state->active_client, refresh_state->active_used_auth);
         }
-        if (!ok) ok = fresh_client.player(id, fresh, err, "", used_auth);
+        if (!ok) ok = fresh_client.player(id, fresh, err, "", refresh_state->active_used_auth);
+        if (!ok && !refresh_state->skipped.empty()) {
+            // Last resort if every non-skipped client failed: clear skip list and try the full roster.
+            refresh_state->skipped.clear();
+            fresh_client.set_skipped_clients(refresh_state->skipped);
+            ok = fresh_client.player(id, fresh, err, "", false);
+        }
         if (!ok) {
             OLOG("refresh %s: %s", id.c_str(), err.c_str());
             return false;
         }
+        refresh_state->active_client = fresh.client_id.empty() ? fresh.client : fresh.client_id;
+        refresh_state->active_used_auth = fresh.used_auth;
+        refresh_state->last_refresh_at = now;
         for (const auto& f : fresh.formats) {
             if (v.empty() && f.itag == video_itag) v = f.url;
             if (a.empty() && f.itag == audio_itag && f.audio_track_id == audio_track) a = f.url;
