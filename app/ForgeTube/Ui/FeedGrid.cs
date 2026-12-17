@@ -57,6 +57,7 @@ namespace ForgeTube.Ui
         private View emptyView;           // centered sign-in / empty-state card (built on first use)
         private TextLabel emptyMessage;
         private View placeholderView;
+        private Animation placeholderPulse;
         private readonly int width;
 
         public FeedGrid(int width, int height)
@@ -126,10 +127,17 @@ namespace ForgeTube.Ui
                 }
             }
             content.Add(placeholderView);
+            placeholderPulse = Widgets.Pulse(placeholderView);
         }
 
         private void ClearPlaceholders()
         {
+            if (placeholderPulse != null)
+            {
+                placeholderPulse.Stop();
+                placeholderPulse.Dispose();
+                placeholderPulse = null;
+            }
             if (placeholderView != null)
             {
                 content.Remove(placeholderView);
@@ -212,6 +220,7 @@ namespace ForgeTube.Ui
             UiWork.Cancel(pump);
             if (scroll != null) { scroll.Stop(); scroll.Dispose(); scroll = null; }
             if (hlScroll != null) { hlScroll.Stop(); hlScroll.Dispose(); hlScroll = null; }
+            if (placeholderPulse != null) { placeholderPulse.Stop(); placeholderPulse.Dispose(); placeholderPulse = null; }
             if (type == DisposeTypes.Explicit)
             {
                 ClearCards();

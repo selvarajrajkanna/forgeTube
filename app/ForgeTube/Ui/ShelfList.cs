@@ -33,6 +33,7 @@ namespace ForgeTube.Ui
         private readonly List<FeedRow> rows = new List<FeedRow>();
         private readonly Queue<Shelf> pendingShelves = new Queue<Shelf>();
         private View placeholderView;
+        private Animation placeholderPulse;
         private Func<string, Task<FeedPage>> loader;
         private string continuation = "";
         private bool fresh, loading, focused;
@@ -107,10 +108,17 @@ namespace ForgeTube.Ui
                 }
             }
             content.Add(placeholderView);
+            placeholderPulse = Widgets.Pulse(placeholderView);
         }
 
         private void ClearPlaceholders()
         {
+            if (placeholderPulse != null)
+            {
+                placeholderPulse.Stop();
+                placeholderPulse.Dispose();
+                placeholderPulse = null;
+            }
             if (placeholderView != null)
             {
                 content.Remove(placeholderView);
@@ -166,6 +174,7 @@ namespace ForgeTube.Ui
         {
             UiWork.Cancel(pump);
             if (scroll != null) { scroll.Stop(); scroll.Dispose(); scroll = null; }
+            if (placeholderPulse != null) { placeholderPulse.Stop(); placeholderPulse.Dispose(); placeholderPulse = null; }
             if (type == DisposeTypes.Explicit)
             {
                 Clear();
