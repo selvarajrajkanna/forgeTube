@@ -403,11 +403,10 @@ namespace ForgeTube.Ui
 
         private static string StatsLine(VideoItem item)
         {
-            var parts = new List<string>(3);
-            if (!string.IsNullOrEmpty(item.Views)) parts.Add(item.Views);
-            if (!string.IsNullOrEmpty(item.Likes)) parts.Add(item.Likes);
-            if (!string.IsNullOrEmpty(item.Published)) parts.Add(item.Published);
-            return parts.Count > 0 ? string.Join(" • ", parts) : "";
+            bool hasV = !string.IsNullOrEmpty(item.Views);
+            bool hasP = !string.IsNullOrEmpty(item.Published);
+            if (hasV && hasP) return string.Concat(item.Views, " • ", item.Published);
+            return hasV ? item.Views : (hasP ? item.Published : "");
         }
 
         public void UpdateProgress()
