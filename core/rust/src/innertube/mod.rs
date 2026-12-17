@@ -171,6 +171,7 @@ pub struct ChannelBadge {
     pub id: String,
     pub name: String,
     pub avatar: String,
+    pub subscribers: String,
 }
 
 #[derive(Clone, Debug)]

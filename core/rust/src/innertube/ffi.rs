@@ -253,6 +253,8 @@ pub struct FfiChannelBadge {
     pub name_len: usize,
     pub avatar: *const c_char,
     pub avatar_len: usize,
+    pub subscribers: *const c_char,
+    pub subscribers_len: usize,
 }
 
 #[repr(C)]
@@ -585,7 +587,13 @@ unsafe fn emit_details(
         }
     }
     if let Some(cb) = channel_sink {
-        for ChannelBadge { id, name, avatar } in &d.channels {
+        for ChannelBadge {
+            id,
+            name,
+            avatar,
+            subscribers,
+        } in &d.channels
+        {
             let fb = FfiChannelBadge {
                 id: id.as_ptr().cast(),
                 id_len: id.len(),
@@ -593,6 +601,8 @@ unsafe fn emit_details(
                 name_len: name.len(),
                 avatar: avatar.as_ptr().cast(),
                 avatar_len: avatar.len(),
+                subscribers: subscribers.as_ptr().cast(),
+                subscribers_len: subscribers.len(),
             };
             // SAFETY: Synchronous callback.
             unsafe { cb(ctx, &raw const fb) };

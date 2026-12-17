@@ -102,7 +102,7 @@ namespace ForgeTube.Ui
                 bool hasSub = !string.IsNullOrEmpty(item.SubText);
                 int badgeW = hasBadge ? 72 : 0;
                 int rightUsed = hasBadge ? badgeW + 20 : 12;
-                int subW = hasSub ? 175 : 0;
+                int subW = hasSub ? (hasAvatar ? 190 : 175) : 0;
 
                 var text = Widgets.Label(item.Text, Theme.BodySize - 2, Theme.Text, rowW - textX - 6 - rightUsed - (hasSub ? subW + 8 : 0), detail ? 28 : rowH);
                 text.VerticalAlignment = detail ? VerticalAlignment.Bottom : VerticalAlignment.Center;

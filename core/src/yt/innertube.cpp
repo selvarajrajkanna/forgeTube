@@ -217,8 +217,9 @@ void details_chapter_cb(void* ctx, const OmegaRustChapter* ch) {
 
 void details_channel_cb(void* ctx, const OmegaRustChannelBadge* ch) {
     if (!ctx || !ch) return;
-    static_cast<VideoDetails*>(ctx)->channels.push_back(
-        {to_str(ch->id, ch->id_len), to_str(ch->name, ch->name_len), to_str(ch->avatar, ch->avatar_len)});
+    static_cast<VideoDetails*>(ctx)->channels.push_back({to_str(ch->id, ch->id_len), to_str(ch->name, ch->name_len),
+                                                         to_str(ch->avatar, ch->avatar_len),
+                                                         to_str(ch->subscribers, ch->subscribers_len)});
 }
 
 Comment from_ffi_comment(const OmegaRustComment& c) {

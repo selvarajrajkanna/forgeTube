@@ -3197,12 +3197,13 @@ namespace ForgeTube.Ui
                 items.Add(new ListPanel.Item
                 {
                     Text = !string.IsNullOrEmpty(ch.Name) ? ch.Name : ch.Id,
+                    SubText = !string.IsNullOrEmpty(ch.Subscribers) ? ch.Subscribers : null,
                     AvatarUrl = ch.Avatar ?? "",
                 });
             }
             tooltip?.Hide();
             EnsurePanel();
-            panel.Open(T("Channels"), items, ProgressX, ActionsY - 14, 480, alignLeft: true);
+            panel.Open(T("Channels"), items, ProgressX, ActionsY - 14, 580, alignLeft: true);
             focus = Focus.Panel;
         }
 

@@ -316,6 +316,25 @@ fn collect_stack_avatars(owner: &Value) -> Vec<String> {
     out
 }
 
+fn extract_channel_subscribers(item: &Value) -> String {
+    let raw = trimmed(&ytext(yobj(item, "subtitle")));
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.contains('\u{2022}') || raw.contains('\u{00B7}') {
+        for part in raw.split(['\u{2022}', '\u{00B7}']) {
+            let p = trimmed(part);
+            if !p.is_empty() && !p.starts_with('@') {
+                return p;
+            }
+        }
+    }
+    if raw.starts_with('@') {
+        return String::new();
+    }
+    raw
+}
+
 fn push_unique_channel(out: &mut Vec<ChannelBadge>, badge: ChannelBadge) {
     if badge.id.is_empty() && badge.name.is_empty() {
         return;
@@ -328,6 +347,9 @@ fn push_unique_channel(out: &mut Vec<ChannelBadge>, badge: ChannelBadge) {
         }
         if existing.avatar.is_empty() {
             existing.avatar = badge.avatar;
+        }
+        if existing.subscribers.is_empty() {
+            existing.subscribers = badge.subscribers;
         }
         return;
     }
@@ -345,8 +367,17 @@ pub(crate) fn extract_owner_channels(owner: &Value) -> Vec<ChannelBadge> {
                 yfind(item, "browseEndpoint").map_or_else(String::new, |be| ystr(be, "browseId"));
             let name = trimmed(&ytext(yobj(item, "title")));
             let avatar = avatar_url_from_node(item);
+            let subscribers = extract_channel_subscribers(item);
             if !id.is_empty() || !name.is_empty() {
-                push_unique_channel(&mut out, ChannelBadge { id, name, avatar });
+                push_unique_channel(
+                    &mut out,
+                    ChannelBadge {
+                        id,
+                        name,
+                        avatar,
+                        subscribers,
+                    },
+                );
             }
         }
     }
@@ -371,7 +402,15 @@ pub(crate) fn extract_owner_channels(owner: &Value) -> Vec<ChannelBadge> {
                 .get(run_channels.len())
                 .cloned()
                 .unwrap_or_default();
-            push_unique_channel(&mut run_channels, ChannelBadge { id, name, avatar });
+            push_unique_channel(
+                &mut run_channels,
+                ChannelBadge {
+                    id,
+                    name,
+                    avatar,
+                    subscribers: String::new(),
+                },
+            );
         }
         if run_channels.len() >= 2 && run_channels.len() > out.len() {
             out = run_channels;
@@ -436,6 +475,7 @@ fn parse_owner_details(root: &Value, out: &mut VideoDetails) {
             id: out.channel_id.clone(),
             name: out.channel.clone(),
             avatar: out.channel_avatar.clone(),
+            subscribers: out.subscribers.clone(),
         });
     }
 }
@@ -747,6 +787,7 @@ mod tests {
                                                 {
                                                     "listItemViewModel": {
                                                         "title": { "content": "Creator A" },
+                                                        "subtitle": { "content": "1.2M subscribers" },
                                                         "leadingAccessory": {
                                                             "avatarViewModel": {
                                                                 "image": { "sources": [{ "url": "//yt3.ggpht.com/a.jpg" }] }
@@ -766,6 +807,7 @@ mod tests {
                                                 {
                                                     "listItemViewModel": {
                                                         "title": { "content": "Creator B" },
+                                                        "subtitle": { "content": "@creatorb \u{00B7} 850K subscribers" },
                                                         "leadingAccessory": {
                                                             "avatarViewModel": {
                                                                 "image": { "sources": [{ "url": "https://yt3.ggpht.com/b.jpg" }] }
@@ -800,9 +842,11 @@ mod tests {
         assert_eq!(details.channels[0].id, "UC_A");
         assert_eq!(details.channels[0].name, "Creator A");
         assert_eq!(details.channels[0].avatar, "https://yt3.ggpht.com/a.jpg");
+        assert_eq!(details.channels[0].subscribers, "1.2M subscribers");
         assert_eq!(details.channels[1].id, "UC_B");
         assert_eq!(details.channels[1].name, "Creator B");
         assert_eq!(details.channels[1].avatar, "https://yt3.ggpht.com/b.jpg");
+        assert_eq!(details.channels[1].subscribers, "850K subscribers");
     }
 
     #[test]

@@ -82,7 +82,7 @@ namespace ForgeTube.Data
 
     public class ChannelBadge
     {
-        public string Id = "", Name = "", Avatar = "";
+        public string Id = "", Name = "", Avatar = "", Subscribers = "";
     }
 
     public class ChannelAbout
@@ -310,9 +310,10 @@ namespace ForgeTube.Data
                             string id = Json.Str(o, "id").Trim();
                             string name = Json.Str(o, "name").Trim();
                             string avatar = Json.Str(o, "avatar").Trim();
+                            string subscribers = Json.Str(o, "subscribers").Trim();
                             if (id.Length > 0 || name.Length > 0)
                             {
-                                d.Channels.Add(new ChannelBadge { Id = id, Name = name, Avatar = avatar });
+                                d.Channels.Add(new ChannelBadge { Id = id, Name = name, Avatar = avatar, Subscribers = subscribers });
                             }
                         }
                     }

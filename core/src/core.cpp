@@ -1073,6 +1073,7 @@ char* omega_yt_details(const char* video_id) {
         md.add_str(co, "id", ch.id);
         md.add_str(co, "name", ch.name);
         md.add_str(co, "avatar", ch.avatar);
+        md.add_str(co, "subscribers", ch.subscribers);
         md.arr_append(channels, co);
     }
     md.add_val(r, "channels", channels);

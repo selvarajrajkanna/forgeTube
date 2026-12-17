@@ -392,6 +392,8 @@ typedef struct OmegaRustChannelBadge {
     size_t name_len;
     const char* avatar;
     size_t avatar_len;
+    const char* subscribers;
+    size_t subscribers_len;
 } OmegaRustChannelBadge;
 
 typedef struct OmegaRustChannelInfo {

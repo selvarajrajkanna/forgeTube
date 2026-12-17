@@ -113,7 +113,7 @@ struct Chapter {
 };
 
 struct ChannelBadge {
-    std::string id, name, avatar;
+    std::string id, name, avatar, subscribers;
 };
 
 struct VideoDetails {
