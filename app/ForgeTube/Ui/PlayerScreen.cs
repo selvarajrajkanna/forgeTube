@@ -1349,6 +1349,47 @@ namespace ForgeTube.Ui
             tick.Start();
         }
 
+        private void UpdateIdleTickRate()
+        {
+            if (closing || loadingShown)
+            {
+                return;
+            }
+            bool busy = chrome.Visibility ||
+                        (statsLabel != null && statsLabel.Visibility) ||
+                        (toast != null && toast.Visibility) ||
+                        focus == Focus.UpNext ||
+                        pendingSeekMs >= 0 ||
+                        seekingTargetMs >= 0 ||
+                        System.Threading.Volatile.Read(ref seekingInFlight) > 0;
+            if (busy)
+            {
+                SetTickInterval(250);
+                return;
+            }
+            if (stats.State == 4)
+            {
+                SetTickInterval(1000);
+                return;
+            }
+            long nearWindowMs = (long)Math.Round(2500.0 * Math.Max(1.0, sessionSpeed));
+            bool nearEnd = !live && stats.DurationMs > 0 && stats.DurationMs - stats.PositionMs <= nearWindowMs;
+            bool nearSegment = false;
+            if (!live && segments.Count > 0 && stats.State == 3)
+            {
+                long pos = stats.PositionMs;
+                foreach (SkipSegment s in segments)
+                {
+                    if (!s.Done && s.EndMs > pos && s.StartMs - pos <= nearWindowMs)
+                    {
+                        nearSegment = true;
+                        break;
+                    }
+                }
+            }
+            SetTickInterval((nearEnd || nearSegment) ? 250u : 500u);
+        }
+
         private void HideLoading()
         {
             if (!loadingShown)
@@ -1701,6 +1742,7 @@ namespace ForgeTube.Ui
             {
                 toast.Hide();
             }
+            UpdateIdleTickRate();
             if (focus == Focus.UpNext)
             {
                 double secsLeft = (upNextAt - now).TotalSeconds;
@@ -2671,6 +2713,10 @@ namespace ForgeTube.Ui
         private void ShowChrome(Focus target)
         {
             chrome.Show();
+            if (!loadingShown)
+            {
+                SetTickInterval(250);
+            }
             SyncSkipPill();
             chromeUntil = DateTime.Now.AddSeconds(App.Config.Player.OsdTimeoutSeconds);
             if (target != Focus.Hidden)

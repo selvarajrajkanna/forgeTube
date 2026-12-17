@@ -393,13 +393,13 @@ impl RangeReader {
             let Some(parsed) = self.parsed_url.as_ref() else {
                 return false;
             };
-            // On retries (`failures > 0`), bypass HTTP/3 and use TCP/HTTP/2 directly so a
-            // flaky QUIC/UDP path never stalls recovery.
+            // Prefer HTTP/2 over TCP for media streaming: kernel TCP GRO/segmentation + 16 KiB
+            // TLS records use far less Cortex-A72 CPU/heat on 4K/60 than user-space QUIC/H3.
             let resp = match runtime().block_on(send_media_get(
                 parsed,
                 &self.req_headers,
                 self.large_rcvbuf,
-                self.failures == 0,
+                false,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,
@@ -753,7 +753,7 @@ impl LiveReader {
         for redirects in 0..=5 {
             let parsed = ParsedUrl::parse(&cur_url)?;
             let resp =
-                runtime().block_on(send_media_get(&parsed, &req_headers, true, true, None))?;
+                runtime().block_on(send_media_get(&parsed, &req_headers, true, false, None))?;
             let status = resp.status;
             if is_redirect(status) {
                 let loc = resp
@@ -858,7 +858,7 @@ impl LiveReader {
                 &parsed,
                 &req_headers,
                 true,
-                self.failures == 0,
+                false,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,

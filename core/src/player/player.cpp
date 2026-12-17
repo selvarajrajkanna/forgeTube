@@ -1304,9 +1304,11 @@ void Player::feed_loop(Track& t) {
         }
 
         // Pace submission on the playback clock so ESPlayer never holds more than feed_ahead_ms
-        // (keeps memory bounded and makes seeks / quality switches cheap). Paused => clock frozen => we wait.
+        // (keeps memory bounded and makes seeks / quality switches cheap). Use 500 ms hysteresis so
+        // feeder threads wake ~2 Hz instead of ~20 Hz (lets Cortex-A72 cores sleep in idle C-states).
         if (s.pts_ms > position_ms_.load(std::memory_order_relaxed) + cfg_.feed_ahead_ms) {
-            const int64_t need_pos = s.pts_ms - cfg_.feed_ahead_ms;
+            constexpr int64_t kFeedHysteresisMs = 500;
+            const int64_t need_pos = s.pts_ms - std::max<int64_t>(0, cfg_.feed_ahead_ms - kFeedHysteresisMs);
             std::unique_lock<std::mutex> lock(t.mutex);
             t.wake_pos_ms.store(need_pos, std::memory_order_seq_cst);
             t.cv.wait(lock, [&] {
@@ -1438,7 +1440,7 @@ void Player::control_loop() {
     bool have_poll_pos = false;
     bool in_stall = false;
     while (running_) {
-        sleep_ms(50);
+        sleep_ms(paused_.load(std::memory_order_relaxed) ? 250 : 100);
         if (!running_) break;
         uint64_t pos = 0;
         {
