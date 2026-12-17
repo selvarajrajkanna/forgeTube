@@ -458,7 +458,7 @@ pub(crate) struct ClientDef {
     pub version: String,
     pub name_id: String,
     pub visitor: String,
-    pub context_json: String,
+    pub context: Map<String, Value>,
 }
 
 pub(crate) fn client_def_from(
@@ -476,7 +476,7 @@ pub(crate) fn client_def_from(
         },
         name_id: c.client_name_id.to_string(),
         visitor: visitor.to_owned(),
-        context_json: c.context_json.clone(),
+        context: c.context.clone(),
     }
 }
 
@@ -485,10 +485,7 @@ pub(crate) fn client_def(role: &str, visitor: &str, version_override: &str) -> C
 }
 
 pub(crate) fn make_context_body(d: &ClientDef) -> Map<String, Value> {
-    let mut client: Map<String, Value> = serde_json::from_str::<Value>(&d.context_json)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut client: Map<String, Value> = d.context.clone();
     client.insert("clientName".to_owned(), Value::String(d.name.clone()));
     client.insert("clientVersion".to_owned(), Value::String(d.version.clone()));
     client.insert("hl".to_owned(), Value::String(remote_config::language()));
@@ -998,7 +995,10 @@ pub(crate) fn yfind<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
             if let Some(hit) = map.get(key) {
                 return Some(hit);
             }
-            for child in map.values() {
+            for (k, child) in map {
+                if is_ignored_branch(k) {
+                    continue;
+                }
                 if let Some(found) = yfind(child, key) {
                     return Some(found);
                 }

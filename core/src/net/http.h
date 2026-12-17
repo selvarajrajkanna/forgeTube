@@ -114,24 +114,19 @@ public:
 
     size_t read(void* dst, size_t n) override;
     void seek_to(uint64_t offset);
-    uint64_t position() const override { return pos_; }
-    int64_t total_size() const override { return total_; }
-    const std::string& url() const override { return url_; }
-    const std::string& error() const override { return error_; }
-    bool refused() const override { return refused_; }
+    uint64_t position() const override;
+    int64_t total_size() const override;
+    const std::string& url() const override;
+    const std::string& error() const override;
+    bool refused() const override;
     void abort() override;
     void set_hooks(Hooks hooks) override;
 
 private:
-    void sync_state();
-
     OmegaRustRangeReader* reader_ = nullptr;
     OmegaRustCancel* cancel_ = nullptr;
-    std::string url_;
-    std::string error_;
-    uint64_t pos_ = 0;
-    int64_t total_ = -1;
-    bool refused_ = false;
+    mutable std::string url_;
+    mutable std::string error_;
 };
 
 // YouTube live track: numbered fMP4 segments (url&sq=N) read back to back over Rust HTTP/3 + HTTP/2.
@@ -146,23 +141,19 @@ public:
     static int64_t head_sequence(const std::string& url, const Headers& headers, std::string& error);
 
     size_t read(void* dst, size_t n) override;
-    uint64_t position() const override { return pos_; }
+    uint64_t position() const override;
     int64_t total_size() const override { return -1; }
-    const std::string& url() const override { return url_; }
-    const std::string& error() const override { return error_; }
-    int64_t sequence() const { return seq_; }
+    const std::string& url() const override;
+    const std::string& error() const override;
+    int64_t sequence() const;
     void abort() override;
     void set_hooks(Hooks hooks) override;
 
 private:
-    void sync_state();
-
     OmegaRustLiveReader* reader_ = nullptr;
     OmegaRustCancel* cancel_ = nullptr;
-    std::string url_;
-    std::string error_;
-    uint64_t pos_ = 0;
-    int64_t seq_ = 0;
+    mutable std::string url_;
+    mutable std::string error_;
 };
 
 // Initializes the Rust networking runtime (CA roots, logger, profiler). Safe to call repeatedly.

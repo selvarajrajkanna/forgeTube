@@ -1,6 +1,7 @@
 use super::{
     BufferedSource, ByteReader, Codec, Container, MAX_BOX_BYTES, MAX_META_BYTES, STREAM_BATCH,
-    SampleSink, Segment, TrackInfo, mul_div_i64, mul_div_u64, set_track_fps, update_hdr_flag,
+    STREAM_BATCH_AUDIO, SampleSink, Segment, TrackInfo, mul_div_i64, mul_div_u64, set_track_fps,
+    update_hdr_flag,
 };
 
 const MAX_MOOF_SAMPLES: u32 = 65_536;
@@ -434,6 +435,11 @@ impl Fmp4Reader {
         };
         let mut time = earliest;
         let max_i64 = i64::MAX.cast_unsigned();
+        let media_shift = mul_div_i64(
+            self.track.media_time,
+            u64::from(timescale),
+            u64::from(self.track.timescale),
+        );
         for _ in 0..n {
             let (Some(r), Some(duration)) = (c.read_u32(), c.read_u32()) else {
                 break;
@@ -442,11 +448,6 @@ impl Fmp4Reader {
                 break;
             }
             let size = u64::from(r & 0x7FFF_FFFF);
-            let media_shift = mul_div_i64(
-                self.track.media_time,
-                u64::from(timescale),
-                u64::from(self.track.timescale),
-            );
             let time_i64 = time.min(max_i64).cast_signed();
             let start_ticks = time_i64.saturating_sub(media_shift);
             let dts = mul_div_u64(time, u64::from(self.track.timescale), u64::from(timescale));
@@ -926,6 +927,11 @@ impl Fmp4Reader {
         let mut streamed_any = false;
         let mut batch_count = 0usize;
         let has_batch = sink.has_batch_cb();
+        let batch_limit = if self.track.codec.is_video() {
+            STREAM_BATCH
+        } else {
+            STREAM_BATCH_AUDIO
+        };
         for run_idx in 0..self.active_runs {
             let data_start = self.runs[run_idx].data_start;
             if data_start > self.src.offset()
@@ -962,7 +968,7 @@ impl Fmp4Reader {
                 }
                 self.next_dts = self.next_dts.wrapping_add(u64::from(rs.duration));
                 batch_count += 1;
-                if has_batch && batch_count >= STREAM_BATCH {
+                if has_batch && batch_count >= batch_limit {
                     streamed_any = true;
                     if !sink.flush_batch(batch_count) {
                         self.active_runs = 0;

@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::fetch::fetch_blocking;
 use crate::net_core::{elapsed_us, log_msg, prof_us};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ClientConfig {
     pub id: String,
@@ -18,6 +18,8 @@ pub struct ClientConfig {
     pub client_name_id: i32,
     pub user_agent: String,
     pub context_json: String,
+    #[serde(skip)]
+    pub context: Map<String, Value>,
     pub auth: String,
     pub enabled: bool,
     pub decipher: bool,
@@ -44,6 +46,7 @@ impl Default for ClientConfig {
             client_name_id: 0,
             user_agent: String::new(),
             context_json: String::new(),
+            context: Map::new(),
             auth: "never".to_owned(),
             enabled: true,
             decipher: false,
@@ -133,11 +136,10 @@ fn parse_client_cfg(val: Option<&Value>) -> ClientConfig {
     } else {
         raw_id.to_owned()
     };
-    let context_json = obj
-        .get("context")
-        .filter(|v| v.is_object())
-        .and_then(|v| serde_json::to_string(v).ok())
-        .unwrap_or_default();
+    let (context, context_json) = match obj.get("context").and_then(Value::as_object) {
+        Some(map) => (map.clone(), serde_json::to_string(map).unwrap_or_default()),
+        None => (Map::new(), String::new()),
+    };
 
     ClientConfig {
         id,
@@ -154,6 +156,7 @@ fn parse_client_cfg(val: Option<&Value>) -> ClientConfig {
             .unwrap_or("")
             .to_owned(),
         context_json,
+        context,
         auth: obj
             .get("auth")
             .and_then(Value::as_str)

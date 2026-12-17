@@ -782,6 +782,29 @@ fn fill_missing_channel_subscribers(
     }
 }
 
+fn parse_web_watch_next(root: &Value) -> (VideoDetails, String) {
+    let results_scope = yobj(root, "contents")
+        .and_then(|c| yobj(c, "twoColumnWatchNextResults"))
+        .and_then(|t| yobj(t, "results"));
+    let primary_scope = results_scope.unwrap_or(root);
+
+    let mut out = VideoDetails::default();
+    parse_owner_details(primary_scope, &mut out);
+    if results_scope.is_some() && out.channel_id.is_empty() && out.channel.is_empty() {
+        parse_owner_details(root, &mut out);
+    }
+    out.like_count = parse_like_count(primary_scope);
+    if results_scope.is_some() && out.like_count.is_empty() {
+        out.like_count = parse_like_count(root);
+    }
+    let mut comments_tok = find_comments_token(primary_scope);
+    if results_scope.is_some() && comments_tok.is_empty() {
+        comments_tok = find_comments_token(root);
+    }
+    out.chapters = extract_chapters(root);
+    (out, comments_tok)
+}
+
 impl YtClient {
     pub fn details(
         &self,
@@ -825,14 +848,10 @@ impl YtClient {
         let Ok(root) = parse_yt_json(&res.body, false) else {
             return Err("next: invalid json".to_owned());
         };
-        let mut out = VideoDetails::default();
-        parse_owner_details(&root, &mut out);
-        out.like_count = parse_like_count(&root);
-        let comments_tok = find_comments_token(&root);
+        let (mut out, comments_tok) = parse_web_watch_next(&root);
         if !comments_tok.is_empty() {
             self.store_comments_token(video_id, &comments_tok);
         }
-        out.chapters = extract_chapters(&root);
         drop(root);
 
         // For multi-channel videos where YouTube's dialog omitted per-channel subscriber counts,

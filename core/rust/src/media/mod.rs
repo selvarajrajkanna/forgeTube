@@ -9,6 +9,7 @@ pub const MAX_BOX_BYTES: u64 = 128 << 20;
 pub const MAX_META_BYTES: u64 = 16 << 20;
 pub const READ_EXACT_CHUNK: usize = 64 * 1024;
 pub const STREAM_BATCH: usize = 12;
+pub const STREAM_BATCH_AUDIO: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
@@ -355,7 +356,7 @@ impl<'a> ByteReader<'a> {
 }
 
 // -----------------------------------------------------------------------------
-// Forward-only buffered byte source (256B lookahead + zero-copy bypass >= 256B)
+// Forward-only buffered byte source (4 KiB lookahead + zero-copy bypass >= 4 KiB)
 // -----------------------------------------------------------------------------
 
 pub trait ByteSource: Send {
@@ -363,7 +364,7 @@ pub trait ByteSource: Send {
 }
 
 #[repr(align(64))]
-struct AlignedLookahead([u8; 256]);
+struct AlignedLookahead([u8; 4096]);
 
 pub struct BufferedSource {
     src: Box<dyn ByteSource>,
@@ -379,7 +380,7 @@ impl BufferedSource {
         Self {
             src,
             offset,
-            lookahead: AlignedLookahead([0u8; 256]),
+            lookahead: AlignedLookahead([0u8; 4096]),
             la_pos: 0,
             la_len: 0,
         }

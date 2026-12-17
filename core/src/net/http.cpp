@@ -169,7 +169,7 @@ std::string tls_info() {
 
 RangeReader::RangeReader(std::string url, Headers headers, uint64_t chunk_size, uint64_t start, bool large_rcvbuf,
                          uint64_t first_chunk_size)
-    : url_(std::move(url)), pos_(start) {
+    : url_(std::move(url)) {
     ensure_rust_net_init();
     auto packed = pack_headers(headers);
     reader_ = omega_rust_range_new(url_.data(), url_.size(), packed.empty() ? nullptr : packed.data(), packed.size(),
@@ -190,27 +190,30 @@ void RangeReader::set_hooks(Hooks hooks) {
     omega_rust_range_set_hooks(reader_, &ffi);
 }
 
-void RangeReader::sync_state() {
-    pos_ = omega_rust_range_position(reader_);
-    total_ = omega_rust_range_total_size(reader_);
-    refused_ = omega_rust_range_refused(reader_);
+uint64_t RangeReader::position() const { return omega_rust_range_position(reader_); }
+
+int64_t RangeReader::total_size() const { return omega_rust_range_total_size(reader_); }
+
+bool RangeReader::refused() const { return omega_rust_range_refused(reader_); }
+
+const std::string& RangeReader::url() const {
     size_t ulen = 0;
     if (const char* u = omega_rust_range_url(reader_, &ulen); u) url_.assign(u, ulen);
+    return url_;
+}
+
+const std::string& RangeReader::error() const {
     size_t elen = 0;
     if (const char* e = omega_rust_range_error(reader_, &elen); e) error_.assign(e, elen);
     else error_.clear();
+    return error_;
 }
 
 size_t RangeReader::read(void* dst, size_t n) {
-    size_t got = omega_rust_range_read(reader_, static_cast<uint8_t*>(dst), n);
-    sync_state();
-    return got;
+    return omega_rust_range_read(reader_, static_cast<uint8_t*>(dst), n);
 }
 
-void RangeReader::seek_to(uint64_t offset) {
-    omega_rust_range_seek_to(reader_, offset);
-    sync_state();
-}
+void RangeReader::seek_to(uint64_t offset) { omega_rust_range_seek_to(reader_, offset); }
 
 // -----------------------------------------------------------------------------
 // LiveReader
@@ -226,8 +229,7 @@ int64_t LiveReader::head_sequence(const std::string& url, const Headers& headers
     return seq;
 }
 
-LiveReader::LiveReader(std::string url, Headers headers, int64_t first_sequence)
-    : url_(std::move(url)), seq_(first_sequence) {
+LiveReader::LiveReader(std::string url, Headers headers, int64_t first_sequence) : url_(std::move(url)) {
     ensure_rust_net_init();
     auto packed = pack_headers(headers);
     reader_ = omega_rust_live_new(url_.data(), url_.size(), packed.empty() ? nullptr : packed.data(), packed.size(),
@@ -248,20 +250,25 @@ void LiveReader::set_hooks(Hooks hooks) {
     omega_rust_live_set_hooks(reader_, &ffi);
 }
 
-void LiveReader::sync_state() {
-    pos_ = omega_rust_live_position(reader_);
-    seq_ = omega_rust_live_sequence(reader_);
+uint64_t LiveReader::position() const { return omega_rust_live_position(reader_); }
+
+int64_t LiveReader::sequence() const { return omega_rust_live_sequence(reader_); }
+
+const std::string& LiveReader::url() const {
     size_t ulen = 0;
     if (const char* u = omega_rust_live_url(reader_, &ulen); u) url_.assign(u, ulen);
+    return url_;
+}
+
+const std::string& LiveReader::error() const {
     size_t elen = 0;
     if (const char* e = omega_rust_live_error(reader_, &elen); e) error_.assign(e, elen);
     else error_.clear();
+    return error_;
 }
 
 size_t LiveReader::read(void* dst, size_t n) {
-    size_t got = omega_rust_live_read(reader_, static_cast<uint8_t*>(dst), n);
-    sync_state();
-    return got;
+    return omega_rust_live_read(reader_, static_cast<uint8_t*>(dst), n);
 }
 
 }  // namespace omega::net

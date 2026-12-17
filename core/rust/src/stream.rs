@@ -58,6 +58,7 @@ struct ActiveStream {
     buf: Bytes,
     remaining: Option<u64>,
     done: bool,
+    pending_err: Option<String>,
 }
 
 impl ActiveStream {
@@ -68,6 +69,7 @@ impl ActiveStream {
             buf: Bytes::new(),
             remaining: content_length,
             done,
+            pending_err: None,
         }
     }
 
@@ -78,6 +80,7 @@ impl ActiveStream {
             buf,
             remaining: Some(rem),
             done: rem == 0,
+            pending_err: None,
         }
     }
 
@@ -89,38 +92,9 @@ impl ActiveStream {
         self.done
     }
 
-    fn read_some(&mut self, dst: &mut [u8], cancel: &CancelHandle) -> Result<usize, String> {
-        if self.done || dst.is_empty() {
-            return Ok(0);
-        }
-        while self.buf.is_empty() {
-            let Some(body) = self.body.as_mut() else {
-                self.done = true;
-                return Ok(0);
-            };
-            match runtime().block_on(body.next_chunk(Some(cancel))) {
-                Ok(Some(chunk)) => {
-                    if !chunk.is_empty() {
-                        self.buf = chunk;
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    self.body = None;
-                    self.done = true;
-                    if let Some(rem) = self.remaining
-                        && rem > 0
-                    {
-                        return Err("premature eof".to_owned());
-                    }
-                    return Ok(0);
-                }
-                Err(e) => {
-                    self.body = None;
-                    self.done = true;
-                    return Err(e);
-                }
-            }
+    fn drain_buf(&mut self, dst: &mut [u8]) -> usize {
+        if self.buf.is_empty() || dst.is_empty() {
+            return 0;
         }
         let take = dst.len().min(self.buf.len());
         dst[..take].copy_from_slice(&self.buf[..take]);
@@ -132,7 +106,80 @@ impl ActiveStream {
                 self.done = true;
             }
         }
-        Ok(take)
+        take
+    }
+
+    fn read_some(&mut self, dst: &mut [u8], cancel: &CancelHandle) -> Result<usize, String> {
+        if let Some(err) = self.pending_err.take() {
+            return Err(err);
+        }
+        if self.done || dst.is_empty() {
+            return Ok(0);
+        }
+        // Fast path: satisfy from already-buffered bytes without entering Tokio.
+        let mut filled = self.drain_buf(dst);
+        if filled == dst.len() || self.done {
+            return Ok(filled);
+        }
+        let Some(body) = self.body.as_mut() else {
+            self.done = true;
+            return Ok(filled);
+        };
+        // Fill the remaining slice inside a single `block_on` entry instead of re-entering
+        // the Tokio runtime for every 16 KiB HTTP/2 or HTTP/3 DATA frame.
+        let (stream_eof, stream_err) = runtime().block_on(async {
+            while filled < dst.len() {
+                match body.next_chunk(Some(cancel)).await {
+                    Ok(Some(mut chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let take = (dst.len() - filled).min(chunk.len());
+                        dst[filled..filled + take].copy_from_slice(&chunk[..take]);
+                        chunk.advance(take);
+                        filled += take;
+                        if let Some(rem) = &mut self.remaining {
+                            *rem = rem.saturating_sub(take as u64);
+                            if *rem == 0 {
+                                if !chunk.is_empty() {
+                                    self.buf = chunk;
+                                }
+                                return (true, None);
+                            }
+                        }
+                        if !chunk.is_empty() {
+                            self.buf = chunk;
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let premature = self.remaining.is_some_and(|rem| rem > 0);
+                        return (
+                            true,
+                            if premature {
+                                Some("premature eof".to_owned())
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    Err(e) => return (true, Some(e)),
+                }
+            }
+            (false, None)
+        });
+        if stream_eof {
+            self.body = None;
+            self.done = true;
+        }
+        if let Some(e) = stream_err {
+            if filled > 0 {
+                self.pending_err = Some(e);
+                return Ok(filled);
+            }
+            return Err(e);
+        }
+        Ok(filled)
     }
 }
 
@@ -176,7 +223,9 @@ fn drain_small_body(
 pub struct RangeReader {
     url: String,
     base_url: String,
+    parsed_url: Option<ParsedUrl>,
     headers: Vec<(String, String)>,
+    req_headers: Vec<(String, String)>,
     chunk_size: u64,
     first_chunk_size: u64,
     large_rcvbuf: bool,
@@ -209,10 +258,15 @@ impl RangeReader {
         first_chunk_size: u64,
     ) -> Self {
         let base_url = url.clone();
+        let mut req_headers = Vec::with_capacity(headers.len() + 1);
+        req_headers.extend(headers.iter().cloned());
+        req_headers.push(("Range".to_owned(), String::new()));
         Self {
             url,
             base_url,
+            parsed_url: None,
             headers,
+            req_headers,
             chunk_size,
             first_chunk_size,
             large_rcvbuf,
@@ -317,23 +371,29 @@ impl RangeReader {
             end = end.min(self.total.cast_unsigned() - 1);
         }
 
-        let mut req_headers = self.headers.clone();
-        req_headers.push(("Range".to_owned(), format!("bytes={}-{end}", self.pos)));
+        self.req_headers.truncate(self.headers.len());
+        self.req_headers
+            .push(("Range".to_owned(), format!("bytes={}-{end}", self.pos)));
 
         for redirects in 0..=5 {
             self.last_status = 0;
-            let parsed = match ParsedUrl::parse(&self.url) {
-                Ok(u) => u,
-                Err(e) => {
-                    self.error = e;
-                    return false;
+            if self.parsed_url.is_none() {
+                match ParsedUrl::parse(&self.url) {
+                    Ok(u) => self.parsed_url = Some(u),
+                    Err(e) => {
+                        self.error = e;
+                        return false;
+                    }
                 }
+            }
+            let Some(parsed) = self.parsed_url.as_ref() else {
+                return false;
             };
             // On retries (`failures > 0`), bypass HTTP/3 and use TCP/HTTP/2 directly so a
             // flaky QUIC/UDP path never stalls recovery.
             let resp = match runtime().block_on(send_media_get(
-                &parsed,
-                &req_headers,
+                parsed,
+                &self.req_headers,
                 self.large_rcvbuf,
                 self.failures == 0,
                 Some(&self.cancel),
@@ -358,6 +418,7 @@ impl RangeReader {
                     return false;
                 }
                 self.url = loc;
+                self.parsed_url = None;
                 continue;
             }
 
@@ -469,6 +530,7 @@ impl RangeReader {
         if !refusal && self.failures == 2 && !self.base_url.is_empty() && self.url != self.base_url
         {
             self.url.clone_from(&self.base_url);
+            self.parsed_url = None;
         }
 
         let want_refresh = self.hooks.refresh_url.is_some()
@@ -491,8 +553,12 @@ impl RangeReader {
             {
                 self.url.clone_from(&fresh.url);
                 self.base_url = fresh.url;
+                self.parsed_url = None;
                 if !fresh.headers.is_empty() {
                     self.headers = fresh.headers;
+                    self.req_headers.clear();
+                    self.req_headers.extend(self.headers.iter().cloned());
+                    self.req_headers.push(("Range".to_owned(), String::new()));
                 }
                 got_new_url = true;
             }

@@ -150,10 +150,7 @@ fn build_tracking_player_body(
     video_id: &str,
     sts: i32,
 ) -> Result<Vec<u8>, String> {
-    let mut client_obj: Map<String, Value> = serde_json::from_str::<Value>(&c.context_json)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut client_obj: Map<String, Value> = c.context.clone();
     client_obj.insert(
         "clientName".to_owned(),
         Value::String(c.client_name.clone()),

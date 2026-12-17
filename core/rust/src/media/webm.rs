@@ -1,7 +1,7 @@
 use super::{
     BufferedSource, ByteReader, Codec, Container, MAX_BOX_BYTES, MAX_META_BYTES, STREAM_BATCH,
-    SampleSink, Segment, TrackInfo, mul_div_u64, safe_float_to_u16, safe_float_to_u32,
-    set_track_fps, update_hdr_flag,
+    STREAM_BATCH_AUDIO, SampleSink, Segment, TrackInfo, mul_div_u64, safe_float_to_u16,
+    safe_float_to_u32, set_track_fps, update_hdr_flag,
 };
 
 // Matroska element IDs (marker bits kept, as written in the file).
@@ -126,6 +126,7 @@ pub struct WebmReader {
     has_pending: bool,
     pending_id: u32,
     frag_buf: Vec<u8>,
+    pending_pts: Vec<i64>,
 }
 
 impl WebmReader {
@@ -146,6 +147,7 @@ impl WebmReader {
             has_pending: false,
             pending_id: 0,
             frag_buf: Vec::new(),
+            pending_pts: Vec::new(),
         }
     }
 
@@ -535,7 +537,12 @@ impl WebmReader {
         streamed_any: &mut bool,
         sink: &mut dyn SampleSink,
     ) -> bool {
-        if !sink.has_batch_cb() || pending_pts.len() <= STREAM_BATCH {
+        let batch_limit = if self.track.codec.is_video() {
+            STREAM_BATCH
+        } else {
+            STREAM_BATCH_AUDIO
+        };
+        if !sink.has_batch_cb() || pending_pts.len() <= batch_limit {
             return true;
         }
         let ready = pending_pts.len() - 1;
@@ -680,7 +687,19 @@ impl WebmReader {
     }
 
     pub fn read_fragment(&mut self, sink: &mut dyn SampleSink) -> bool {
-        let mut pending_pts: Vec<i64> = Vec::new();
+        let mut pending_pts = std::mem::take(&mut self.pending_pts);
+        pending_pts.clear();
+        let res = self.read_fragment_inner(&mut pending_pts, sink);
+        pending_pts.clear();
+        self.pending_pts = pending_pts;
+        res
+    }
+
+    fn read_fragment_inner(
+        &mut self,
+        pending_pts: &mut Vec<i64>,
+        sink: &mut dyn SampleSink,
+    ) -> bool {
         let mut in_cluster = false;
         let mut streamed_any = false;
         let rollback = |streamed: bool, s: &mut dyn SampleSink| {
@@ -697,7 +716,7 @@ impl WebmReader {
                 hdr
             } else {
                 if !pending_pts.is_empty() || streamed_any {
-                    self.finish_cluster(&pending_pts, sink);
+                    self.finish_cluster(pending_pts, sink);
                     return true;
                 }
                 return false;
@@ -707,7 +726,7 @@ impl WebmReader {
                 if in_cluster {
                     self.has_pending = true;
                     self.pending_id = id;
-                    self.finish_cluster(&pending_pts, sink);
+                    self.finish_cluster(pending_pts, sink);
                     return true;
                 }
                 in_cluster = true;
@@ -720,9 +739,9 @@ impl WebmReader {
                 return false;
             }
             if id == ID_SIMPLE_BLOCK {
-                match self.read_simple_block(size, &mut pending_pts, sink) {
+                match self.read_simple_block(size, pending_pts, sink) {
                     Ok(true) => {
-                        if !self.flush_ready_batch(&mut pending_pts, &mut streamed_any, sink) {
+                        if !self.flush_ready_batch(pending_pts, &mut streamed_any, sink) {
                             return false;
                         }
                     }
@@ -752,11 +771,11 @@ impl WebmReader {
                     self.cluster_time = raw_tc.min(i64::MAX.cast_unsigned()).cast_signed();
                 } else {
                     let bg = std::mem::take(&mut self.frag_buf);
-                    let parsed = self.parse_block_group(&bg, &mut pending_pts, sink);
+                    let parsed = self.parse_block_group(&bg, pending_pts, sink);
                     self.frag_buf = bg;
                     match parsed {
                         Ok(true) => {
-                            if !self.flush_ready_batch(&mut pending_pts, &mut streamed_any, sink) {
+                            if !self.flush_ready_batch(pending_pts, &mut streamed_any, sink) {
                                 return false;
                             }
                         }
