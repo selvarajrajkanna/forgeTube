@@ -25,7 +25,7 @@ namespace ForgeTube.Ui
         private readonly ImageView info;
         private readonly View infoTopPatch;
         private readonly View progress;
-        private TextLabel duration, title, meta;
+        private TextLabel duration, title, meta, channel;
         private Animation zoom;
         private bool focused;
         private bool thumbLoaded;
@@ -239,14 +239,17 @@ namespace ForgeTube.Ui
                 thumb.Add(duration);
             }
 
-            title = Widgets.Label(Item.Title, Theme.BodySize, Theme.Text, width - 24, 62);
-            title.MultiLine = true;
+            title = Widgets.Label(Item.Title, Theme.BodySize, Theme.Text, width - 24, 32);
             title.Position = new Position(12, 8);
             info.Add(title);
 
-            meta = Widgets.Label(MetaLine(Item), Theme.SmallSize, Theme.TextDim, width - 24);
-            meta.Position = new Position(12, 70);
+            meta = Widgets.Label(StatsLine(Item), Theme.SmallSize - 1, Theme.TextDim, width - 24, 26);
+            meta.Position = new Position(12, 43);
             info.Add(meta);
+
+            channel = Widgets.Label(Item.Channel ?? "", Theme.SmallSize, Theme.TextDim, width - 24, 26);
+            channel.Position = new Position(12, 72);
+            info.Add(channel);
             ApplyFocusColors();
 
             if (!string.IsNullOrEmpty(Item.Thumbnail))
@@ -295,6 +298,12 @@ namespace ForgeTube.Ui
                 meta.Dispose();
                 meta = null;
             }
+            if (channel != null)
+            {
+                info.Remove(channel);
+                channel.Dispose();
+                channel = null;
+            }
         }
 
         // The same video in a fresher page (or a recycled card bound to another video): keeps or updates texts & thumb.
@@ -305,7 +314,8 @@ namespace ForgeTube.Ui
             if (Filled)
             {
                 title.Text = item.Title;
-                meta.Text = MetaLine(item);
+                meta.Text = StatsLine(item);
+                channel.Text = item.Channel ?? "";
                 string badge = item.Live ? T("LIVE") : item.Duration;
                 if (!string.IsNullOrEmpty(badge))
                 {
@@ -349,14 +359,13 @@ namespace ForgeTube.Ui
             UpdateProgress();
         }
 
-        private static string MetaLine(VideoItem item)
+        private static string StatsLine(VideoItem item)
         {
-            string ch = item.Channel ?? "";
-            bool hasV = !string.IsNullOrEmpty(item.Views);
-            bool hasP = !string.IsNullOrEmpty(item.Published);
-            if (!hasV && !hasP) return ch;
-            if (hasV && hasP) return string.Concat(ch, " • ", item.Views, " • ", item.Published);
-            return string.Concat(ch, " • ", hasV ? item.Views : item.Published);
+            var parts = new List<string>(3);
+            if (!string.IsNullOrEmpty(item.Views)) parts.Add(item.Views);
+            if (!string.IsNullOrEmpty(item.Likes)) parts.Add(item.Likes);
+            if (!string.IsNullOrEmpty(item.Published)) parts.Add(item.Published);
+            return parts.Count > 0 ? string.Join(" • ", parts) : "";
         }
 
         public void UpdateProgress()
@@ -427,6 +436,7 @@ namespace ForgeTube.Ui
             {
                 title.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
                 meta.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
+                channel.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
             }
         }
 

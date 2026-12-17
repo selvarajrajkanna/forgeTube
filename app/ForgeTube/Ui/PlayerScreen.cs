@@ -34,7 +34,7 @@ namespace ForgeTube.Ui
         private static string loopVideoId;   // loop survives the player restart that replays the video
 
         private enum Focus { Hidden, Actions, Timeline, Buttons, Playlist, Suggestions, Panel, Comments, UpNext }
-        private enum Social { Channel, Subscribe, Like }
+        private enum Social { Channel, Subscribers, Subscribe, Like }
 
         // A pill of the actions row: icon or avatar(s), then text; sized from its text.
         private class Chip
@@ -46,6 +46,7 @@ namespace ForgeTube.Ui
             public TextLabel Label;
             public bool Active;      // subscribed
             public bool Selectable = true;
+            public bool Overflows;   // channel name exceeds max chip width -> marquee when chrome is visible
         }
         private enum Action { Restart, PlayPause, Next, Comments, Description, Chapters, Skip, Autoplay, Captions, Audio, Speed, Quality, Loop, Stats }
 
@@ -1092,16 +1093,39 @@ namespace ForgeTube.Ui
                 }
                 string text = c.Label.Text ?? "";
                 int textW = Math.Max(48, (int)Math.Ceiling(text.Length * (Theme.SmallSize - 1) * 0.66f) + 12);
-                int width = (int)c.Label.PositionX + textW + 14;
+                int naturalW = (int)c.Label.PositionX + textW + 14;
                 int maxChannelW = c.SecondImage != null && c.SecondImage.Visibility ? 440 : 380;
-                width = Math.Min(c.Kind == Social.Channel ? maxChannelW : 240, width);
+                int maxW = c.Kind == Social.Channel ? maxChannelW : 240;
+                int width = Math.Min(maxW, naturalW);
+                c.Overflows = c.Kind == Social.Channel && naturalW > maxW;
                 c.View.SizeWidth = width;
-                c.Label.Ellipsis = c.Kind == Social.Channel;
                 c.Label.SizeWidth = width - c.Label.PositionX - 10;
+                if (c.Overflows)
+                {
+                    c.Label.Ellipsis = false;
+                    c.Label.AutoScrollSpeed = 55;
+                    c.Label.AutoScrollLoopCount = 0;
+                    c.Label.AutoScrollGap = 48;
+                    c.Label.EnableAutoScroll = chrome.Visibility;
+                }
+                else
+                {
+                    c.Label.EnableAutoScroll = false;
+                    c.Label.Ellipsis = c.Kind == Social.Channel;
+                }
                 c.View.PositionX = x;
                 x += width + 10;
             }
             RefreshChips();
+        }
+
+        private void SyncChannelMarquee(bool visible)
+        {
+            Chip ch = chips.Find(c => c.Kind == Social.Channel);
+            if (ch != null && ch.Overflows)
+            {
+                ch.Label.EnableAutoScroll = visible;
+            }
         }
 
         private void RefreshChips()
@@ -1130,8 +1154,14 @@ namespace ForgeTube.Ui
             {
                 return found;
             }
-            if (kind == Social.Subscribe)
+            if (kind == Social.Subscribers)
             {
+                found = AddChip(Social.Subscribers, null, "", selectable: false);
+                found.View.Hide();
+            }
+            else if (kind == Social.Subscribe)
+            {
+                ChipOf(Social.Subscribers);
                 found = AddChip(Social.Subscribe, null, T("Subscribe"));
                 found.View.Hide();
             }
@@ -1184,8 +1214,11 @@ namespace ForgeTube.Ui
             }
             if (channelLabel.Length > 0)
             {
-                channel.Label.Text = d.Subscribers.Length > 0 ? channelLabel + "  ·  " + d.Subscribers : channelLabel;
+                channel.Label.Text = channelLabel;
             }
+            Chip subs = ChipOf(Social.Subscribers);
+            subs.Label.Text = d.Subscribers;
+            Widgets.SetVisible(subs.View, !multiChannel && d.Subscribers.Length > 0);
             string firstAvatar = multiChannel && !string.IsNullOrEmpty(d.Channels[0].Avatar)
                 ? d.Channels[0].Avatar
                 : d.ChannelAvatar;
@@ -2713,6 +2746,7 @@ namespace ForgeTube.Ui
         private void ShowChrome(Focus target)
         {
             chrome.Show();
+            SyncChannelMarquee(true);
             if (!loadingShown)
             {
                 SetTickInterval(250);
@@ -2765,6 +2799,7 @@ namespace ForgeTube.Ui
             ExitChapterSeekMode();
             focus = Focus.Hidden;
             chrome.Hide();
+            SyncChannelMarquee(false);
             chrome.PositionY = 0;
             tooltip?.Hide();
             playlistRow?.SetFocused(false);
