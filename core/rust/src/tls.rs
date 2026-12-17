@@ -39,6 +39,25 @@ pub fn set_ca_pem(pem: &[u8]) {
     }
 }
 
+fn build_provider(hw_aes: bool) -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if hw_aes {
+        // On Cortex-A72 AES-CE (and x86 AES-NI), 10-round AES-128-GCM is ~35% faster than
+        // 14-round AES-256-GCM; keep every default suite while preferring AES-128-GCM first.
+        provider.cipher_suites.sort_by_key(|s| match s.suite() {
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => 0u8,
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => 1,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 2,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 3,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 4,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 5,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 6,
+            _ => 7,
+        });
+    }
+    provider
+}
+
 fn build_configs() -> Result<TlsConfigs, String> {
     // Take ownership of the buffered PEM so the ~230 KiB heap copy is freed once RootCertStore is built.
     let pem = CA_PEM_STORE
@@ -59,7 +78,7 @@ fn build_configs() -> Result<TlsConfigs, String> {
         }
     }
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(build_provider(hw_aes_active()));
     let base = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("tls config: {e}"))?
@@ -213,6 +232,23 @@ mod tests {
         assert_eq!(
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn hw_aes_provider_prefers_aes128_gcm_and_keeps_all_suites() {
+        let default_count = rustls::crypto::aws_lc_rs::default_provider()
+            .cipher_suites
+            .len();
+        let hw = build_provider(true);
+        assert_eq!(hw.cipher_suites.len(), default_count);
+        assert_eq!(
+            hw.cipher_suites[0].suite(),
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+        );
+        assert_eq!(
+            hw.cipher_suites[1].suite(),
+            CipherSuite::TLS13_AES_256_GCM_SHA384
         );
     }
 }

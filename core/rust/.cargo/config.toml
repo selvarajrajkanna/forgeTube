@@ -3,6 +3,7 @@ linker = "arm-linux-gnueabi-gcc"
 ar = "arm-linux-gnueabi-ar"
 rustflags = [
     "-C", "target-cpu=cortex-a72",
+    "-C", "target-feature=+v8,+neon,+fp-armv8,+d32,+crc,+thumb2",
     "-C", "relocation-model=pic",
 ]
 

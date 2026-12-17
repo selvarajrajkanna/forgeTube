@@ -180,6 +180,12 @@ pub fn mul_div_u64(a: u64, b: u64, c: u64) -> u64 {
     if a == c {
         return b;
     }
+    if let Some(prod) = a.checked_mul(b) {
+        if let (Ok(p32), Ok(c32)) = (u32::try_from(prod), u32::try_from(c)) {
+            return u64::from(p32 / c32);
+        }
+        return prod / c;
+    }
     let q = (u128::from(a) * u128::from(b)) / u128::from(c);
     u64::try_from(q).unwrap_or(u64::MAX)
 }
@@ -447,11 +453,10 @@ impl BufferedSource {
         self.offset += avail;
         self.la_pos = 0;
         self.la_len = 0;
-        let mut tmp = [0u8; 16 * 1024];
         while n > 0 {
             #[allow(clippy::cast_possible_truncation)]
-            let want = n.min(tmp.len() as u64) as usize;
-            let got = self.src.read_raw(&mut tmp[..want]);
+            let want = n.min(self.lookahead.0.len() as u64) as usize;
+            let got = self.src.read_raw(&mut self.lookahead.0[..want]);
             self.offset += got as u64;
             if got != want {
                 return false;
@@ -692,5 +697,42 @@ pub(crate) mod test_util {
         fn rollback(&mut self) {
             self.samples.truncate(self.batch_base);
         }
+    }
+
+    #[test]
+    fn mul_div_u64_fast_paths_match_u128() {
+        use super::mul_div_u64;
+        // 32-bit hardware UDIV fast path
+        assert_eq!(mul_div_u64(90_000, 1000, 90_000), 1000);
+        assert_eq!(mul_div_u64(48_000, 1000, 44_100), 1088);
+        // 64-bit checked_mul fast path (exceeds u32::MAX)
+        assert_eq!(mul_div_u64(10_000_000, 1000, 90_000), 111_111);
+        // 128-bit overflow fallback
+        assert_eq!(
+            mul_div_u64(u64::MAX / 2, 1000, 500),
+            (u64::MAX / 2).saturating_mul(2)
+        );
+        assert_eq!(mul_div_u64(u64::MAX, u64::MAX, 2), u64::MAX);
+    }
+
+    #[test]
+    fn buffered_source_skip_reuses_lookahead_past_4k() {
+        use super::BufferedSource;
+        let mut payload = vec![0u8; 10_000];
+        for (i, b) in payload.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *b = (i & 0xFF) as u8;
+            }
+        }
+        let mut src = BufferedSource::new(Box::new(SliceSource::new(payload)), 0);
+        let mut head = [0u8; 4];
+        assert_eq!(src.read_bytes(&mut head), 4);
+        assert_eq!(head, [0, 1, 2, 3]);
+        assert!(src.skip_bytes(9_000));
+        assert_eq!(src.offset(), 9_004);
+        let mut tail = [0u8; 4];
+        assert_eq!(src.read_bytes(&mut tail), 4);
+        assert_eq!(tail, [0x2C, 0x2D, 0x2E, 0x2F]);
     }
 }
