@@ -67,5 +67,10 @@ namespace ForgeTube.Ui
 
         // Returns true when the key was consumed. Unconsumed Back pops the screen.
         public abstract bool OnKey(string key);
+
+        // Optional key-release notification (used for instant long-press seek commit).
+        public virtual void OnKeyUp(string key)
+        {
+        }
     }
 }

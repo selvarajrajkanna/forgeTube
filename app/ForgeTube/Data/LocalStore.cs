@@ -11,11 +11,14 @@ namespace ForgeTube.Data
     public static class LocalStore
     {
         private const int MaxPositions = 300;
+        private const int MaxRecentSearches = 10;
         private const long PeriodicFlushIntervalMs = 60_000;
 
         private static string dir;
         private static readonly object posLock = new object();
         private static Dictionary<string, object> positions;
+        private static readonly object searchLock = new object();
+        private static List<string> recentSearches;
         private static bool dirty;
         private static bool writing;
         private static long lastWriteTick;
@@ -56,7 +59,60 @@ namespace ForgeTube.Data
                 {
                     DrainWrites();
                 }
+                if (ReadJson("searches.json") is List<object> rawSearches)
+                {
+                    var list = new List<string>();
+                    foreach (object o in rawSearches)
+                    {
+                        if (o is string s && !string.IsNullOrWhiteSpace(s))
+                        {
+                            list.Add(s);
+                        }
+                    }
+                    lock (searchLock)
+                    {
+                        if (recentSearches == null)
+                        {
+                            recentSearches = list;
+                        }
+                    }
+                }
             });
+        }
+
+        // ---- recent searches ----
+
+        public static List<string> GetRecentSearches()
+        {
+            lock (searchLock)
+            {
+                return recentSearches != null ? new List<string>(recentSearches) : new List<string>();
+            }
+        }
+
+        public static void AddRecentSearch(string query)
+        {
+            string q = (query ?? "").Trim();
+            if (q.Length == 0)
+            {
+                return;
+            }
+            List<string> snapshot;
+            lock (searchLock)
+            {
+                recentSearches ??= new List<string>();
+                recentSearches.RemoveAll(s => string.Equals(s, q, StringComparison.OrdinalIgnoreCase));
+                recentSearches.Insert(0, q);
+                if (recentSearches.Count > MaxRecentSearches)
+                {
+                    recentSearches.RemoveRange(MaxRecentSearches, recentSearches.Count - MaxRecentSearches);
+                }
+                snapshot = new List<string>(recentSearches);
+            }
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Task.Run(() => WriteJson("searches.json", snapshot));
+            }
         }
 
         // ---- playback positions ----
@@ -122,6 +178,37 @@ namespace ForgeTube.Data
                     writing = true;
                     lastWriteTick = now;
                     startWriter = true;
+                }
+            }
+            if (startWriter)
+            {
+                Task.Run(DrainWrites);
+            }
+        }
+
+        public static void MarkWatched(string videoId)
+        {
+            SavePosition(videoId, 1000, 1000, flush: true);
+        }
+
+        public static void ClearPosition(string videoId)
+        {
+            if (string.IsNullOrEmpty(videoId))
+            {
+                return;
+            }
+            bool startWriter = false;
+            lock (posLock)
+            {
+                if (positions != null && positions.Remove(videoId))
+                {
+                    dirty = true;
+                    if (!writing)
+                    {
+                        writing = true;
+                        lastWriteTick = Environment.TickCount64;
+                        startWriter = true;
+                    }
                 }
             }
             if (startWriter)

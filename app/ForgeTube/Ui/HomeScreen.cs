@@ -40,6 +40,11 @@ namespace ForgeTube.Ui
         private readonly List<Section> sections = new List<Section>();
         private readonly Dictionary<string, Screen> embedded = new Dictionary<string, Screen>();
         private readonly TextLabel header;
+        private readonly TextLabel counterLabel;
+        private readonly TextLabel hintLabel;
+        private string lastCounterText = "";
+        private string lastHintText = "";
+        private bool hintShown = true;
         private readonly Dictionary<string, View> feeds = new Dictionary<string, View>();   // FeedGrid / ShelfList
         private readonly List<string> feedOrder = new List<string>();
         private readonly Dictionary<string, DateTime> loadedAt = new Dictionary<string, DateTime>();
@@ -64,8 +69,16 @@ namespace ForgeTube.Ui
             header = Widgets.Label("", Theme.TitleSize + 2, Theme.Text, 1200);
             header.Position = new Position(ContentX + Theme.FocusMargin, 44);
             Root.Add(header);
+            counterLabel = Widgets.Label("", Theme.SmallSize, Theme.TextDim, 200, 36);
+            counterLabel.HorizontalAlignment = HorizontalAlignment.End;
+            counterLabel.VerticalAlignment = VerticalAlignment.Center;
+            counterLabel.Position = new Position(1680, 50);
+            Root.Add(counterLabel);
             feedHost = new View { Size = new Size(1920, 1080) };   // under the rail, which is added last
             Root.Add(feedHost);
+            hintLabel = Widgets.Label("", Theme.SmallSize - 1, Theme.TextMuted, 1600, 30);
+            hintLabel.Position = new Position(ContentX + Theme.FocusMargin, 1044);
+            Root.Add(hintLabel);
             embedHost = new View { Position = new Position(EmbedX, 0), Size = new Size(1920 - EmbedX, 1080),
                                    ClippingMode = ClippingModeType.ClipToBoundingBox };
             embedHost.Hide();
@@ -569,6 +582,30 @@ namespace ForgeTube.Ui
             rail.SetAvatarFocused(inRail && avatarFocused);
             Feed?.SetFocused(!inRail && shown == null);
             shown?.SetFocused(!inRail);
+            bool inFeed = !inRail && shown == null && Feed != null;
+            string nextCounter = inFeed ? Feed.PositionText : "";
+            if (nextCounter != lastCounterText)
+            {
+                lastCounterText = nextCounter;
+                counterLabel.Text = nextCounter;
+            }
+            bool showHint = shown == null;
+            if (showHint != hintShown)
+            {
+                hintShown = showHint;
+                Widgets.SetVisible(hintLabel, showHint);
+            }
+            if (showHint)
+            {
+                string nextHint = inRail
+                    ? T("▲▼ sections    ▶ / OK open    Back quit")
+                    : T("OK play    Menu options    Back top / rail");
+                if (nextHint != lastHintText)
+                {
+                    lastHintText = nextHint;
+                    hintLabel.Text = nextHint;
+                }
+            }
         }
 
         // Shows the active account's photo on the top-left avatar (default icon when signed out).
@@ -685,7 +722,10 @@ namespace ForgeTube.Ui
             }
             else if (back)
             {
-                inRail = true;
+                if (Feed == null || !Feed.ScrollToTop())
+                {
+                    inRail = true;
+                }
             }
             else if (key == "Return")
             {
@@ -696,6 +736,15 @@ namespace ForgeTube.Ui
                     {
                         App.Play(item);
                     }
+                }
+                return true;
+            }
+            else if (App.IsCardMenuKey(key))
+            {
+                VideoItem item = Feed?.FocusedItem;
+                if (item != null)
+                {
+                    App.OpenCardMenu(item, () => Feed?.RefreshProgress());
                 }
                 return true;
             }

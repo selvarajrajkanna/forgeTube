@@ -21,6 +21,7 @@ namespace ForgeTube.Ui
         private readonly View inputBox;
         private readonly TextField queryField;
         private readonly TextLabel addButton;
+        private readonly TextLabel sugTitle;
         private readonly OnScreenKeyboard keyboard;
         private readonly List<TextLabel> suggestionLabels = new List<TextLabel>();
         private readonly View resultsHost;
@@ -75,7 +76,7 @@ namespace ForgeTube.Ui
             keyboard.Position = new Position(KbX, KbY);
             Root.Add(keyboard);
 
-            var sugTitle = Widgets.Label(T("Suggestions"), Theme.BodySize, Theme.TextDim, 700);
+            sugTitle = Widgets.Label(T("Recent searches"), Theme.BodySize, Theme.TextDim, 700);
             sugTitle.Position = new Position(1060, 190);
             Root.Add(sugTitle);
             for (int i = 0; i < 7; i++)
@@ -90,7 +91,15 @@ namespace ForgeTube.Ui
             resultsHost = new View { Position = new Position(KbX - Theme.FocusMargin, 610), Size = new Size(1920 - KbX + Theme.FocusMargin, 470),
                                      ClippingMode = ClippingModeType.ClipToBoundingBox };
             Root.Add(resultsHost);
+            LoadRecentSuggestions();
             UpdateFocus();
+        }
+
+        private void LoadRecentSuggestions()
+        {
+            suggestions = Data.LocalStore.GetRecentSearches();
+            sugTitle.Text = suggestions.Count > 0 ? T("Recent searches") : T("Suggestions");
+            suggestionIndex = SuggestionCount > 0 ? System.Math.Min(suggestionIndex, SuggestionCount - 1) : 0;
         }
 
         private int SuggestionCount => System.Math.Min(suggestions.Count, suggestionLabels.Count);
@@ -132,6 +141,10 @@ namespace ForgeTube.Ui
         public override void OnShow()
         {
             ResetScope();
+            if (query.Trim().Length == 0)
+            {
+                LoadRecentSuggestions();
+            }
             if (focused)
             {
                 UpdateFocus();
@@ -318,6 +331,10 @@ namespace ForgeTube.Ui
                     {
                         App.Play(results.FocusedItem);
                     }
+                    else if (App.IsCardMenuKey(key) && results.FocusedItem != null)
+                    {
+                        App.OpenCardMenu(results.FocusedItem, () => results.RefreshProgress());
+                    }
                     break;
             }
             UpdateFocus();
@@ -401,16 +418,27 @@ namespace ForgeTube.Ui
         private async Task RefreshSuggestions()
         {
             int generation = ++suggestGeneration;
+            if (query.Trim().Length == 0)
+            {
+                LoadRecentSuggestions();
+                if (zone == Zone.Suggestions && SuggestionCount == 0)
+                {
+                    zone = Zone.Keyboard;
+                }
+                UpdateFocus();
+                return;
+            }
             await Task.Delay(250, Scope.Token).ContinueWith(_ => { }, TaskScheduler.Default);
             if (IsDisposed || Scope.IsCancelled || generation != suggestGeneration)
             {
                 return;
             }
-            List<string> list = query.Trim().Length == 0 ? new List<string>() : await YouTubeSuggest(query);
+            List<string> list = await YouTubeSuggest(query);
             if (IsDisposed || Scope.IsCancelled || generation != suggestGeneration)
             {
                 return;
             }
+            sugTitle.Text = T("Suggestions");
             suggestions = list;
             suggestionIndex = SuggestionCount > 0 ? System.Math.Min(suggestionIndex, SuggestionCount - 1) : 0;
             if (zone == Zone.Suggestions && SuggestionCount == 0)
@@ -429,6 +457,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            Data.LocalStore.AddRecentSearch(q);
             if (results != null)
             {
                 resultsHost.Remove(results);

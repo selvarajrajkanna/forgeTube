@@ -9,9 +9,11 @@ namespace ForgeTube.Ui
         int Count { get; }
         bool ShowingPlaceholders { get; }
         VideoItem FocusedItem { get; }
+        string PositionText { get; }
         event Action InitialLoadFinished;
         void SetFocused(bool value);
         bool Move(string key);
+        bool ScrollToTop();
         void RefreshProgress();
         void Refresh();
         void Wake();       // shown again: resume filling its cards

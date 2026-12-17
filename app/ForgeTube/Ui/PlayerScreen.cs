@@ -278,7 +278,109 @@ namespace ForgeTube.Ui
         private List<ChannelBadge> pickerChannels;
         private int buttonIndex;
         private Action panelKind;
-        private Animation slide, chromeFade, chipScaleAnim, btnScaleAnim;
+        private Animation slide, chromeFade, chipScaleAnim, btnScaleAnim, actionHudAnim;
+
+        // Lightweight action HUD (play/pause, -10s/+10s, long-press seek) + storyboard preview.
+        private View actionHud;
+        private TextLabel actionHudLabel;
+        private DateTime actionHudUntil;
+        private bool actionHudShown;
+        private View sbBox, sbFrame;
+        private ImageView sbImage;
+        private TextLabel sbTime;
+        private StoryboardSpec storyboard;
+        private int sbLoadedSheet = -1;
+        private bool sbShown;
+        private DateTime sbIdleAt;
+        private Timer holdSeekTimer;
+        private int heldSeekDir;
+        private long seekOriginMs = -1;
+        private bool longPressSeeking;
+
+        private sealed class StoryboardSpec
+        {
+            public string BaseUrl;
+            public int Level, FrameW, FrameH, FrameCount, Cols, Rows, IntervalMs;
+            public string Name, Sigh;
+
+            public static StoryboardSpec Parse(string spec)
+            {
+                if (string.IsNullOrEmpty(spec))
+                {
+                    return null;
+                }
+                string[] parts = spec.Split('|');
+                if (parts.Length < 2)
+                {
+                    return null;
+                }
+                string baseUrl = parts[0];
+                StoryboardSpec best = null;
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    string[] f = parts[i].Split('#');
+                    if (f.Length < 8)
+                    {
+                        continue;
+                    }
+                    if (!int.TryParse(f[0], out int fw) || !int.TryParse(f[1], out int fh) ||
+                        !int.TryParse(f[2], out int count) || !int.TryParse(f[3], out int cols) ||
+                        !int.TryParse(f[4], out int rows) || !int.TryParse(f[5], out int interval) ||
+                        fw <= 0 || fh <= 0 || cols <= 0 || rows <= 0 || count <= 0)
+                    {
+                        continue;
+                    }
+                    var cand = new StoryboardSpec
+                    {
+                        BaseUrl = baseUrl,
+                        Level = i - 1,
+                        FrameW = fw,
+                        FrameH = fh,
+                        FrameCount = count,
+                        Cols = cols,
+                        Rows = rows,
+                        IntervalMs = interval,
+                        Name = f[6],
+                        Sigh = f[7],
+                    };
+                    if (best == null || (fw <= 320 && fw >= best.FrameW))
+                    {
+                        best = cand;
+                    }
+                }
+                return best;
+            }
+
+            public (string url, int sheet, int col, int row) Resolve(long posMs, long durationMs)
+            {
+                int frame;
+                if (IntervalMs > 0)
+                {
+                    frame = (int)(posMs / IntervalMs);
+                }
+                else if (durationMs > 0)
+                {
+                    frame = (int)(posMs * FrameCount / durationMs);
+                }
+                else
+                {
+                    frame = 0;
+                }
+                frame = Math.Max(0, Math.Min(FrameCount - 1, frame));
+                int perSheet = Cols * Rows;
+                int sheet = frame / perSheet;
+                int inSheet = frame % perSheet;
+                int row = inSheet / Cols;
+                int col = inSheet % Cols;
+                string name = Name.Replace("$M", sheet.ToString());
+                string url = BaseUrl.Replace("$L", Level.ToString()).Replace("$N", name);
+                if (!string.IsNullOrEmpty(Sigh))
+                {
+                    url += (url.IndexOf('?') >= 0 ? "&sigh=" : "?sigh=") + Sigh;
+                }
+                return (url, sheet, col, row);
+            }
+        }
 
         // End of video: "up next" card
         private View upNext;
@@ -539,6 +641,149 @@ namespace ForgeTube.Ui
             toast.Opacity = hdrUiMode ? 0.80f : 1.0f;
             toast.Hide();
             Root.Add(toast);
+        }
+
+        private void EnsureActionHud()
+        {
+            if (actionHud != null)
+            {
+                return;
+            }
+            actionHud = Widgets.Rounded(new Color(0.08f, 0.08f, 0.10f, 0.86f), 260, 56, 28);
+            actionHud.ParentOrigin = Tizen.NUI.ParentOrigin.TopLeft;
+            actionHud.PivotPoint = Tizen.NUI.PivotPoint.BottomCenter;
+            actionHud.PositionUsesPivotPoint = true;
+            actionHud.Position = new Position(960, 996);
+            actionHud.Opacity = 0f;
+            actionHud.Hide();
+            actionHudLabel = Widgets.Bold(Widgets.Label("", Theme.BodySize + 2, Theme.Text));
+            actionHudLabel.ParentOrigin = Tizen.NUI.ParentOrigin.Center;
+            actionHudLabel.PivotPoint = Tizen.NUI.PivotPoint.Center;
+            actionHudLabel.PositionUsesPivotPoint = true;
+            actionHud.Add(actionHudLabel);
+            Root.Add(actionHud);
+        }
+
+        private void ShowActionHud(string text, int durationMs = 1100)
+        {
+            EnsureActionHud();
+            actionHudLabel.Text = "   " + text + "   ";
+            float w = Math.Max(180f, Math.Min(680f, text.Length * (Theme.BodySize + 2) * 0.62f + 64f));
+            actionHud.SizeWidth = w;
+            actionHudUntil = DateTime.Now.AddMilliseconds(durationMs);
+            if (!actionHudShown)
+            {
+                actionHudShown = true;
+                float targetOpacity = hdrUiMode ? 0.82f : 1.0f;
+                actionHud.Show();
+                actionHud.RaiseToTop();
+                if (actionHudAnim == null)
+                {
+                    actionHudAnim = new Animation(140);
+                }
+                else
+                {
+                    actionHudAnim.Stop();
+                    actionHudAnim.Clear();
+                }
+                actionHudAnim.AnimateTo(actionHud, "Opacity", targetOpacity, Widgets.EaseOut);
+                actionHudAnim.Play();
+                UpdateTickInterval();
+            }
+        }
+
+        private void HideActionHud()
+        {
+            if (!actionHudShown || actionHud == null)
+            {
+                return;
+            }
+            actionHudShown = false;
+            actionHudAnim?.Stop();
+            actionHud.Opacity = 0f;
+            actionHud.Hide();
+        }
+
+        private const int SbW = 256, SbH = 144;
+
+        private void EnsureStoryboardUi()
+        {
+            if (sbBox != null)
+            {
+                return;
+            }
+            sbBox = Widgets.Rounded(new Color(0.06f, 0.06f, 0.08f, 0.94f), SbW + 8, SbH + 40, 14);
+            sbBox.BorderlineWidth = 1.5f;
+            sbBox.BorderlineColor = new Color(1f, 1f, 1f, 0.18f);
+            sbBox.Hide();
+            sbFrame = new View
+            {
+                Position = new Position(4, 4),
+                Size = new Size(SbW, SbH),
+                ClippingMode = ClippingModeType.ClipToBoundingBox,
+                BackgroundColor = Color.Black,
+            };
+            Widgets.Round(sbFrame, 10);
+            sbImage = new ImageView { Size = new Size(SbW, SbH) };
+            sbFrame.Add(sbImage);
+            sbBox.Add(sbFrame);
+            sbTime = Widgets.Bold(Widgets.Label("", Theme.SmallSize, Theme.Text, SbW, 28));
+            sbTime.HorizontalAlignment = HorizontalAlignment.Center;
+            sbTime.VerticalAlignment = VerticalAlignment.Center;
+            sbTime.Position = new Position(4, SbH + 8);
+            sbBox.Add(sbTime);
+            Root.Add(sbBox);
+        }
+
+        private void UpdateStoryboardPreview(long targetMs)
+        {
+            if (storyboard == null || live || stats.DurationMs <= 0)
+            {
+                sbBox?.Hide();
+                return;
+            }
+            EnsureStoryboardUi();
+            var (url, sheet, col, row) = storyboard.Resolve(targetMs, stats.DurationMs);
+            if (sheet != sbLoadedSheet)
+            {
+                sbLoadedSheet = sheet;
+                sbImage.Size = new Size(SbW * storyboard.Cols, SbH * storyboard.Rows);
+                sbImage.ResourceUrl = url;
+            }
+            sbImage.Position = new Position(-col * SbW, -row * SbH);
+            sbTime.Text = Format(targetMs);
+            float x;
+            float y;
+            if (chrome.Visibility)
+            {
+                double frac = Math.Max(0, Math.Min(1, (double)targetMs / stats.DurationMs));
+                float px = ProgressX + (float)(ProgressWidth * frac);
+                x = Math.Max(ProgressX, Math.Min(ProgressX + ProgressWidth - (SbW + 8), px - (SbW + 8) / 2f));
+                y = TrackY - (SbH + 40) - 24;
+            }
+            else
+            {
+                x = (1920 - (SbW + 8)) / 2f;
+                y = 996 - 56 - (SbH + 40) - 18;
+            }
+            sbBox.Position = new Position(x, y);
+            if (!sbShown)
+            {
+                sbShown = true;
+                sbBox.Opacity = hdrUiMode ? 0.85f : 1.0f;
+                sbBox.Show();
+                sbBox.RaiseToTop();
+            }
+        }
+
+        private void HideStoryboardPreview()
+        {
+            if (sbShown)
+            {
+                sbShown = false;
+                sbIdleAt = DateTime.Now;
+                sbBox?.Hide();
+            }
         }
 
         private void EnsureTooltip()
@@ -838,6 +1083,8 @@ namespace ForgeTube.Ui
             appliedAudioDelayMs = initDelay;
             lastBtCheck = DateTime.Now;
             info = playerHandle.TryUse(p => YouTube.Playback(p)) ?? new PlaybackInfo();
+            storyboard = StoryboardSpec.Parse(info.StoryboardSpec);
+            sbLoadedSheet = -1;
             ApplyHdrUiMode((info.Current != null && info.Current.Hdr) || info.ContainerHdr ||
                            info.ColorTransfer == 16 || info.ColorTransfer == 18);
             live = info.Live;
@@ -1404,6 +1651,7 @@ namespace ForgeTube.Ui
             bool busy = chrome.Visibility ||
                         (statsLabel != null && statsLabel.Visibility) ||
                         (toast != null && toast.Visibility) ||
+                        actionHudShown ||
                         focus == Focus.UpNext ||
                         pendingSeekMs >= 0 ||
                         seekingTargetMs >= 0 ||
@@ -1586,6 +1834,13 @@ namespace ForgeTube.Ui
                 btnScaleAnim.Dispose();
                 btnScaleAnim = null;
             }
+            if (actionHudAnim != null)
+            {
+                actionHudAnim.Stop();
+                actionHudAnim.Dispose();
+                actionHudAnim = null;
+            }
+            StopHoldSeek();
             SavePosition();
             PlayerHandle old = playerHandle;
             playerHandle = null;
@@ -1760,9 +2015,21 @@ namespace ForgeTube.Ui
                     SyncBluetoothAudioDelay(now);
                 }
             }
-            if (pendingSeekMs >= 0 && (now - pendingSeekAt).TotalMilliseconds > 600)
+            if (pendingSeekMs >= 0 && !longPressSeeking && heldSeekDir == 0 && (now - pendingSeekAt).TotalMilliseconds > 500)
             {
                 CommitSeek();
+            }
+            if (actionHudShown && pendingSeekMs < 0 && now > actionHudUntil)
+            {
+                HideActionHud();
+            }
+            if (sbLoadedSheet >= 0 && !sbShown && (now - sbIdleAt).TotalSeconds >= 10)
+            {
+                sbLoadedSheet = -1;
+                if (sbImage != null)
+                {
+                    sbImage.ResourceUrl = "";
+                }
             }
             CheckSegments(now);
             DrawMarks();
@@ -2990,14 +3257,14 @@ namespace ForgeTube.Ui
                         || (key == "XF86AudioPause" && stats.State == 3);
                     if (shouldToggle)
                     {
+                        bool willPause = stats.State == 3;
                         TogglePause();
+                        if (focus == Focus.Hidden)
+                        {
+                            ShowActionHud(willPause ? "⏸  " + T("Paused") : "▶  " + T("Playing"));
+                        }
                     }
-                    if (focus == Focus.Hidden)
-                    {
-                        buttonIndex = buttons.IndexOf(playButton);
-                        ShowChrome(Focus.Buttons);
-                    }
-                    else if (focus != Focus.Panel && focus != Focus.UpNext && focus != Focus.Comments)
+                    if (focus != Focus.Hidden && focus != Focus.Panel && focus != Focus.UpNext && focus != Focus.Comments)
                     {
                         ShowChrome(Focus.Hidden);
                     }
@@ -3018,11 +3285,8 @@ namespace ForgeTube.Ui
                     if (focus != Focus.Panel && focus != Focus.UpNext && focus != Focus.Comments)
                     {
                         ExitChapterSeekMode();
-                        SeekBy(key == "XF86AudioRewind" ? -1 : 1);
-                        if (!live)
-                        {
-                            ShowChrome(Focus.Timeline);
-                        }
+                        int dir = key == "XF86AudioRewind" ? -1 : 1;
+                        BeginSeekKey(dir);
                     }
                     return true;
                 }
@@ -3040,14 +3304,13 @@ namespace ForgeTube.Ui
                     }
                     else if (key == "Return")
                     {
+                        bool willPause = stats.State == 3;
                         TogglePause();
-                        buttonIndex = buttons.IndexOf(playButton);
-                        ShowChrome(Focus.Buttons);
+                        ShowActionHud(willPause ? "⏸  " + T("Paused") : "▶  " + T("Playing"));
                     }
                     else if ((key == "Left" || key == "Right") && !live)
                     {
-                        SeekBy(key == "Left" ? -1 : 1);
-                        ShowChrome(Focus.Timeline);
+                        BeginSeekKey(key == "Left" ? -1 : 1);
                     }
                     else if (key == "Down")
                     {
@@ -3124,7 +3387,7 @@ namespace ForgeTube.Ui
                     {
                         case "Left":
                         case "Right":
-                            SeekBy(key == "Left" ? -1 : 1);
+                            BeginSeekKey(key == "Left" ? -1 : 1);
                             break;
                         case "Return":
                             if (pendingSeekMs >= 0)
@@ -3706,7 +3969,73 @@ namespace ForgeTube.Ui
             playerHandle?.TryUse(NativeCore.PlayerTogglePause);
         }
 
-        // Repeated presses accumulate; the seek is issued once the user stops.
+        public override void OnKeyUp(string key)
+        {
+            bool isSeekKey = key == "Left" || key == "Right" || key == "XF86AudioRewind" || key == "XF86AudioForward";
+            if (!isSeekKey || heldSeekDir == 0)
+            {
+                return;
+            }
+            bool wasLongPress = longPressSeeking;
+            StopHoldSeek();
+            if (wasLongPress && pendingSeekMs >= 0)
+            {
+                CommitSeek();
+            }
+        }
+
+        private void BeginSeekKey(int direction)
+        {
+            if (heldSeekDir != direction)
+            {
+                StopHoldSeek();
+                heldSeekDir = direction;
+                longPressSeeking = false;
+                if (holdSeekTimer == null)
+                {
+                    holdSeekTimer = new Timer(120);
+                    holdSeekTimer.Tick += (s, e) =>
+                    {
+                        UiGuard.Run("PlayerScreen.HoldSeek", () =>
+                        {
+                            if (closing || IsDisposed || heldSeekDir == 0)
+                            {
+                                StopHoldSeek();
+                                return;
+                            }
+                            DateTime now = DateTime.Now;
+                            if ((now - seekStartAt).TotalMilliseconds >= 350 &&
+                                (now - pendingSeekAt).TotalMilliseconds >= 130)
+                            {
+                                longPressSeeking = true;
+                                SeekBy(heldSeekDir);
+                            }
+                        });
+                        return heldSeekDir != 0;
+                    };
+                }
+                holdSeekTimer.Start();
+            }
+            else if ((DateTime.Now - seekStartAt).TotalMilliseconds >= 350)
+            {
+                longPressSeeking = true;
+            }
+            SeekBy(direction);
+        }
+
+        private void StopHoldSeek()
+        {
+            heldSeekDir = 0;
+            longPressSeeking = false;
+            if (holdSeekTimer != null)
+            {
+                holdSeekTimer.Stop();
+                holdSeekTimer.Dispose();
+                holdSeekTimer = null;
+            }
+        }
+
+        // Repeated presses or long-press holds accumulate; the seek is issued on release or after a short pause.
         private void SeekBy(int direction)
         {
             if (live)
@@ -3723,11 +4052,13 @@ namespace ForgeTube.Ui
             {
                 seekStartAt = now;
                 seekDirection = direction;
+                seekOriginMs = seekingTargetMs >= 0 ? seekingTargetMs : stats.PositionMs;
             }
             // YouTube TV style: keep 1x for taps / first 0.5s, then step up 2x -> 4x -> 8x
             // while capping max step to ~2% of video duration so short videos don't overshoot.
             long baseStep = App.Config.Player.SeekStepSeconds * 1000L;
             double elapsed = (now - seekStartAt).TotalSeconds;
+            int tier = 1;
             long step;
             if (elapsed < 0.5)
             {
@@ -3735,7 +4066,7 @@ namespace ForgeTube.Ui
             }
             else
             {
-                int tier = elapsed < 2.0 ? 2 : elapsed < 4.0 ? 4 : 8;
+                tier = elapsed < 2.0 ? 2 : elapsed < 4.0 ? 4 : 8;
                 long maxStep = stats.DurationMs > 0
                     ? Math.Max(baseStep, Math.Min(baseStep * 8L, stats.DurationMs / 50))
                     : baseStep * 8L;
@@ -3746,14 +4077,35 @@ namespace ForgeTube.Ui
             seekingTargetMs = -1;
             pendingSeekMs = Math.Max(0, Math.Min(basePos + step, Math.Max(0, stats.DurationMs - 1000)));
             pendingSeekAt = now;
-            UpdateChrome(now);
+            if (chrome.Visibility)
+            {
+                UpdateChrome(now);
+            }
+            else
+            {
+                long deltaSec = (pendingSeekMs - seekOriginMs) / 1000L;
+                string sign = deltaSec >= 0 ? "+" : "-";
+                string absDelta = Math.Abs(deltaSec) >= 60
+                    ? Format(Math.Abs(deltaSec) * 1000L)
+                    : $"{Math.Abs(deltaSec)}s";
+                string speedTag = longPressSeeking && tier > 1 ? $" ({tier}x)" : "";
+                string arrows = direction < 0 ? "« " : " »";
+                string hudText = direction < 0
+                    ? $"{arrows}{sign}{absDelta}{speedTag}  ·  {Format(pendingSeekMs)}"
+                    : $"{sign}{absDelta}{speedTag}{arrows}  ·  {Format(pendingSeekMs)}";
+                ShowActionHud(hudText, 900);
+            }
+            UpdateStoryboardPreview(pendingSeekMs);
         }
 
         private void CommitSeek()
         {
+            StopHoldSeek();
             long target = pendingSeekMs;
             pendingSeekMs = -1;
             seekDirection = 0;
+            seekOriginMs = -1;
+            HideStoryboardPreview();
             Seek(target);
         }
 

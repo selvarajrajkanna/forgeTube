@@ -156,6 +156,7 @@ pub struct VideoInfo {
     pub ad_wait_ms: i32,
     pub tracking_playback: String,
     pub tracking_watchtime: String,
+    pub storyboard_spec: String,
     pub formats: Vec<Format>,
     pub captions: Vec<CaptionTrack>,
     pub translations: Vec<(String, String)>,
@@ -209,6 +210,7 @@ pub struct ChannelInfo {
     pub title: String,
     pub avatar: String,
     pub subscribers: String,
+    pub banner: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

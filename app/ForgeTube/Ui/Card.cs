@@ -29,6 +29,7 @@ namespace ForgeTube.Ui
         private ImageView channelIcon;
         private Animation zoom;
         private bool focused;
+        private bool titleMarqueeActive;
         private bool thumbLoaded;
         private string loadedThumbUrl;
         private string loadedChannelAvatarUrl;
@@ -344,6 +345,12 @@ namespace ForgeTube.Ui
             loadedChannelAvatarUrl = null;
             if (keepLabels)
             {
+                if (title != null && titleMarqueeActive)
+                {
+                    titleMarqueeActive = false;
+                    title.EnableAutoScroll = false;
+                    title.Ellipsis = true;
+                }
                 duration?.Hide();
                 title?.Hide();
                 meta?.Hide();
@@ -363,6 +370,7 @@ namespace ForgeTube.Ui
             }
             if (title != null)
             {
+                titleMarqueeActive = false;
                 info.Remove(title);
                 title.Dispose();
                 title = null;
@@ -395,6 +403,7 @@ namespace ForgeTube.Ui
             if (Filled)
             {
                 title.Text = item.Title;
+                SyncTitleMarquee();
                 meta.Text = StatsLine(item);
                 channel.Text = item.Channel ?? "";
                 SyncChannelIcon(item.ChannelAvatar);
@@ -517,6 +526,36 @@ namespace ForgeTube.Ui
                 title.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
                 meta.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
                 channel.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
+                SyncTitleMarquee();
+            }
+        }
+
+        private void SyncTitleMarquee()
+        {
+            if (title == null)
+            {
+                return;
+            }
+            bool overflows = focused && !string.IsNullOrEmpty(Item?.Title)
+                && Item.Title.Length > (int)((width - 24) / (Theme.BodySize * 0.56f));
+            if (overflows == titleMarqueeActive)
+            {
+                return;
+            }
+            titleMarqueeActive = overflows;
+            if (overflows)
+            {
+                title.Ellipsis = false;
+                title.AutoScrollSpeed = 55;
+                title.AutoScrollLoopCount = 0;
+                title.AutoScrollGap = 48;
+                title.AutoScrollLoopDelay = 0.8f;
+                title.EnableAutoScroll = true;
+            }
+            else
+            {
+                title.EnableAutoScroll = false;
+                title.Ellipsis = true;
             }
         }
 

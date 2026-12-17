@@ -874,6 +874,19 @@ impl YtClient {
                     header.subscribers = p;
                 }
             }
+            if let Some(sources) = yobj(page, "banner")
+                .and_then(|b| yobj(b, "imageBannerViewModel"))
+                .and_then(|ib| yobj(ib, "image"))
+                .and_then(|img| yarr(img, "sources"))
+                && let Some(last) = sources.last()
+            {
+                header.banner = ystr(last, "url");
+            }
+        }
+        if header.banner.is_empty()
+            && let Some(c4) = yfind(&root, "c4TabbedHeaderRenderer")
+        {
+            header.banner = ythumb(yobj(c4, "banner"));
         }
         if continuation.is_empty() {
             let about_tok = extract_about_token(&root);

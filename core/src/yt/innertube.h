@@ -101,6 +101,7 @@ struct VideoInfo {
     std::chrono::steady_clock::time_point resolved_at{};
     std::string tracking_playback;   // populated when resolved signed-in (skips a second /player call for watch history)
     std::string tracking_watchtime;
+    std::string storyboard_spec;
     std::vector<Format> formats;  // directly playable adaptive formats only
     std::vector<CaptionTrack> captions;
     // Languages a translatable caption track can be machine-translated to: (code, name).
@@ -126,7 +127,7 @@ struct VideoDetails {
 };
 
 struct ChannelInfo {
-    std::string title, avatar, subscribers;
+    std::string title, avatar, subscribers, banner;
 };
 
 struct ChannelAbout {

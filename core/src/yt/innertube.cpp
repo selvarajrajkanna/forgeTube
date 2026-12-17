@@ -89,6 +89,7 @@ void video_info_meta_cb(void* ctx, const OmegaRustVideoInfoMeta* m) {
     out->ad_wait_ms = m->ad_wait_ms;
     out->tracking_playback = to_str(m->tracking_playback, m->tracking_playback_len);
     out->tracking_watchtime = to_str(m->tracking_watchtime, m->tracking_watchtime_len);
+    out->storyboard_spec = to_str(m->storyboard_spec, m->storyboard_spec_len);
     out->resolved_at = std::chrono::steady_clock::now();
 }
 
@@ -187,6 +188,7 @@ void channel_info_cb(void* ctx, const OmegaRustChannelInfo* c) {
     out->title = to_str(c->title, c->title_len);
     out->avatar = to_str(c->avatar, c->avatar_len);
     out->subscribers = to_str(c->subscribers, c->subscribers_len);
+    out->banner = to_str(c->banner, c->banner_len);
 }
 
 void channel_about_cb(void* ctx, const OmegaRustChannelAbout* a) {

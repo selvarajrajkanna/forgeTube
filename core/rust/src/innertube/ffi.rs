@@ -174,6 +174,8 @@ pub struct FfiVideoInfoMeta {
     pub tracking_playback_len: usize,
     pub tracking_watchtime: *const c_char,
     pub tracking_watchtime_len: usize,
+    pub storyboard_spec: *const c_char,
+    pub storyboard_spec_len: usize,
 }
 
 #[repr(C)]
@@ -267,6 +269,8 @@ pub struct FfiChannelInfo {
     pub avatar_len: usize,
     pub subscribers: *const c_char,
     pub subscribers_len: usize,
+    pub banner: *const c_char,
+    pub banner_len: usize,
 }
 
 #[repr(C)]
@@ -474,6 +478,8 @@ unsafe fn emit_video_info(sinks: *const FfiVideoInfoSinks, info: &VideoInfo) {
             tracking_playback_len: info.tracking_playback.len(),
             tracking_watchtime: info.tracking_watchtime.as_ptr().cast(),
             tracking_watchtime_len: info.tracking_watchtime.len(),
+            storyboard_spec: info.storyboard_spec.as_ptr().cast(),
+            storyboard_spec_len: info.storyboard_spec.len(),
         };
         // SAFETY: Synchronous callback with live borrowed pointers.
         unsafe { cb(s.ctx, &raw const meta) };
@@ -627,6 +633,8 @@ unsafe fn emit_channel_info(
             avatar_len: info.avatar.len(),
             subscribers: info.subscribers.as_ptr().cast(),
             subscribers_len: info.subscribers.len(),
+            banner: info.banner.as_ptr().cast(),
+            banner_len: info.banner.len(),
         };
         // SAFETY: Synchronous callback.
         unsafe { cb(ctx, &raw const fi) };

@@ -26,6 +26,9 @@ namespace ForgeTube.Ui
         public int Count => items.Count + hlItems.Count;
         public bool ShowingPlaceholders => placeholderView != null;
         public VideoItem FocusedItem => inHighlights ? hlItems[hlFocus] : items.Count > 0 ? items[focus] : null;
+        public string PositionText => inHighlights
+            ? (hlItems.Count > 1 ? $"{hlFocus + 1} / {hlItems.Count}" : "")
+            : (items.Count > 1 ? $"{focus + 1} / {items.Count}" + (continuation.Length > 0 ? "+" : "") : "");
         public event Action InitialLoadFinished;
         private bool initialLoadNotified;
 
@@ -616,6 +619,26 @@ namespace ForgeTube.Ui
             inHighlights = toHighlights;
             FocusedCard()?.SetFocused(focused);
             ScrollToFocus();
+        }
+
+        public bool ScrollToTop()
+        {
+            if (Count == 0)
+            {
+                return false;
+            }
+            bool wantHl = hlItems.Count > 0;
+            if ((wantHl && inHighlights && hlFocus == 0) || (!wantHl && !inHighlights && focus == 0))
+            {
+                return false;
+            }
+            FocusedCard()?.SetFocused(false);
+            inHighlights = wantHl;
+            hlFocus = 0;
+            focus = 0;
+            FocusedCard()?.SetFocused(focused);
+            ScrollToFocus();
+            return true;
         }
 
         private void ScrollToFocus()

@@ -672,6 +672,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
                 md.add_str(formats, "description", info.description);
                 md.add_str(formats, "views", info.views);
                 md.add_str(formats, "channelId", info.channel_id);
+                md.add_str(formats, "storyboardSpec", info.storyboard_spec);
                 md.add_str(formats, "audioTrack", audio->audio_track_id);
                 md.add_str(formats, "audioCodec", audio ? audio->codecs : "");
                 md.add_int(formats, "audioBitrate", audio ? audio->bitrate : 0);
@@ -1003,7 +1004,7 @@ void write_feed_items(BinWriter& w, const std::vector<omega::yt::FeedItem>& list
 }
 
 uint8_t* feed_to_bin(const omega::yt::Feed& feed, std::string_view title, std::string_view avatar,
-                     std::string_view subscribers, uint32_t* out_len) {
+                     std::string_view subscribers, std::string_view banner, uint32_t* out_len) {
     size_t total_items = feed.items.size() + feed.highlights.size();
     for (const auto& s : feed.shelves) total_items += s.items.size();
     BinWriter w;
@@ -1013,6 +1014,7 @@ uint8_t* feed_to_bin(const omega::yt::Feed& feed, std::string_view title, std::s
     w.str(title);
     w.str(avatar);
     w.str(subscribers);
+    w.str(banner);
     write_feed_items(w, feed.items);
     write_feed_items(w, feed.highlights);
     w.u32(static_cast<uint32_t>(feed.shelves.size()));
@@ -1032,7 +1034,7 @@ uint8_t* omega_yt_search(const char* query, const char* continuation, uint32_t* 
     std::string error;
     if (!omega::yt::shared_client().search(query ? query : "", continuation ? continuation : "", feed, error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", out_len);
+    return feed_to_bin(feed, "", "", "", "", out_len);
 }
 
 uint8_t* omega_yt_browse(const char* browse_id, const char* continuation, uint32_t* out_len) {
@@ -1044,7 +1046,7 @@ uint8_t* omega_yt_browse(const char* browse_id, const char* continuation, uint32
     if (!omega::yt::shared_client().browse(browse_id ? browse_id : "", continuation ? continuation : "", token, feed,
                                            error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", out_len);
+    return feed_to_bin(feed, "", "", "", "", out_len);
 }
 
 uint8_t* omega_yt_playlist(const char* video_id, const char* playlist_id, uint32_t* out_len) {
@@ -1054,7 +1056,7 @@ uint8_t* omega_yt_playlist(const char* video_id, const char* playlist_id, uint32
     if (!omega::yt::shared_client().playlist(video_id ? video_id : "", playlist_id ? playlist_id : "", feed, title,
                                              error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, title, "", "", out_len);
+    return feed_to_bin(feed, title, "", "", "", out_len);
 }
 
 uint8_t* omega_yt_playlist_page(const char* playlist_id, const char* continuation, uint32_t* out_len) {
@@ -1064,7 +1066,7 @@ uint8_t* omega_yt_playlist_page(const char* playlist_id, const char* continuatio
     if (!omega::yt::shared_client().playlist_page(playlist_id ? playlist_id : "", continuation ? continuation : "",
                                                   feed, title, error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, title, "", "", out_len);
+    return feed_to_bin(feed, title, "", "", "", out_len);
 }
 
 uint8_t* omega_yt_related(const char* video_id, const char* continuation, uint32_t* out_len) {
@@ -1075,7 +1077,7 @@ uint8_t* omega_yt_related(const char* video_id, const char* continuation, uint32
     error.clear();
     if (!omega::yt::shared_client().related(video_id ? video_id : "", continuation ? continuation : "", token, feed, error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", out_len);
+    return feed_to_bin(feed, "", "", "", "", out_len);
 }
 
 char* omega_yt_details(const char* video_id) {
@@ -1142,7 +1144,7 @@ uint8_t* omega_yt_channel(const char* channel_id, const char* continuation, uint
     if (!omega::yt::shared_client().channel(channel_id ? channel_id : "", continuation ? continuation : "", feed, header,
                                             error))
         return bin_error(error, out_len);
-    return feed_to_bin(feed, header.title, header.avatar, header.subscribers, out_len);
+    return feed_to_bin(feed, header.title, header.avatar, header.subscribers, header.banner, out_len);
 }
 
 char* omega_yt_channel_about(const char* channel_id) {

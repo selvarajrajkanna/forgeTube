@@ -19,8 +19,9 @@ namespace ForgeTube.Ui
         private enum FocusArea { Grid, Info, Subscribe, InfoPanel }
 
         private readonly string channelId;
+        private readonly ImageView banner;
         private readonly ImageView avatar;
-        private readonly TextLabel nameLabel, subsLabel;
+        private readonly TextLabel nameLabel, subsLabel, counterLabel, hintLabel;
         private readonly View infoButton;
         private readonly ImageView infoIcon;
         private Animation infoScaleAnim;
@@ -35,6 +36,9 @@ namespace ForgeTube.Ui
         private bool busy;
         private bool loaded;
         private bool avatarLoaded;
+        private bool bannerLoaded;
+        private string bannerUrl;
+        private string lastCounterText = "";
 
         public ChannelScreen(App app, string channelId, string name, string avatarUrl, int subscribed) : base(app)
         {
@@ -42,6 +46,22 @@ namespace ForgeTube.Ui
             this.subscribed = subscribed;
             signedIn = YouTube.SignedIn();
             Root.BackgroundColor = Theme.Background;
+
+            banner = new ImageView
+            {
+                Size = new Size(1920, GridTop),
+                Position = new Position(0, 0),
+                Opacity = 0.42f,
+            };
+            banner.Hide();
+            Root.Add(banner);
+            var bannerScrim = new ImageView
+            {
+                ResourceUrl = Theme.Image("scrim_bottom"),
+                Size = new Size(1920, GridTop),
+                Position = new Position(0, 0),
+            };
+            Root.Add(bannerScrim);
 
             var avatarBack = Widgets.Rounded(Theme.Surface, 120, 120, 60);
             avatarBack.Position = new Position(80, 50);
@@ -81,8 +101,18 @@ namespace ForgeTube.Ui
             Widgets.SetVisible(subscribeButton, signedIn);
             Root.Add(subscribeButton);
 
-            grid = new FeedGrid(1920 - 60, 1080 - GridTop) { Position = new Position(30, GridTop) };
+            grid = new FeedGrid(1920 - 60, 1080 - GridTop - 36) { Position = new Position(30, GridTop) };
             Root.Add(grid);
+
+            counterLabel = Widgets.Label("", Theme.SmallSize, Theme.TextDim, 200, 32);
+            counterLabel.HorizontalAlignment = HorizontalAlignment.End;
+            counterLabel.Position = new Position(1660, 174);
+            Root.Add(counterLabel);
+
+            hintLabel = Widgets.Label(T("OK play    Menu options    Back top / leave"), Theme.SmallSize - 1, Theme.TextMuted, 1760, 30);
+            hintLabel.Position = new Position(80, 1044);
+            Root.Add(hintLabel);
+
             grid.Show(LoadPage, T("No videos"));
             RefreshFocus();
         }
@@ -116,14 +146,32 @@ namespace ForgeTube.Ui
                     avatarLoaded = true;
                     Widgets.RoundedImage(avatar, page.Avatar, 60, 120, 120);
                 }
+                if (!string.IsNullOrEmpty(page.Banner) && !bannerLoaded)
+                {
+                    bannerLoaded = true;
+                    bannerUrl = page.Banner;
+                    Widgets.RoundedImage(banner, bannerUrl, 0, 1920, GridTop);
+                    banner.Show();
+                }
                 subsLabel.Text = page.Subscribers;
                 if (!loaded)
                 {
                     loaded = true;
                     grid.SetFocused(focusArea == FocusArea.Grid);
                 }
+                UpdateCounter();
             }
             return page;
+        }
+
+        private void UpdateCounter()
+        {
+            string next = focusArea == FocusArea.Grid ? grid.PositionText : "";
+            if (next != lastCounterText)
+            {
+                lastCounterText = next;
+                counterLabel.Text = next;
+            }
         }
 
         private void RefreshFocus()
@@ -152,6 +200,7 @@ namespace ForgeTube.Ui
                 subscribeButton.BackgroundColor = subscribed == 1 ? Theme.SurfaceHigh : Theme.Accent;
             }
             grid.SetFocused(focusArea == FocusArea.Grid);
+            UpdateCounter();
         }
 
         private void EnsureInfoPanel()
@@ -233,12 +282,24 @@ namespace ForgeTube.Ui
 
         public override void OnShow()
         {
+            if (!string.IsNullOrEmpty(bannerUrl) && !bannerLoaded)
+            {
+                bannerLoaded = true;
+                Widgets.RoundedImage(banner, bannerUrl, 0, 1920, GridTop);
+                banner.Show();
+            }
             grid.RefreshProgress();
             grid.Wake();
         }
 
         public override void OnHide()
         {
+            if (bannerLoaded)
+            {
+                bannerLoaded = false;
+                banner.ResourceUrl = "";
+                banner.Hide();
+            }
             grid.UnloadAll();
         }
 
@@ -278,6 +339,11 @@ namespace ForgeTube.Ui
                         return true;
                     }
                     return false;
+                }
+                if (grid.ScrollToTop())
+                {
+                    UpdateCounter();
+                    return true;
                 }
                 return false;
             }
@@ -325,10 +391,19 @@ namespace ForgeTube.Ui
                 }
                 return true;
             }
+            if (App.IsCardMenuKey(key) && grid.FocusedItem != null)
+            {
+                App.OpenCardMenu(grid.FocusedItem, () => grid.RefreshProgress());
+                return true;
+            }
             if (!grid.Move(key) && key == "Up")
             {
                 focusArea = FocusArea.Info;
                 RefreshFocus();
+            }
+            else
+            {
+                UpdateCounter();
             }
             return true;
         }

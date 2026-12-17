@@ -71,7 +71,7 @@ namespace ForgeTube.Data
         public string Client = "", Container = "";
         public bool ContainerHdr;
         public int ColorPrimaries, ColorTransfer, ColorBits, ColorRange;
-        public string Title = "", Description = "", Views = "", ChannelId = "";
+        public string Title = "", Description = "", Views = "", ChannelId = "", StoryboardSpec = "";
         public List<AudioTrack> AudioTracks = new List<AudioTrack>();     // empty: single-language video
         public string AudioTrack = "";                                    // playing track id
         public string AudioCodec = "";                                    // e.g. mp4a.40.2, opus
@@ -146,7 +146,7 @@ namespace ForgeTube.Data
         public List<VideoItem> Highlights = new List<VideoItem>();  // subscriptions: YouTube's "most relevant" shelf
         public string Continuation = "";
         public string Title = "";   // playlists, channels
-        public string Avatar = "", Subscribers = "";   // channels
+        public string Avatar = "", Subscribers = "", Banner = "";   // channels
         public List<Shelf> Shelves = new List<Shelf>();   // home: rows by topic (Items then empty)
         public string Error;
     }
@@ -285,7 +285,8 @@ namespace ForgeTube.Data
                 {
                     var d = new VideoDetails
                     {
-                        ChannelId = Json.Str(root, "channelId"), Channel = Json.Str(root, "channel"),
+                        ChannelId = Json.Str(root, "channelId"),
+                        StoryboardSpec = Json.Str(root, "storyboardSpec"), Channel = Json.Str(root, "channel"),
                         ChannelAvatar = Json.Str(root, "channelAvatar"), Subscribers = Json.Str(root, "subscribers"),
                         Date = Json.Str(root, "date"), LikeCount = Json.Str(root, "likeCount"),
                         Subscribed = (int)Json.Long(root, "subscribed", -1), Error = Json.Str(root, "error", null),
@@ -685,6 +686,7 @@ namespace ForgeTube.Data
                         Description = Json.Str(root, "description"),
                         Views = Json.Str(root, "views"),
                         ChannelId = Json.Str(root, "channelId"),
+                        StoryboardSpec = Json.Str(root, "storyboardSpec"),
                         AudioTrack = Json.Str(root, "audioTrack"),
                         AudioCodec = Json.Str(root, "audioCodec"),
                         AudioBitrate = Json.Long(root, "audioBitrate"),
@@ -917,6 +919,7 @@ namespace ForgeTube.Data
                     Title = r.Str(),
                     Avatar = r.Str(),
                     Subscribers = r.Str(),
+                    Banner = r.Str(),
                     Items = ReadFeedItems(ref r),
                     Highlights = ReadFeedItems(ref r),
                 };

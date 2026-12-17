@@ -4,6 +4,8 @@ using ForgeTube.Config;
 using ForgeTube.Data;
 using ForgeTube.Ui;
 using Tizen.NUI;
+using Tizen.NUI.BaseComponents;
+using static ForgeTube.I18n;
 
 namespace ForgeTube
 {
@@ -11,6 +13,9 @@ namespace ForgeTube
     {
         private readonly List<Screen> stack = new List<Screen>();
         private ConfirmDialog dialog;   // open modal question: gets every key
+        private View cardMenuScrim;
+        private ListPanel cardMenu;
+        private List<Action> cardMenuActions;
         private Splash splash;          // launch screen: keys wait until it is gone
 
         public AppConfig Config { get; private set; }
@@ -389,6 +394,101 @@ namespace ForgeTube
             Window.Default.Add(dialog);
         }
 
+        public static bool IsCardMenuKey(string key) =>
+            key == "XF86Menu" || key == "Menu" || key == "XF86Info" || key == "Info"
+            || key == "XF86Tools" || key == "XF86Red";
+
+        public void OpenCardMenu(VideoItem item, Action onProgressChanged = null)
+        {
+            if (item == null || dialog != null || cardMenu != null)
+            {
+                return;
+            }
+            var entries = new List<ListPanel.Item>();
+            var actions = new List<Action>();
+            entries.Add(new ListPanel.Item { Text = T("Play") });
+            actions.Add(() => Play(item));
+
+            double prog = LocalStore.HasPosition(item.Id) ? LocalStore.Progress(item.Id) : item.WatchedPercent / 100.0;
+            if (!item.IsList && !item.Live && prog > 0.01)
+            {
+                entries.Add(new ListPanel.Item { Text = T("Play from start") });
+                actions.Add(() =>
+                {
+                    Card.CancelPendingPreload();
+                    Push(new PlayerScreen(this, item, 0));
+                });
+            }
+            if (!item.IsList && !string.IsNullOrEmpty(item.Id))
+            {
+                entries.Add(new ListPanel.Item
+                {
+                    Text = T("Go to channel"),
+                    Detail = string.IsNullOrEmpty(item.Channel) ? null : item.Channel,
+                });
+                actions.Add(() => OpenChannelForVideo(item));
+            }
+            if (!item.IsList && !item.Live && prog < 0.98)
+            {
+                entries.Add(new ListPanel.Item { Text = T("Mark as watched") });
+                actions.Add(() =>
+                {
+                    LocalStore.MarkWatched(item.Id);
+                    onProgressChanged?.Invoke();
+                });
+            }
+            if (!item.IsList && !item.Live && (LocalStore.HasPosition(item.Id) || item.WatchedPercent > 1))
+            {
+                entries.Add(new ListPanel.Item { Text = T("Reset progress") });
+                actions.Add(() =>
+                {
+                    LocalStore.ClearPosition(item.Id);
+                    item.WatchedPercent = 0;
+                    onProgressChanged?.Invoke();
+                });
+            }
+
+            cardMenuScrim = new View { Size = new Size(1920, 1080), BackgroundColor = new Color(0f, 0f, 0f, 0.55f) };
+            cardMenu = new ListPanel();
+            cardMenuActions = actions;
+            Window.Default.Add(cardMenuScrim);
+            Window.Default.Add(cardMenu);
+            int menuW = 540;
+            int menuH = 64 + Math.Min(entries.Count, 8) * 52 + 16;
+            cardMenu.Open(item.Title ?? T("Options"), entries, (1920 - menuW) / 2, (1080 + menuH) / 2, menuW, alignLeft: true);
+        }
+
+        private void CloseCardMenu()
+        {
+            if (cardMenu != null)
+            {
+                Window.Default.Remove(cardMenu);
+                cardMenu.Dispose();
+                cardMenu = null;
+            }
+            if (cardMenuScrim != null)
+            {
+                Window.Default.Remove(cardMenuScrim);
+                cardMenuScrim.Dispose();
+                cardMenuScrim = null;
+            }
+            cardMenuActions = null;
+        }
+
+        private void OpenChannelForVideo(VideoItem item)
+        {
+            UiGuard.Fire("App.OpenChannelForVideo", async () =>
+            {
+                VideoDetails d = await YouTube.Details(item.Id);
+                if (d != null && string.IsNullOrEmpty(d.Error) && !string.IsNullOrEmpty(d.ChannelId))
+                {
+                    Push(new ChannelScreen(this, d.ChannelId,
+                        string.IsNullOrEmpty(d.Channel) ? (item.Channel ?? "") : d.Channel,
+                        d.ChannelAvatar, d.Subscribed));
+                }
+            });
+        }
+
         public void Play(VideoItem item)
         {
             Card.CancelPendingPreload();
@@ -407,16 +507,28 @@ namespace ForgeTube
 
         private void HandleKey(Window.KeyEventArgs e)
         {
-            if (e.Key.State != Key.StateType.Down || stack.Count == 0 || splash != null)
+            if (stack.Count == 0 || splash != null)
             {
                 return;
             }
-            long t0 = Util.Prof.Now();
             string key = e.Key.KeyPressedName;
             if (e.Key.KeyCode == 65376 && string.IsNullOrEmpty(key))
             {
                 key = "Done";
             }
+            if (e.Key.State == Key.StateType.Up)
+            {
+                if (dialog == null && cardMenu == null)
+                {
+                    stack[stack.Count - 1].OnKeyUp(key);
+                }
+                return;
+            }
+            if (e.Key.State != Key.StateType.Down)
+            {
+                return;
+            }
+            long t0 = Util.Prof.Now();
             string screenName = stack[stack.Count - 1].GetType().Name;
             UiWork.KeyPressed();   // deferred card filling yields to navigation
             if (key == "Up" || key == "Down" || key == "Left" || key == "Right")
@@ -426,6 +538,29 @@ namespace ForgeTube
             if (dialog != null)
             {
                 dialog.OnKey(key);
+            }
+            else if (cardMenu != null)
+            {
+                if (key == "Up")
+                {
+                    cardMenu.Move(-1);
+                }
+                else if (key == "Down")
+                {
+                    cardMenu.Move(1);
+                }
+                else if (key == "Return")
+                {
+                    int idx = cardMenu.Index;
+                    Action act = cardMenuActions != null && idx >= 0 && idx < cardMenuActions.Count
+                        ? cardMenuActions[idx] : null;
+                    CloseCardMenu();
+                    act?.Invoke();
+                }
+                else if (key == "XF86Back" || key == "Escape" || IsCardMenuKey(key))
+                {
+                    CloseCardMenu();
+                }
             }
             else if (!stack[stack.Count - 1].OnKey(key) && (key == "XF86Back" || key == "Escape"))
             {

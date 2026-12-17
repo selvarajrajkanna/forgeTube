@@ -792,6 +792,11 @@ impl YtClient {
             out.audio_loudness_db = ld;
         }
         parse_captions(yobj(&root, "captions"), &mut out);
+        if let Some(sb) =
+            yobj(&root, "storyboards").and_then(|s| yobj(s, "playerStoryboardSpecRenderer"))
+        {
+            out.storyboard_spec = ystr(sb, "spec");
+        }
         if !access_token.is_empty()
             && let Some(pt) = yobj(&root, "playbackTracking")
         {

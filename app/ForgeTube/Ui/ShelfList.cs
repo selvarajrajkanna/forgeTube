@@ -21,6 +21,7 @@ namespace ForgeTube.Ui
         public int Count => rows.Count;
         public bool ShowingPlaceholders => placeholderView != null;
         public VideoItem FocusedItem => rows.Count > 0 ? rows[focus].FocusedItem : null;
+        public string PositionText => "";
         public Func<YouTube.AsyncScope> ScopeProvider { get; set; }
         public event Action InitialLoadFinished;
         private bool initialLoadNotified;
@@ -341,6 +342,20 @@ namespace ForgeTube.Ui
             {
                 r.RefreshProgress();
             }
+        }
+
+        public bool ScrollToTop()
+        {
+            if (rows.Count == 0 || (focus == 0 && rows[0].FocusIndex == 0))
+            {
+                return false;
+            }
+            rows[focus].SetFocused(false);
+            focus = 0;
+            rows[0].ResetFocus();
+            rows[0].SetFocused(focused);
+            ScrollToFocus();
+            return true;
         }
 
         // Arrow keys. Returns false when the move leaves the list on that side (Left at a row's first card).

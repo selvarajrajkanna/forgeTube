@@ -95,6 +95,10 @@ namespace ForgeTube.Ui
         {
             if (key == "XF86Back" || key == "Escape")
             {
+                if (!onButton && grid.ScrollToTop())
+                {
+                    return true;
+                }
                 return false;
             }
             if (onButton)
@@ -120,6 +124,11 @@ namespace ForgeTube.Ui
                 {
                     App.Play(grid.FocusedItem);   // a video of the list: Kind "video" with its PlaylistId
                 }
+                return true;
+            }
+            if (App.IsCardMenuKey(key) && grid.FocusedItem != null)
+            {
+                App.OpenCardMenu(grid.FocusedItem, () => grid.RefreshProgress());
                 return true;
             }
             if (!grid.Move(key) && key == "Up")

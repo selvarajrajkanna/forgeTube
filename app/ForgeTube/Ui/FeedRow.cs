@@ -30,6 +30,9 @@ namespace ForgeTube.Ui
         private readonly Func<string, Task<FeedPage>> loader;
         private readonly Func<bool> pump;
         private readonly TextLabel status;
+        private readonly TextLabel counter;
+        private string lastCounterText = "";
+        private bool counterShown;
         private readonly View strip;
         private readonly List<VideoItem> items = new List<VideoItem>();
         private readonly Dictionary<int, Card> activeCards = new Dictionary<int, Card>();
@@ -70,9 +73,16 @@ namespace ForgeTube.Ui
             RequestWork = () => UiWork.Request(pump);
             Size = new Size(width, rowHeight);
 
-            var header = Widgets.Label(title, Theme.TitleSize - 4, Theme.Text, width - leftInset - 40);
+            var header = Widgets.Label(title, Theme.TitleSize - 4, Theme.Text, width - leftInset - 200);
             header.PositionX = leftInset;
             Add(header);
+
+            counter = Widgets.Label("", Theme.SmallSize, Theme.TextDim, 160, 36);
+            counter.HorizontalAlignment = HorizontalAlignment.End;
+            counter.VerticalAlignment = VerticalAlignment.Center;
+            counter.Position = new Position(width - 200, 10);
+            counter.Hide();
+            Add(counter);
 
             status = Widgets.Label(T("Loading…"), Theme.BodySize, Theme.TextDim, width - leftInset - 40);
             status.Position = new Position(leftInset, 140);
@@ -266,6 +276,30 @@ namespace ForgeTube.Ui
                     UpdateVisible();
                 }
             }
+            UpdateCounter();
+        }
+
+        private void UpdateCounter()
+        {
+            if (focused && items.Count > 1)
+            {
+                string text = $"{FocusIndex + 1} / {items.Count}" + (continuation.Length > 0 ? "+" : "");
+                if (text != lastCounterText)
+                {
+                    lastCounterText = text;
+                    counter.Text = text;
+                }
+                if (!counterShown)
+                {
+                    counterShown = true;
+                    counter.Show();
+                }
+            }
+            else if (counterShown)
+            {
+                counterShown = false;
+                counter.Hide();
+            }
         }
 
         // Back to the first card (the list refreshes from the top).
@@ -381,6 +415,7 @@ namespace ForgeTube.Ui
             {
                 RequestWork();
             }
+            UpdateCounter();
         }
 
         // Materializes and fills one card on screen or next to it, the focused one first, then rightwards

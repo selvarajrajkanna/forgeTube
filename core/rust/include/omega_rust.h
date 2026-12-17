@@ -321,6 +321,8 @@ typedef struct OmegaRustVideoInfoMeta {
     size_t tracking_playback_len;
     const char* tracking_watchtime;
     size_t tracking_watchtime_len;
+    const char* storyboard_spec;
+    size_t storyboard_spec_len;
 } OmegaRustVideoInfoMeta;
 
 typedef struct OmegaRustVideoInfoSinks {
@@ -405,6 +407,8 @@ typedef struct OmegaRustChannelInfo {
     size_t avatar_len;
     const char* subscribers;
     size_t subscribers_len;
+    const char* banner;
+    size_t banner_len;
 } OmegaRustChannelInfo;
 
 typedef struct OmegaRustChannelAbout {
