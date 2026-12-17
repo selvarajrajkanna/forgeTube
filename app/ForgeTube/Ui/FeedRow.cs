@@ -14,6 +14,7 @@ namespace ForgeTube.Ui
     public class FeedRow : View
     {
         private const int VisibleAhead = 8;
+        private const int VisibleBehind = 3;
         private const int StripY = 64;
 
         public string Title { get; }
@@ -344,7 +345,7 @@ namespace ForgeTube.Ui
         private void UpdateVisible()
         {
             using var _prof = Util.Prof.Scope("ui.FeedRow.UpdateVis");
-            int keepMin = Math.Max(0, FocusIndex - 3);
+            int keepMin = Math.Max(0, FocusIndex - VisibleBehind - 1);
             int keepMax = Math.Min(items.Count - 1, FocusIndex + VisibleAhead + 2);
             recycleScratch.Clear();
             foreach (int idx in activeCards.Keys)
@@ -360,7 +361,7 @@ namespace ForgeTube.Ui
                 activeCards.Remove(idx);
                 ReturnToPool(c);
             }
-            int showMin = Math.Max(0, FocusIndex - 2);
+            int showMin = Math.Max(0, FocusIndex - VisibleBehind);
             int showMax = Math.Min(items.Count - 1, FocusIndex + VisibleAhead + 1);
             int immMin = Math.Max(0, FocusIndex - 1);
             int immMax = Math.Min(items.Count - 1, FocusIndex + 3);
@@ -404,9 +405,9 @@ namespace ForgeTube.Ui
                     return true;
                 }
             }
-            if (FocusIndex > 0)
+            int firstLeft = Math.Max(0, FocusIndex - VisibleBehind);
+            for (int leftIdx = FocusIndex - 1; leftIdx >= firstLeft; leftIdx--)
             {
-                int leftIdx = FocusIndex - 1;
                 if (!activeCards.TryGetValue(leftIdx, out Card left))
                 {
                     left = AcquireCard(leftIdx);
