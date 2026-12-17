@@ -2266,24 +2266,42 @@ namespace ForgeTube.Ui
         // Auto-skips, or offers (skip button) the segment under the playback position.
         private void CheckSegments(DateTime now)
         {
-            if (segments.Count == 0 || stats.State != 3 || pendingSeekMs >= 0 || now < noSkipUntil)
+            if (segments.Count == 0 || live || stats.State != 3 || pendingSeekMs >= 0 ||
+                System.Threading.Volatile.Read(ref seekingInFlight) > 0 || now < noSkipUntil)
             {
                 return;
             }
             long pos = stats.PositionMs;
-            SkipSegment current = null;
+            // Small speed-scaled lookahead catches auto-skip boundaries despite the 250 ms playback tick.
+            long autoLeadMs = (long)Math.Round(150.0 * Math.Max(1.0, sessionSpeed));
+            SkipSegment autoMatch = null;
+            SkipSegment manualMatch = null;
             foreach (SkipSegment s in segments)
             {
                 if (pos >= s.EndMs - 300)
                 {
                     s.Done |= pos >= s.EndMs;
+                    continue;
                 }
-                else if (!s.Done && pos >= s.StartMs)
+                if (s.Done)
                 {
-                    current = s;
-                    break;
+                    continue;
+                }
+                SkipMode mode = App.Config.ModeFor(s.Category);
+                if (mode == SkipMode.Auto)
+                {
+                    long triggerMs = s.StartMs > 0 ? Math.Max(0, s.StartMs - autoLeadMs) : 0;
+                    if (pos >= triggerMs && autoMatch == null)
+                    {
+                        autoMatch = s;
+                    }
+                }
+                else if (mode == SkipMode.Manual && pos >= s.StartMs && manualMatch == null)
+                {
+                    manualMatch = s;
                 }
             }
+            SkipSegment current = autoMatch ?? manualMatch;
             if (current == null)
             {
                 if (offered != null)
@@ -2305,9 +2323,32 @@ namespace ForgeTube.Ui
             }
             SponsorCategory cat = SponsorCategory.Find(current.Category);
             string label = cat != null ? T(cat.Label) : current.Category;
-            if (App.Config.ModeFor(current.Category) == SkipMode.Auto)
+            if (autoMatch != null)
             {
-                SkipTo(current);
+                // Chain overlapping or back-to-back Auto segments into a single seek.
+                long chainEnd = current.EndMs;
+                bool extended = true;
+                while (extended)
+                {
+                    extended = false;
+                    foreach (SkipSegment other in segments)
+                    {
+                        if (other.Done || App.Config.ModeFor(other.Category) != SkipMode.Auto)
+                        {
+                            continue;
+                        }
+                        if (other.EndMs >= current.StartMs && other.StartMs <= chainEnd + 500)
+                        {
+                            other.Done = true;
+                            if (other.EndMs > chainEnd)
+                            {
+                                chainEnd = other.EndMs;
+                                extended = true;
+                            }
+                        }
+                    }
+                }
+                SkipTo(current, chainEnd);
                 Toast(T("{0} skipped", label));
             }
             else if (offered != current && focus != Focus.Panel)
@@ -2351,7 +2392,7 @@ namespace ForgeTube.Ui
             }
         }
 
-        private void SkipTo(SkipSegment s)
+        private void SkipTo(SkipSegment s, long targetEndMs = -1)
         {
             s.Done = true;
             offered = null;
@@ -2362,7 +2403,10 @@ namespace ForgeTube.Ui
                 SyncSkipPill();
             }
             noSkipUntil = DateTime.Now.AddSeconds(1.5);
-            long target = Math.Min(s.EndMs, Math.Max(0, stats.DurationMs - 1000));
+            long endMs = targetEndMs >= 0 ? targetEndMs : s.EndMs;
+            long target = stats.DurationMs > 1000
+                ? Math.Min(endMs, stats.DurationMs - 1000)
+                : Math.Max(0, endMs);
             Seek(target);
         }
 
@@ -2387,9 +2431,19 @@ namespace ForgeTube.Ui
             marksDrawn = true;
             foreach (SkipSegment s in segments)
             {
+                long start = Math.Max(0, Math.Min(s.StartMs, stats.DurationMs));
+                long end = Math.Max(0, Math.Min(s.EndMs, stats.DurationMs));
+                if (end <= start)
+                {
+                    continue;
+                }
                 SponsorCategory cat = SponsorCategory.Find(s.Category);
-                float x = (float)(ProgressWidth * s.StartMs / (double)stats.DurationMs);
-                float w = Math.Max(4f, (float)(ProgressWidth * (s.EndMs - s.StartMs) / (double)stats.DurationMs));
+                float x = (float)(ProgressWidth * start / (double)stats.DurationMs);
+                float w = Math.Max(4f, (float)(ProgressWidth * (end - start) / (double)stats.DurationMs));
+                if (x + w > ProgressWidth)
+                {
+                    w = Math.Max(1f, ProgressWidth - x);
+                }
                 var mark = new View { BackgroundColor = cat?.Color ?? Theme.Text, Position = new Position(x, 0), Size = new Size(w, track.SizeHeight) };
                 track.Add(mark);
                 markViews.Add(mark);
