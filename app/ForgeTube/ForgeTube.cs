@@ -149,7 +149,7 @@ namespace ForgeTube
             }
             stack.Add(screen);
             Window.Default.Add(screen.Root);
-            FadeInScreen(screen);
+            FadeInScreen(screen, 32);
             try
             {
                 screen.OnShow();
@@ -180,13 +180,20 @@ namespace ForgeTube
         private bool reporting;
         private Animation screenFade;
 
-        private void FadeInScreen(Screen screen)
+        private void FadeInScreen(Screen screen, int offsetX = 0)
         {
             if (screen == null || screen is PlayerScreen)
             {
                 return;
             }
-            screenFade = Widgets.FadeIn(screen.Root, screenFade, 150);
+            if (offsetX != 0)
+            {
+                screenFade = Widgets.SlideFadeIn(screen.Root, 0, 0, offsetX, 0, screenFade, 185);
+            }
+            else
+            {
+                screenFade = Widgets.FadeIn(screen.Root, screenFade, 160);
+            }
         }
 
         // A UI error caught by UiGuard: shown as a bug report over the current screen; Back returns to the app.
@@ -279,7 +286,7 @@ namespace ForgeTube
             }
             Screen below = stack[stack.Count - 1];
             below.Root.Show();
-            FadeInScreen(below);
+            FadeInScreen(below, -28);
             if (wasReport)
             {
                 // Never trap the user in a report-screen loop if the screen behind it also throws on re-show.
@@ -345,7 +352,7 @@ namespace ForgeTube
             }
             stack.Add(screen);
             Window.Default.Add(screen.Root);
-            FadeInScreen(screen);
+            FadeInScreen(screen, 32);
             try
             {
                 screen.OnShow();

@@ -179,16 +179,17 @@ namespace ForgeTube.Ui
             bool infoFocused = focusArea == FocusArea.Info;
             infoButton.BackgroundColor = infoFocused ? Theme.CardInfoFocused : Theme.SurfaceHigh;
             infoIcon.Color = infoFocused ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
+            Widgets.Round(infoButton, infoFocused ? Theme.ButtonSquircleRadius : InfoBtnSize / 2f);
             if (infoScaleAnim == null)
             {
-                infoScaleAnim = new Animation(120);
+                infoScaleAnim = new Animation(165);
             }
             else
             {
                 infoScaleAnim.Stop();
                 infoScaleAnim.Clear();
             }
-            infoScaleAnim.AnimateTo(infoButton, "Scale", infoFocused ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One, Widgets.EaseOut);
+            infoScaleAnim.AnimateTo(infoButton, "Scale", infoFocused ? new Vector3(1.12f, 1.12f, 1f) : Vector3.One, Widgets.ExpressiveSpring);
             infoScaleAnim.Play();
 
             bool subFocused = focusArea == FocusArea.Subscribe;

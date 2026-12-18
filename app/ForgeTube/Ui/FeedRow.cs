@@ -163,6 +163,7 @@ namespace ForgeTube.Ui
                 {
                     card = TakeFromPoolOrNew(items[i]);
                 }
+                card.ResetNeighborShift();
                 card.PositionX = i * Step;
                 card.PositionY = 16;
                 card.SetShown(true);
@@ -192,6 +193,7 @@ namespace ForgeTube.Ui
         private void ReturnToPool(Card card)
         {
             card.SetFocused(false);
+            card.ResetNeighborShift();
             card.SetShown(false);
             if (cardPool.Count < MaxPoolSize)
             {
@@ -276,7 +278,18 @@ namespace ForgeTube.Ui
                     UpdateVisible();
                 }
             }
+            UpdateNeighborShifts();
             UpdateCounter();
+        }
+
+        private void UpdateNeighborShifts()
+        {
+            foreach (KeyValuePair<int, Card> kv in activeCards)
+            {
+                int dir = (focused && kv.Key == FocusIndex - 1) ? -1
+                        : (focused && kv.Key == FocusIndex + 1) ? 1 : 0;
+                kv.Value.SetNeighborShift(kv.Key * Step, dir);
+            }
         }
 
         private void UpdateCounter()
@@ -411,6 +424,7 @@ namespace ForgeTube.Ui
             {
                 fc.SetFocused(true);
             }
+            UpdateNeighborShifts();
             if (Shown)
             {
                 RequestWork();

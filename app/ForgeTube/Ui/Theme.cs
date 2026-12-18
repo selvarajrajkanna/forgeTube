@@ -11,8 +11,8 @@ namespace ForgeTube.Ui
         public static readonly Color SurfaceHigh = Rgb(0x34343a);
         public static readonly Color SurfaceFocused = Rgb(0x3a3a42);
         public static readonly Color CardInfo = Rgb(0x1b1b1f);
-        public static readonly Color CardInfoFocused = Rgb(0xe8e8ec);
-        public static readonly Color CardTextFocused = Rgb(0x18181b);
+        public static readonly Color CardInfoFocused = Rgb(0xeeeae6);
+        public static readonly Color CardTextFocused = Rgb(0x18171c);
         public static readonly Color Accent = Rgb(0xe52d27);
         public static readonly Color Text = Rgb(0xf2f2f5);
         public static readonly Color TextDim = Rgb(0xa8a8b2);
@@ -32,10 +32,12 @@ namespace ForgeTube.Ui
         public const int CardGap = 30;
         public const int CardInfoHeight = 104;     // title (2 lines) + channel line
         public const int CardRadius = 14;          // soft corners (no sharp edges)
+        public const int CardRadiusFocused = 22;   // M3 Expressive corner morph on focus
+        public const int ButtonSquircleRadius = 14;// M3 Expressive circle -> squircle morph
         public const float FocusScale = 1.1f;
         public const int FocusMargin = 30;         // room for the focused card's scale-up
         public const int RowHeight = 470;
-        public const int PanelRadius = 20;
+        public const int PanelRadius = 22;
 
         public static int ThumbHeight(int cardWidth) => cardWidth * 9 / 16;
         public static int CardHeight(int cardWidth) => ThumbHeight(cardWidth) + CardInfoHeight;

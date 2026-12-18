@@ -91,7 +91,8 @@ namespace ForgeTube.Ui
         private Action<long> onSelectChapter;
         private string commentsTitle = T("Comments");
         private float scrollY;
-        private Animation scrollAnim, openAnim;
+        private Animation scrollAnim, openAnim, closeAnim;
+        private bool panelOpen;
         private float formTop, listTop, total;
         private int focusIndex;   // 0 sort, 1 form, 2.. comments
         private bool started, loading, newest, disabled;
@@ -224,7 +225,10 @@ namespace ForgeTube.Ui
 
         private void ShowAnimated()
         {
-            if (!Visibility)
+            bool wasOpen = panelOpen;
+            panelOpen = true;
+            closeAnim?.Stop();
+            if (!wasOpen || !Visibility)
             {
                 openAnim = Widgets.SlideFadeIn(this, 1920 - PanelWidth, 0, 48, 0, openAnim, 180);
             }
@@ -501,7 +505,15 @@ namespace ForgeTube.Ui
                 return;
             }
             CloseEntry();
-            Hide();
+            panelOpen = false;
+            openAnim?.Stop();
+            closeAnim = Widgets.SlideFadeOut(this, 48, 0, closeAnim, 135, () =>
+            {
+                if (!panelOpen)
+                {
+                    Hide();
+                }
+            });
             if (entries.Count > 30)
             {
                 generation++;
@@ -515,6 +527,7 @@ namespace ForgeTube.Ui
         public void Close()
         {
             closed = true;
+            panelOpen = false;
             generation++;
             scope.Dispose();
             CloseEntry();
@@ -529,6 +542,12 @@ namespace ForgeTube.Ui
                 openAnim.Stop();
                 openAnim.Dispose();
                 openAnim = null;
+            }
+            if (closeAnim != null)
+            {
+                closeAnim.Stop();
+                closeAnim.Dispose();
+                closeAnim = null;
             }
             ClearEntries();
             ClearChapters();

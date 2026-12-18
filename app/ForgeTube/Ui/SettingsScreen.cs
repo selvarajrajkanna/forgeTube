@@ -52,13 +52,13 @@ namespace ForgeTube.Ui
         private readonly List<Category> categories = new List<Category>();
         private readonly List<Row> rows = new List<Row>();
         private readonly TextLabel paneTitle, paneDescription, help;
-        private readonly View list;
+        private readonly View list, catSlider;
         private readonly View preview;
         private readonly TextLabel previewCaption;
         private int category, index;
         private bool inRows;
         private HomeRow moving;            // "Menu": section being moved
-        private Animation scroll, rowScaleAnim;
+        private Animation scroll, rowScaleAnim, catSliderAnim, listEnterAnim, switchAnim;
         private bool relabel;              // the app language changed: every part has to be rebuilt
 
         // startCategory / startRow: where to come back after a rebuild (app language change).
@@ -68,6 +68,9 @@ namespace ForgeTube.Ui
 
             View pane = Widgets.Box(Theme.Panel, PaneWidth, 1080);
             Root.Add(pane);
+            catSlider = Widgets.Rounded(Theme.CardInfoFocused, PaneWidth - 100, 80, 24);
+            catSlider.Position = new Position(50, 220);
+            Root.Add(catSlider);
             var title = Widgets.Label(T("Settings"), Theme.TitleSize + 12, Theme.Text, 480, 70);
             title.Position = new Position(80, 64);
             Root.Add(title);
@@ -118,7 +121,7 @@ namespace ForgeTube.Ui
             AddCategory(T("Menu"), "view_list", T("Sidebar sections (add some from Search)"), BuildMenu);
             AddCategory(T("General"), "language", T("App language and content language"), BuildGeneral);
             AddCategory(T("About"), "info_outline", T("Version, license and credits"), BuildAbout);
-            ShowCategory(startCategory);
+            ShowCategory(startCategory, false);
             if (startRow >= 0 && startRow < rows.Count)
             {
                 inRows = true;
@@ -148,15 +151,24 @@ namespace ForgeTube.Ui
                                           CaptionPreview = captionPreview, View = view, IconView = img, Label = label });
         }
 
-        private void ShowCategory(int i)
+        private void ShowCategory(int i, bool animate = true)
         {
+            int dir = i >= category ? 1 : -1;
             category = i;
             index = 0;
             moving = null;
             BuildRows();
-            list.PositionY = 20;
             scroll?.Stop();
-            Refresh();
+            if (animate)
+            {
+                listEnterAnim = Widgets.SlideFadeIn(list, 20, 20, 0, dir * 24, listEnterAnim, 175);
+            }
+            else
+            {
+                list.Position = new Position(20, 20);
+                list.Opacity = 1f;
+            }
+            Refresh(animate, false);
         }
 
         private void BuildRows()
@@ -165,6 +177,11 @@ namespace ForgeTube.Ui
             {
                 rowScaleAnim.Stop();
                 rowScaleAnim.Clear();
+            }
+            if (switchAnim != null)
+            {
+                switchAnim.Stop();
+                switchAnim.Clear();
             }
             foreach (View v in new List<View>(list.Children))
             {
@@ -385,20 +402,32 @@ namespace ForgeTube.Ui
 
         // ---------------------------------------------------------------- display
 
-        private void Refresh()
+        private void Refresh(bool animate = true, bool resetScroll = true)
         {
+            catSlider.BackgroundColor = !inRows ? Theme.CardInfoFocused : Theme.SurfaceHigh;
+            Widgets.Round(catSlider, !inRows ? 24f : 40f);
+            float catY = 220 + category * 92;
+            if (animate)
+            {
+                catSliderAnim = Widgets.SlideY(catSlider, catY, catSliderAnim, 170, Widgets.ExpressiveSpring);
+            }
+            else
+            {
+                catSliderAnim?.Stop();
+                catSlider.PositionY = catY;
+            }
             for (int i = 0; i < categories.Count; i++)
             {
                 Category c = categories[i];
                 bool selected = i == category;
                 bool focused = selected && !inRows;
-                c.View.BackgroundColor = focused ? Theme.CardInfoFocused : selected ? Theme.SurfaceHigh : Color.Transparent;
                 c.Label.TextColor = focused ? Theme.CardTextFocused : selected ? Theme.Text : Theme.TextDim;
+                if (selected) Widgets.Bold(c.Label); else Widgets.Regular(c.Label);
                 c.IconView.Color = focused ? new Color(0.16f, 0.16f, 0.16f, 1f) : selected ? Color.White : new Color(0.67f, 0.67f, 0.67f, 1f);
             }
             if (rowScaleAnim == null)
             {
-                rowScaleAnim = new Animation(120);
+                rowScaleAnim = new Animation(165);
             }
             else
             {
@@ -412,16 +441,27 @@ namespace ForgeTube.Ui
                 bool lifted = r.Home != null && r.Home == moving;
                 bool dark = f && !lifted;   // focused row is light with dark text
                 r.View.BackgroundColor = lifted ? Theme.Accent : f ? Theme.CardInfoFocused : Theme.Panel;
-                rowScaleAnim.AnimateTo(r.View, "Scale", f ? new Vector3(1.015f, 1.06f, 1f) : Vector3.One, Widgets.EaseOut);
+                Widgets.Round(r.View, f ? 22f : 18f);
+                rowScaleAnim.AnimateTo(r.View, "Scale", f ? new Vector3(1.015f, 1.06f, 1f) : Vector3.One, Widgets.ExpressiveSpring);
                 Color text = dark ? Theme.CardTextFocused : Theme.Text;
                 r.TitleLabel.TextColor = text;
+                if (f) Widgets.Bold(r.TitleLabel); else Widgets.Regular(r.TitleLabel);
                 if (r.HintLabel != null)
                 {
                     r.HintLabel.TextColor = dark ? new Color(0.33f, 0.33f, 0.33f, 1f) : Theme.TextDim;
                 }
                 if (r.SwitchView != null)
                 {
-                    Widgets.SetSwitch(r.SwitchView, r.Switch());
+                    bool on = r.Switch();
+                    float targetX = on ? 37f : 5f;
+                    if (animate && f && Math.Abs(r.SwitchView.GetChildAt(0).PositionX - targetX) > 1f)
+                    {
+                        switchAnim = Widgets.SetSwitch(r.SwitchView, on, switchAnim);
+                    }
+                    else
+                    {
+                        Widgets.SetSwitch(r.SwitchView, on);
+                    }
                 }
                 if (r.ValueLabel != null)
                 {
@@ -449,7 +489,7 @@ namespace ForgeTube.Ui
                 float target = Math.Min(20, ListH / 2f - y - RowH / 2f);
                 scroll = Widgets.Slide(list, 20, target, scroll);
             }
-            else if (!inRows)
+            else if (!inRows && resetScroll)
             {
                 scroll = Widgets.Slide(list, 20, 20, scroll);
             }
@@ -614,6 +654,24 @@ namespace ForgeTube.Ui
                 rowScaleAnim.Stop();
                 rowScaleAnim.Dispose();
                 rowScaleAnim = null;
+            }
+            if (catSliderAnim != null)
+            {
+                catSliderAnim.Stop();
+                catSliderAnim.Dispose();
+                catSliderAnim = null;
+            }
+            if (listEnterAnim != null)
+            {
+                listEnterAnim.Stop();
+                listEnterAnim.Dispose();
+                listEnterAnim = null;
+            }
+            if (switchAnim != null)
+            {
+                switchAnim.Stop();
+                switchAnim.Dispose();
+                switchAnim = null;
             }
         }
 

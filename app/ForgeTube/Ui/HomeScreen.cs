@@ -54,6 +54,7 @@ namespace ForgeTube.Ui
         private Rail rail;
         private Screen shown;      // hosted screen on display, if any
         private Timer openTimer, prewarmTimer;
+        private Animation sectionAnim;
         private bool prewarmDone;
         private string signature;  // sections as last built: rebuild the rail only when they change
         private int current;       // section shown beside the rail
@@ -171,6 +172,15 @@ namespace ForgeTube.Ui
                 prewarmTimer.Dispose();
                 prewarmTimer = null;
             }
+            if (sectionAnim != null)
+            {
+                sectionAnim.Stop();
+                sectionAnim.Clear();
+                feedHost.Position = new Position(0, 0);
+                feedHost.Opacity = 1f;
+                embedHost.Position = new Position(EmbedX, 0);
+                embedHost.Opacity = 1f;
+            }
             // Free GPU textures of all inactive cached tabs before another screen (e.g. 4K PlayerScreen) runs.
             foreach (View v in feeds.Values)
             {
@@ -190,6 +200,17 @@ namespace ForgeTube.Ui
         public override void OnPause()
         {
             shown?.OnPause();
+        }
+
+        public override void OnDestroy()
+        {
+            if (sectionAnim != null)
+            {
+                sectionAnim.Stop();
+                sectionAnim.Dispose();
+                sectionAnim = null;
+            }
+            base.OnDestroy();
         }
 
         // Rebuilds what InvalidateRows asked for. reloadFeed: also refresh the feed on display.
@@ -371,6 +392,9 @@ namespace ForgeTube.Ui
         {
             using var _prof = Util.Prof.Scope("ui.Home.ShowSection");
             openTimer?.Stop();
+            int prev = current;
+            bool switched = index != prev;
+            int dir = index >= prev ? 1 : -1;
             current = index;
             Section s = sections[index];
             rail.Select(index);
@@ -386,7 +410,16 @@ namespace ForgeTube.Ui
                     screen.Root.Show();
                     screen.OnShow();
                 }
-                embedHost.Show();
+                if (switched)
+                {
+                    sectionAnim = Widgets.SlideFadeIn(embedHost, EmbedX, 0, 0, dir * 28, sectionAnim, 190);
+                }
+                else
+                {
+                    embedHost.Position = new Position(EmbedX, 0);
+                    embedHost.Opacity = 1f;
+                    embedHost.Show();
+                }
                 return;
             }
             HideEmbedded();
@@ -396,6 +429,10 @@ namespace ForgeTube.Ui
             bool built = feeds.ContainsKey(s.Key);
             View v = FeedFor(s);
             ShowFeed(v);
+            if (switched)
+            {
+                sectionAnim = Widgets.SlideFadeIn(feedHost, 0, 0, 0, dir * 28, sectionAnim, 190);
+            }
             if (built)
             {
                 Feed.RefreshProgress();

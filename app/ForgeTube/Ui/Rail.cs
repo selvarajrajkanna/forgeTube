@@ -22,10 +22,12 @@ namespace ForgeTube.Ui
         private readonly List<TextLabel> labels = new List<TextLabel>();
         private readonly View panel;
         private readonly View list;
+        private readonly View slider;
         private ImageView avatar;    // active account photo, top-left; focusable to switch profile
         private string currentAvatarUrl;
         private View avatarRing;     // focus highlight around the avatar
         private Animation scroll;
+        private Animation sliderAnim;
         private int index;
         private bool focused;
         private Animation widen;
@@ -56,6 +58,10 @@ namespace ForgeTube.Ui
             Add(clip);
             list = new View { Size = new Size(Theme.RailExpandedWidth, 2000) };
             clip.Add(list);
+
+            slider = Widgets.Rounded(Theme.SurfaceHigh, Theme.RailWidth - 28, ItemHeight - 12, (ItemHeight - 12) / 2f);
+            slider.Position = new Position(14, 0);
+            list.Add(slider);
 
             for (int i = 0; i < entries.Count; i++)
             {
@@ -113,7 +119,7 @@ namespace ForgeTube.Ui
             focused = value;
             if (widen == null)
             {
-                widen = new Animation(200);
+                widen = new Animation(210);
             }
             else
             {
@@ -121,18 +127,22 @@ namespace ForgeTube.Ui
                 widen.Clear();
             }
             float w = value ? Theme.RailExpandedWidth : Theme.RailWidth;
-            widen.AnimateTo(panel, "SizeWidth", w, Widgets.EaseOut);
+            widen.AnimateTo(panel, "SizeWidth", w, Widgets.ExpressiveSoft);
+            widen.AnimateTo(slider, "SizeWidth", w - 28, Widgets.ExpressiveSoft);
+            Widgets.Round(slider, value ? 20f : (ItemHeight - 12) / 2f);
             foreach (View item in items)
             {
-                widen.AnimateTo(item, "SizeWidth", w - 28, Widgets.EaseOut);
+                widen.AnimateTo(item, "SizeWidth", w - 28, Widgets.ExpressiveSoft);
             }
             foreach (TextLabel l in labels)
             {
                 if (value)
                 {
+                    l.PositionX = 68f;
                     l.Opacity = 0f;
                     l.Show();
-                    widen.AnimateTo(l, "Opacity", 1f, Widgets.EaseOut);
+                    widen.AnimateTo(l, "PositionX", 80f, Widgets.ExpressiveSoft);
+                    widen.AnimateTo(l, "Opacity", 1f, Widgets.ExpressiveSoft);
                 }
                 else
                 {
@@ -149,6 +159,7 @@ namespace ForgeTube.Ui
         {
             if (widen != null) { widen.Stop(); widen.Dispose(); widen = null; }
             if (scroll != null) { scroll.Stop(); scroll.Dispose(); scroll = null; }
+            if (sliderAnim != null) { sliderAnim.Stop(); sliderAnim.Dispose(); sliderAnim = null; }
             base.Dispose(type);
         }
 
@@ -170,15 +181,31 @@ namespace ForgeTube.Ui
             {
                 return;   // nothing it draws has changed
             }
+            bool firstDraw = drawnIndex < 0;
             drawnIndex = index;
             drawnFocused = focused;
             int first = System.Math.Max(0, index - VisibleItems + 2);
             scroll = Widgets.Slide(list, 0, -first * ItemHeight, scroll);
-            for (int i = 0; i < items.Count; i++)
+            slider.BackgroundColor = focused ? Theme.Accent : Theme.SurfaceHigh;
+            float pillY = index * ItemHeight;
+            if (firstDraw)
             {
-                bool current = i == index;
-                items[i].BackgroundColor = focused && current ? Theme.Accent
-                                         : current ? Theme.SurfaceHigh : Color.Transparent;
+                slider.PositionY = pillY;
+            }
+            else
+            {
+                sliderAnim = Widgets.SlideY(slider, pillY, sliderAnim, 175, Widgets.ExpressiveSpring);
+            }
+            for (int i = 0; i < labels.Count; i++)
+            {
+                if (i == index)
+                {
+                    Widgets.Bold(labels[i]);
+                }
+                else
+                {
+                    Widgets.Regular(labels[i]);
+                }
             }
         }
     }

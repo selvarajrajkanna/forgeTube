@@ -28,12 +28,13 @@ namespace ForgeTube.Ui
             return label;
         }
 
-        private static readonly PropertyMap BoldStyle = CreateBoldStyle();
+        private static readonly PropertyMap BoldStyle = CreateWeightStyle("bold");
+        private static readonly PropertyMap RegularStyle = CreateWeightStyle("regular");
 
-        private static PropertyMap CreateBoldStyle()
+        private static PropertyMap CreateWeightStyle(string weightName)
         {
             var style = new PropertyMap();
-            using (var weight = new PropertyValue("bold"))
+            using (var weight = new PropertyValue(weightName))
             {
                 style.Add("weight", weight);
             }
@@ -43,6 +44,12 @@ namespace ForgeTube.Ui
         public static TextLabel Bold(TextLabel label)
         {
             label.FontStyle = BoldStyle;
+            return label;
+        }
+
+        public static TextLabel Regular(TextLabel label)
+        {
+            label.FontStyle = RegularStyle;
             return label;
         }
 
@@ -84,8 +91,10 @@ namespace ForgeTube.Ui
             }
         }
 
-        // Material 3 cubic-bezier decelerate curve: feels silky and natural at 60 fps on DALi's GPU render thread.
+        // Material 3 cubic-bezier curves: GPU-composited on DALi's render thread at 60 fps.
         public static readonly AlphaFunction EaseOut = new AlphaFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
+        public static readonly AlphaFunction ExpressiveSpring = new AlphaFunction(new Vector2(0.22f, 1.30f), new Vector2(0.36f, 1.0f));
+        public static readonly AlphaFunction ExpressiveSoft = new AlphaFunction(new Vector2(0.22f, 1.14f), new Vector2(0.36f, 1.0f));
 
         public static View Box(Color color, int width, int height)
         {
@@ -211,16 +220,25 @@ namespace ForgeTube.Ui
             track.GetChildAt(0).PositionX = on ? 37 : 5;
         }
 
+        public static Animation SetSwitch(View track, bool on, Animation previous)
+        {
+            track.BackgroundColor = on ? Theme.Accent : new Color(0.45f, 0.45f, 0.45f, 1f);
+            return SlideX(track.GetChildAt(0), on ? 37f : 5f, previous, 170, ExpressiveSpring);
+        }
+
         // Pill button (icon + text) with a focused look, as used by the account screen and player overlays.
         public class PillButton : View
         {
             private readonly TextLabel label;
             private readonly ImageView icon;
+            private readonly float baseRadius;
+            private Animation focusAnim;
 
             public PillButton(string text, string iconName, int width, int height = 76)
             {
+                baseRadius = height / 2f;
                 Size = new Size(width, height);
-                Round(this, height / 2f);
+                Round(this, baseRadius);
                 int x = 34;
                 if (iconName != null)
                 {
@@ -246,12 +264,35 @@ namespace ForgeTube.Ui
             {
                 BackgroundColor = focused ? Theme.CardInfoFocused : Theme.SurfaceHigh;
                 label.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
+                if (focused) Bold(label); else Regular(label);
                 if (icon != null)
                 {
                     // White icons on the light focused pill: darken them through the mix colour.
                     icon.Color = focused ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
                 }
-                Scale = focused ? new Vector3(1.04f, 1.04f, 1f) : Vector3.One;
+                Round(this, focused ? Math.Min(baseRadius, 22f) : baseRadius);
+                if (focusAnim == null)
+                {
+                    focusAnim = new Animation(165);
+                }
+                else
+                {
+                    focusAnim.Stop();
+                    focusAnim.Clear();
+                }
+                focusAnim.AnimateTo(this, "Scale", focused ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One, ExpressiveSpring);
+                focusAnim.Play();
+            }
+
+            protected override void Dispose(DisposeTypes type)
+            {
+                if (focusAnim != null)
+                {
+                    focusAnim.Stop();
+                    focusAnim.Dispose();
+                    focusAnim = null;
+                }
+                base.Dispose(type);
             }
         }
 
@@ -456,6 +497,72 @@ namespace ForgeTube.Ui
             if (offsetX != 0f) anim.AnimateTo(view, "PositionX", targetX, EaseOut);
             if (offsetY != 0f) anim.AnimateTo(view, "PositionY", targetY, EaseOut);
             anim.AnimateTo(view, "Opacity", 1f, EaseOut);
+            anim.Play();
+            return anim;
+        }
+
+        // Single-axis GPU glide for shared focus pills, tooltips, and switch knobs.
+        public static Animation SlideY(View view, float y, Animation previous, int ms = 170, AlphaFunction curve = null)
+        {
+            Animation anim;
+            if (previous != null)
+            {
+                previous.Stop();
+                previous.Clear();
+                previous.Duration = ms;
+                anim = previous;
+            }
+            else
+            {
+                anim = new Animation(ms);
+            }
+            anim.AnimateTo(view, "PositionY", y, curve ?? ExpressiveSpring);
+            anim.Play();
+            return anim;
+        }
+
+        public static Animation SlideX(View view, float x, Animation previous, int ms = 160, AlphaFunction curve = null)
+        {
+            Animation anim;
+            if (previous != null)
+            {
+                previous.Stop();
+                previous.Clear();
+                previous.Duration = ms;
+                anim = previous;
+            }
+            else
+            {
+                anim = new Animation(ms);
+            }
+            anim.AnimateTo(view, "PositionX", x, curve ?? ExpressiveSpring);
+            anim.Play();
+            return anim;
+        }
+
+        // Tight reverse slide + fade exit for drawers and pop-up panels.
+        public static Animation SlideFadeOut(View view, float offsetX, float offsetY, Animation previous, int ms = 135, Action onFinished = null)
+        {
+            if (previous != null)
+            {
+                previous.Stop();
+                previous.Dispose();
+            }
+            var anim = new Animation(ms);
+            if (offsetX != 0f) anim.AnimateTo(view, "PositionX", view.PositionX + offsetX, EaseOut);
+            if (offsetY != 0f) anim.AnimateTo(view, "PositionY", view.PositionY + offsetY, EaseOut);
+            anim.AnimateTo(view, "Opacity", 0f, EaseOut);
+            anim.Finished += (s, e) =>
+            {
+                if (onFinished != null)
+                {
+                    onFinished();
+                }
+                else
+                {
+                    view.Hide();
+                }
+            };
             anim.Play();
             return anim;
         }

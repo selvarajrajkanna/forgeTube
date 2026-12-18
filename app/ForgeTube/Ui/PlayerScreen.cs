@@ -278,7 +278,7 @@ namespace ForgeTube.Ui
         private List<ChannelBadge> pickerChannels;
         private int buttonIndex;
         private Action panelKind;
-        private Animation slide, chromeFade, chipScaleAnim, btnScaleAnim, actionHudAnim;
+        private Animation slide, chromeFade, chipScaleAnim, btnScaleAnim, actionHudAnim, tooltipAnim;
 
         // Lightweight action HUD (play/pause, -10s/+10s, long-press seek) + storyboard preview.
         private View actionHud;
@@ -548,13 +548,13 @@ namespace ForgeTube.Ui
             clockLabel.VerticalAlignment = VerticalAlignment.Center;
             chrome.Add(clockLabel);
 
-            track = Widgets.Rounded(TrackIdleColor, ProgressWidth, 4, 2);
+            track = Widgets.Rounded(TrackIdleColor, ProgressWidth, 5, 2.5f);
             track.Position = new Position(ProgressX, TrackY);
             chrome.Add(track);
-            progressFill = Widgets.Rounded(Theme.Accent, 0, 4, 2);
+            progressFill = Widgets.Rounded(Theme.Accent, 0, 5, 2.5f);
             track.Add(progressFill);
-            playhead = Widgets.Rounded(Theme.Accent, 14, 14, 7);
-            playhead.Position = new Position(ProgressX - 7, TrackY - 5);
+            playhead = Widgets.Rounded(Theme.Accent, 10, 24, 5);
+            playhead.Position = new Position(ProgressX - 5, TrackY - 7);
             playhead.Hide();
             chrome.Add(playhead);
             timeLabel = Widgets.Label("", Theme.SmallSize - 1, Theme.Text, 400);
@@ -1433,7 +1433,7 @@ namespace ForgeTube.Ui
         {
             if (chipScaleAnim == null)
             {
-                chipScaleAnim = new Animation(120);
+                chipScaleAnim = new Animation(165);
             }
             else
             {
@@ -1453,7 +1453,9 @@ namespace ForgeTube.Ui
                     c.SecondImage.BorderlineColor = bg;
                 }
                 c.Label.TextColor = f ? Theme.CardTextFocused : Theme.Text;
-                chipScaleAnim.AnimateTo(c.View, "Scale", f ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One, Widgets.EaseOut);
+                if (f) Widgets.Bold(c.Label); else Widgets.Regular(c.Label);
+                Widgets.Round(c.View, f ? 14f : 21f);
+                chipScaleAnim.AnimateTo(c.View, "Scale", f ? new Vector3(1.06f, 1.06f, 1f) : Vector3.One, Widgets.ExpressiveSpring);
             }
             if (chips.Count > 0)
             {
@@ -1893,6 +1895,12 @@ namespace ForgeTube.Ui
                 actionHudAnim.Stop();
                 actionHudAnim.Dispose();
                 actionHudAnim = null;
+            }
+            if (tooltipAnim != null)
+            {
+                tooltipAnim.Stop();
+                tooltipAnim.Dispose();
+                tooltipAnim = null;
             }
             StopHoldSeek();
             SavePosition();
@@ -2422,7 +2430,7 @@ namespace ForgeTube.Ui
             if (live)
             {
                 progressFill.SizeWidth = ProgressWidth;
-                playhead.PositionX = ProgressX + ProgressWidth - 7;
+                playhead.PositionX = ProgressX + ProgressWidth - 5;
                 string liveText = "● " + T("LIVE");
                 if (lastTimeText != liveText)
                 {
@@ -2442,7 +2450,7 @@ namespace ForgeTube.Ui
             progressFill.SizeWidth = fill;
             if (!chapterSeekMode)
             {
-                playhead.PositionX = ProgressX + fill - 7;
+                playhead.PositionX = ProgressX + fill - 5;
             }
             string timeText = pendingSeekMs >= 0 ? $"{Format(pos)}   ({SignedSeconds(pendingSeekMs - stats.PositionMs)})" : Format(pos);
             if (lastTimeText != timeText)
@@ -3073,7 +3081,7 @@ namespace ForgeTube.Ui
             chapterHighlight.Show();
             RaiseTrackLayers();
 
-            playhead.PositionX = ProgressX + startX - 7;
+            playhead.PositionX = ProgressX + startX - 5;
             chipsHost.Hide();
 
             string infoText = $"{Format(ch.StartMs)}  •  {ch.Title}";
@@ -3098,9 +3106,10 @@ namespace ForgeTube.Ui
         private void ShowChrome(Focus target)
         {
             HideActionHud();
-            if (!chrome.Visibility)
+            bool wasHidden = !chrome.Visibility;
+            if (wasHidden)
             {
-                chromeFade = Widgets.FadeIn(chrome, chromeFade, 160);
+                chromeFade = Widgets.FadeIn(chrome, chromeFade, 175);
             }
             else
             {
@@ -3121,7 +3130,11 @@ namespace ForgeTube.Ui
             float lift = focus == Focus.Playlist ? -ChromeLift
                        : focus == Focus.Suggestions ? -(ChromeLift + (InList ? Theme.RowHeight : 0))
                        : 0;
-            slide = Widgets.Slide(chrome, 0, lift, slide, 220);
+            if (wasHidden)
+            {
+                chrome.PositionY = lift + 16;
+            }
+            slide = Widgets.Slide(chrome, 0, lift, slide, wasHidden ? 195 : 220);
             RefreshButtons();
             bool showRows = focus == Focus.Playlist || focus == Focus.Suggestions;
             if (showRows)
@@ -3133,13 +3146,15 @@ namespace ForgeTube.Ui
             }
             playlistRow?.SetFocused(focus == Focus.Playlist);
             suggestions?.SetFocused(focus == Focus.Suggestions);
-            // Focused seek bar: bigger playhead and a thicker track.
+            // Focused seek bar: vertical M3E pill playhead and a thicker rounded track.
             RefreshChips();
             bool onTimeline = focus == Focus.Timeline;
             Widgets.SetVisible(playhead, onTimeline);
-            playhead.Scale = onTimeline ? new Vector3(1.5f, 1.5f, 1f) : Vector3.One;
-            track.SizeHeight = onTimeline ? 8 : 4;
+            playhead.Scale = onTimeline ? new Vector3(1.15f, 1.15f, 1f) : Vector3.One;
+            track.SizeHeight = onTimeline ? 10 : 5;
             progressFill.SizeHeight = track.SizeHeight;
+            Widgets.Round(track, track.SizeHeight / 2f);
+            Widgets.Round(progressFill, track.SizeHeight / 2f);
             if (chapterHighlight != null)
             {
                 chapterHighlight.SizeHeight = track.SizeHeight;
@@ -3178,7 +3193,7 @@ namespace ForgeTube.Ui
         {
             if (btnScaleAnim == null)
             {
-                btnScaleAnim = new Animation(120);
+                btnScaleAnim = new Animation(165);
             }
             else
             {
@@ -3189,7 +3204,8 @@ namespace ForgeTube.Ui
             {
                 bool f = focus == Focus.Buttons && i == buttonIndex;
                 buttons[i].View.BackgroundColor = f ? Theme.Accent : M3Surface;
-                btnScaleAnim.AnimateTo(buttons[i].View, "Scale", f ? new Vector3(1.10f, 1.10f, 1f) : Vector3.One, Widgets.EaseOut);
+                Widgets.Round(buttons[i].View, f ? Theme.ButtonSquircleRadius : ButtonSize / 2f);
+                btnScaleAnim.AnimateTo(buttons[i].View, "Scale", f ? new Vector3(1.12f, 1.12f, 1f) : Vector3.One, Widgets.ExpressiveSpring);
             }
             if (buttons.Count > 0)
             {
@@ -3250,12 +3266,21 @@ namespace ForgeTube.Ui
                 lastTooltipText = text;
                 tooltip.Text = "  " + text + "  ";
             }
-            // Centred below the button, kept on screen.
+            // Centred below the button, kept on screen; glides horizontally between buttons.
             float center = b.View.PositionX + b.View.SizeWidth / 2;
             float half = Math.Min(400, text.Length * 6.0f + 26);
-            tooltip.PositionX = Math.Max(ProgressX + half, Math.Min(ProgressX + ProgressWidth - half, center));
+            float targetX = Math.Max(ProgressX + half, Math.Min(ProgressX + ProgressWidth - half, center));
             tooltip.PositionY = ButtonsY + ButtonSize + 10;
-            tooltip.Show();
+            if (tooltip.Visibility)
+            {
+                tooltipAnim = Widgets.SlideX(tooltip, targetX, tooltipAnim, 160, Widgets.ExpressiveSpring);
+            }
+            else
+            {
+                tooltipAnim?.Stop();
+                tooltip.PositionX = targetX;
+                tooltip.Show();
+            }
         }
 
         // Next / previous visible button in screen order.
@@ -3925,7 +3950,7 @@ namespace ForgeTube.Ui
         private void ClosePanel()
         {
             pickerChannels = null;
-            panel?.Hide();
+            panel?.CloseAnimated();
             focus = panelReturnFocus;
             ShowChrome(Focus.Hidden);
         }

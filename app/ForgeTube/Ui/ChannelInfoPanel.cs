@@ -27,7 +27,8 @@ namespace ForgeTube.Ui
         private readonly List<View> dynamicViews = new List<View>();
         private float totalHeight;
         private float scrollY;
-        private Animation scrollAnim, openAnim;
+        private Animation scrollAnim, openAnim, closeAnim;
+        private bool panelOpen;
 
         public ChannelInfoPanel()
         {
@@ -88,7 +89,10 @@ namespace ForgeTube.Ui
 
         private void ShowAnimated()
         {
-            if (!Visibility)
+            bool wasOpen = panelOpen;
+            panelOpen = true;
+            closeAnim?.Stop();
+            if (!wasOpen || !Visibility)
             {
                 openAnim = Widgets.SlideFadeIn(this, 1920 - PanelWidth, 0, 48, 0, openAnim, 180);
             }
@@ -97,6 +101,19 @@ namespace ForgeTube.Ui
                 Show();
             }
             RaiseToTop();
+        }
+
+        private void CloseAnimated()
+        {
+            panelOpen = false;
+            openAnim?.Stop();
+            closeAnim = Widgets.SlideFadeOut(this, 48, 0, closeAnim, 135, () =>
+            {
+                if (!panelOpen)
+                {
+                    Hide();
+                }
+            });
         }
 
         public void ShowLoading(string channelName)
@@ -232,7 +249,7 @@ namespace ForgeTube.Ui
                 case "Left":
                 case "XF86Back":
                 case "Escape":
-                    Hide();
+                    CloseAnimated();
                     return false;
             }
             return true;
@@ -333,6 +350,12 @@ namespace ForgeTube.Ui
                 openAnim.Stop();
                 openAnim.Dispose();
                 openAnim = null;
+            }
+            if (closeAnim != null)
+            {
+                closeAnim.Stop();
+                closeAnim.Dispose();
+                closeAnim = null;
             }
             if (type == DisposeTypes.Explicit)
             {

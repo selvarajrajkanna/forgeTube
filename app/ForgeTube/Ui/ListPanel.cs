@@ -26,17 +26,18 @@ namespace ForgeTube.Ui
         private const int LineH = 52, Top = 64, MaxVisible = 8, Pad = 14;
 
         private readonly TextLabel title;
-        private readonly View clip, lines;
+        private readonly View clip, lines, rowSlider;
         private readonly List<RowViews> rows = new List<RowViews>();
         private List<Item> items = new List<Item>();
-        private Animation scroll, openAnim;
+        private Animation scroll, openAnim, sliderAnim, closeAnim;
+        private bool open;
 
         public int Index { get; private set; }
 
         public ListPanel()
         {
             BackgroundColor = new Color(0.11f, 0.11f, 0.13f, 0.94f);
-            Widgets.Round(this, 18);
+            Widgets.Round(this, Theme.PanelRadius);
             title = Widgets.Label("", Theme.BodySize, Theme.Text, 600, 44);
             title.VerticalAlignment = VerticalAlignment.Center;
             title.Position = new Position(24, 12);
@@ -45,12 +46,17 @@ namespace ForgeTube.Ui
             Add(clip);
             lines = new View();
             clip.Add(lines);
+            rowSlider = Widgets.Rounded(Theme.CardInfoFocused, 100, LineH - 4, 14);
+            rowSlider.Position = new Position(Pad, 0);
+            lines.Add(rowSlider);
             Hide();
         }
 
         // Shows the list with its bottom-right corner at (anchorX, bottom), or bottom-left when alignLeft is true.
         public void Open(string heading, List<Item> list, int anchorX, int bottom, int width = 460, bool alignLeft = false)
         {
+            closeAnim?.Stop();
+            open = true;
             foreach (RowViews r in rows)
             {
                 lines.Remove(r.Root);
@@ -63,6 +69,8 @@ namespace ForgeTube.Ui
             Index = Math.Max(0, list.FindIndex(i => i.Checked));
             int rowW = width - 2 * Pad;
             int rowH = LineH - 4;
+            rowSlider.Size = new Size(rowW, rowH);
+            Widgets.SetVisible(rowSlider, list.Count > 0);
             for (int i = 0; i < list.Count; i++)
             {
                 Item item = list[i];
@@ -157,6 +165,24 @@ namespace ForgeTube.Ui
             Refresh(false);
         }
 
+        public void CloseAnimated()
+        {
+            if (!open)
+            {
+                Hide();
+                return;
+            }
+            open = false;
+            openAnim?.Stop();
+            closeAnim = Widgets.SlideFadeOut(this, 0, 16, closeAnim, 135, () =>
+            {
+                if (!open)
+                {
+                    Hide();
+                }
+            });
+        }
+
         public void Move(int delta)
         {
             Index = Math.Max(0, Math.Min(items.Count - 1, Index + delta));
@@ -169,12 +195,12 @@ namespace ForgeTube.Ui
             {
                 bool f = i == Index;
                 RowViews r = rows[i];
-                r.Root.BackgroundColor = f ? Theme.CardInfoFocused : Color.Transparent;
                 if (r.Check != null)
                 {
                     r.Check.Color = f ? new Color(0.16f, 0.16f, 0.16f, 1f) : Color.White;
                 }
                 r.Text.TextColor = f ? Theme.CardTextFocused : Theme.Text;
+                if (f) Widgets.Bold(r.Text); else Widgets.Regular(r.Text);
                 if (r.Detail != null)
                 {
                     r.Detail.TextColor = f ? new Color(0.33f, 0.33f, 0.33f, 1f) : Theme.TextDim;
@@ -187,6 +213,19 @@ namespace ForgeTube.Ui
                 {
                     r.Badge.BackgroundColor = f ? new Color(0f, 0f, 0f, 0.14f) : new Color(1f, 1f, 1f, 0.14f);
                     r.BadgeText.TextColor = f ? Theme.CardTextFocused : Theme.Text;
+                }
+            }
+            if (rows.Count > 0)
+            {
+                float pillY = Index * LineH;
+                if (animate)
+                {
+                    sliderAnim = Widgets.SlideY(rowSlider, pillY, sliderAnim, 155, Widgets.ExpressiveSpring);
+                }
+                else
+                {
+                    sliderAnim?.Stop();
+                    rowSlider.PositionY = pillY;
                 }
             }
             // Keep the focused line inside the window, one line of context when possible.
@@ -215,6 +254,18 @@ namespace ForgeTube.Ui
                 openAnim.Stop();
                 openAnim.Dispose();
                 openAnim = null;
+            }
+            if (sliderAnim != null)
+            {
+                sliderAnim.Stop();
+                sliderAnim.Dispose();
+                sliderAnim = null;
+            }
+            if (closeAnim != null)
+            {
+                closeAnim.Stop();
+                closeAnim.Dispose();
+                closeAnim = null;
             }
             if (type == DisposeTypes.Explicit)
             {

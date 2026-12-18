@@ -27,7 +27,8 @@ namespace ForgeTube.Ui
         private readonly View progress;
         private TextLabel duration, title, meta, channel;
         private ImageView channelIcon;
-        private Animation zoom;
+        private Animation zoom, shiftAnim;
+        private int neighborShift;
         private bool focused;
         private bool titleMarqueeActive;
         private bool thumbLoaded;
@@ -291,7 +292,7 @@ namespace ForgeTube.Ui
             thumbLoaded = true;
             loadedThumbUrl = url;
             (int dw, int dh) = ThumbDecodeSize(url, width, (int)thumb.SizeHeight);
-            Widgets.RoundedImage(thumb, url, Theme.CardRadius, dw, dh);
+            Widgets.RoundedImage(thumb, url, focused ? Theme.CardRadiusFocused : Theme.CardRadius, dw, dh);
         }
 
         private void SyncChannelIcon(string url)
@@ -478,17 +479,20 @@ namespace ForgeTube.Ui
             using var _prof = Util.Prof.Scope("ui.Card.SetFocused");
             this.focused = focused;
             ApplyFocusColors();
+            float r = focused ? Theme.CardRadiusFocused : Theme.CardRadius;
+            Widgets.Round(thumb, r);
+            Widgets.Round(focusBack, r + 2);
             Widgets.SetVisible(focusBack, focused);
             if (zoom == null)
             {
-                zoom = new Animation(160);
+                zoom = new Animation(170);
             }
             else
             {
                 zoom.Stop();
                 zoom.Clear();
             }
-            zoom.AnimateTo(this, "Scale", focused ? FocusedScale : Vector3.One, Widgets.EaseOut);
+            zoom.AnimateTo(this, "Scale", focused ? FocusedScale : Vector3.One, Widgets.ExpressiveSpring);
             zoom.Play();
             if (focused)
             {
@@ -499,6 +503,32 @@ namespace ForgeTube.Ui
             {
                 CancelPendingPreload();
             }
+        }
+
+        // Elastic M3E neighbor push-apart: gently nudges immediate left/right neighbors away from the focused card.
+        public void SetNeighborShift(float baseX, int dir, bool animate = true)
+        {
+            if (dir == neighborShift)
+            {
+                return;
+            }
+            neighborShift = dir;
+            float targetX = baseX + dir * 10f;
+            if (animate)
+            {
+                shiftAnim = Widgets.SlideX(this, targetX, shiftAnim, 170, Widgets.ExpressiveSoft);
+            }
+            else
+            {
+                shiftAnim?.Stop();
+                PositionX = targetX;
+            }
+        }
+
+        public void ResetNeighborShift()
+        {
+            neighborShift = 0;
+            shiftAnim?.Stop();
         }
 
         protected override void Dispose(DisposeTypes type)
@@ -513,6 +543,12 @@ namespace ForgeTube.Ui
                 zoom.Dispose();
                 zoom = null;
             }
+            if (shiftAnim != null)
+            {
+                shiftAnim.Stop();
+                shiftAnim.Dispose();
+                shiftAnim = null;
+            }
             base.Dispose(type);
         }
 
@@ -524,6 +560,7 @@ namespace ForgeTube.Ui
             if (Filled)
             {
                 title.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
+                if (focused) Widgets.Bold(title); else Widgets.Regular(title);
                 meta.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
                 channel.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
                 SyncTitleMarquee();
