@@ -1403,6 +1403,7 @@ namespace ForgeTube.Ui
                 c.Label.SizeWidth = width - c.Label.PositionX - 10;
                 if (c.Overflows)
                 {
+                    c.Label.AutoScrollStopMode = AutoScrollStopMode.Immediate;
                     c.Label.Ellipsis = false;
                     c.Label.AutoScrollSpeed = 55;
                     c.Label.AutoScrollLoopCount = 0;

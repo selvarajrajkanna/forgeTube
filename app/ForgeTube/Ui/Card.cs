@@ -36,10 +36,13 @@ namespace ForgeTube.Ui
         private string loadedChannelAvatarUrl;
 
         private const int PreloadDwellMs = 1000;
+        private const int MarqueeDwellMs = 450;
         private const long PreloadClientTtlMs = 40000;
         private const int MaxRecentPreloads = 8;
         private static Tizen.NUI.Timer preloadTimer;
         private static Card pendingPreloadCard;
+        private static Tizen.NUI.Timer marqueeTimer;
+        private static Card pendingMarqueeCard;
         private static readonly Dictionary<string, long> recentPreloads = new Dictionary<string, long>(12);
         private static long lastNavAtMs;
         private static int preloadInFlight;
@@ -87,6 +90,46 @@ namespace ForgeTube.Ui
         {
             pendingPreloadCard = null;
             preloadTimer?.Stop();
+        }
+
+        private static void CancelPendingMarquee()
+        {
+            pendingMarqueeCard = null;
+            marqueeTimer?.Stop();
+        }
+
+        private static void ScheduleTitleMarquee(Card card)
+        {
+            pendingMarqueeCard = card;
+            if (marqueeTimer == null)
+            {
+                marqueeTimer = new Tizen.NUI.Timer(MarqueeDwellMs);
+                marqueeTimer.Tick += OnMarqueeTimer;
+            }
+            else
+            {
+                marqueeTimer.Stop();
+            }
+            marqueeTimer.Start();
+        }
+
+        private static bool OnMarqueeTimer(object sender, Tizen.NUI.Timer.TickEventArgs e)
+        {
+            Card c = pendingMarqueeCard;
+            pendingMarqueeCard = null;
+            if (c == null || c.Disposed || !c.focused || !c.Shown || !c.Filled || c.title == null || !c.TitleOverflows())
+            {
+                return false;
+            }
+            c.titleMarqueeActive = true;
+            c.title.AutoScrollStopMode = AutoScrollStopMode.Immediate;
+            c.title.Ellipsis = false;
+            c.title.AutoScrollSpeed = 55;
+            c.title.AutoScrollLoopCount = 0;
+            c.title.AutoScrollGap = 48;
+            c.title.AutoScrollLoopDelay = 0.8f;
+            c.title.EnableAutoScroll = true;
+            return false;
         }
 
         private static void SchedulePreload(Card card)
@@ -204,9 +247,21 @@ namespace ForgeTube.Ui
             {
                 Shown = shown;
                 Widgets.SetVisible(this, shown);
-                if (!shown && pendingPreloadCard == this)
+                if (!shown)
                 {
-                    CancelPendingPreload();
+                    if (pendingPreloadCard == this)
+                    {
+                        CancelPendingPreload();
+                    }
+                    if (pendingMarqueeCard == this)
+                    {
+                        CancelPendingMarquee();
+                    }
+                    StopTitleMarquee();
+                }
+                else if (focused && Filled)
+                {
+                    SyncTitleMarquee();
                 }
             }
         }
@@ -258,6 +313,7 @@ namespace ForgeTube.Ui
             if (title == null)
             {
                 title = Widgets.Label(Item.Title, Theme.BodySize, Theme.Text, width - 24, 32);
+                title.AutoScrollStopMode = AutoScrollStopMode.Immediate;
                 title.Position = new Position(12, 8);
                 info.Add(title);
 
@@ -346,12 +402,11 @@ namespace ForgeTube.Ui
             loadedChannelAvatarUrl = null;
             if (keepLabels)
             {
-                if (title != null && titleMarqueeActive)
+                if (pendingMarqueeCard == this)
                 {
-                    titleMarqueeActive = false;
-                    title.EnableAutoScroll = false;
-                    title.Ellipsis = true;
+                    CancelPendingMarquee();
                 }
+                StopTitleMarquee();
                 duration?.Hide();
                 title?.Hide();
                 meta?.Hide();
@@ -403,6 +458,7 @@ namespace ForgeTube.Ui
             Item = item;
             if (Filled)
             {
+                StopTitleMarquee();
                 title.Text = item.Title;
                 SyncTitleMarquee();
                 meta.Text = StatsLine(item);
@@ -537,6 +593,14 @@ namespace ForgeTube.Ui
             {
                 CancelPendingPreload();
             }
+            if (pendingMarqueeCard == this)
+            {
+                CancelPendingMarquee();
+            }
+            if (type == DisposeTypes.Explicit)
+            {
+                StopTitleMarquee();
+            }
             if (zoom != null)
             {
                 zoom.Stop();
@@ -566,32 +630,42 @@ namespace ForgeTube.Ui
             }
         }
 
+        private bool TitleOverflows() =>
+            !string.IsNullOrEmpty(Item?.Title)
+            && Item.Title.Length > (int)((width - 24) / (Theme.BodySize * 0.56f));
+
+        private void StopTitleMarquee()
+        {
+            if (title == null || !titleMarqueeActive)
+            {
+                return;
+            }
+            titleMarqueeActive = false;
+            title.AutoScrollStopMode = AutoScrollStopMode.Immediate;
+            title.EnableAutoScroll = false;
+            title.Ellipsis = true;
+        }
+
         private void SyncTitleMarquee()
         {
             if (title == null)
             {
                 return;
             }
-            bool overflows = focused && !string.IsNullOrEmpty(Item?.Title)
-                && Item.Title.Length > (int)((width - 24) / (Theme.BodySize * 0.56f));
-            if (overflows == titleMarqueeActive)
+            if (focused && Shown && Filled && TitleOverflows())
             {
-                return;
-            }
-            titleMarqueeActive = overflows;
-            if (overflows)
-            {
-                title.Ellipsis = false;
-                title.AutoScrollSpeed = 55;
-                title.AutoScrollLoopCount = 0;
-                title.AutoScrollGap = 48;
-                title.AutoScrollLoopDelay = 0.8f;
-                title.EnableAutoScroll = true;
+                if (!titleMarqueeActive)
+                {
+                    ScheduleTitleMarquee(this);
+                }
             }
             else
             {
-                title.EnableAutoScroll = false;
-                title.Ellipsis = true;
+                if (pendingMarqueeCard == this)
+                {
+                    CancelPendingMarquee();
+                }
+                StopTitleMarquee();
             }
         }
 
