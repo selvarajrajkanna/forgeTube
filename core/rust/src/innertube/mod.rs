@@ -1119,7 +1119,6 @@ fn should_skip_json_key(key: &str, keep_ads: bool) -> bool {
         | "clickTrackingParams"
         | "loggingDirectives"
         | "serviceTrackingParams"
-        | "storyboards"
         | "microformat"
         | "playerAds"
         | "commandMetadata"
@@ -1127,7 +1126,7 @@ fn should_skip_json_key(key: &str, keep_ads: bool) -> bool {
         | "topbar"
         | "reelShelfRenderer"
         | "shortsLockupViewModel" => true,
-        "adPlacements" | "adSlots" | "adSlotRenderer" => !keep_ads,
+        "adPlacements" | "adSlots" | "adSlotRenderer" | "storyboards" => !keep_ads,
         _ => false,
     }
 }
@@ -1245,6 +1244,7 @@ mod tests {
             "trackingParams": "HUGE_TOKEN",
             "loggingDirectives": {"trackingParams": "x", "visibility": {}},
             "adPlacements": [{"adPlacementRenderer": {"x": 1}}],
+            "storyboards": {"playerStoryboardSpecRenderer": {"spec": "https://example/sb|48#27#10#5#2#1000#M$M#S"}},
             "videoDetails": {"title": "Keep Me"}
         }"#;
         let feed_val = parse_yt_json(raw, false).expect("parse feed");
@@ -1257,10 +1257,12 @@ mod tests {
         assert!(feed_val.get("trackingParams").is_none());
         assert!(feed_val.get("loggingDirectives").is_none());
         assert!(feed_val.get("adPlacements").is_none());
+        assert!(feed_val.get("storyboards").is_none());
         assert_eq!(feed_val["videoDetails"]["title"], "Keep Me");
 
         let player_val = parse_yt_json(raw, true).expect("parse player");
         assert!(player_val.get("adPlacements").is_some());
+        assert!(player_val.get("storyboards").is_some());
         assert!(player_val.get("trackingParams").is_none());
     }
 }
