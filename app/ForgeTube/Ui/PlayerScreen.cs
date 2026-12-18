@@ -356,7 +356,7 @@ namespace ForgeTube.Ui
                 return best;
             }
 
-            public (string url, int sheet, int col, int row, int sheetRows) Resolve(long posMs, long durationMs)
+            public (int sheet, int col, int row, int sheetRows) Resolve(long posMs, long durationMs)
             {
                 int frame;
                 if (IntervalMs > 0)
@@ -379,13 +379,18 @@ namespace ForgeTube.Ui
                 int col = inSheet % Cols;
                 int remaining = FrameCount - sheet * perSheet;
                 int sheetRows = Math.Max(1, Math.Min(Rows, (remaining + Cols - 1) / Cols));
+                return (sheet, col, row, sheetRows);
+            }
+
+            public string SheetUrl(int sheet)
+            {
                 string name = Name.Replace("$M", sheet.ToString());
                 string url = BaseUrl.Replace("$L", Level.ToString()).Replace("$N", name);
                 if (!string.IsNullOrEmpty(Sigh))
                 {
                     url += (url.IndexOf('?') >= 0 ? "&sigh=" : "?sigh=") + Sigh;
                 }
-                return (url, sheet, col, row, sheetRows);
+                return url;
             }
         }
 
@@ -798,20 +803,21 @@ namespace ForgeTube.Ui
                 return;
             }
             EnsureStoryboardUi();
-            var (url, sheet, col, row, sheetRows) = storyboard.Resolve(targetMs, stats.DurationMs);
+            var (sheet, col, row, sheetRows) = storyboard.Resolve(targetMs, stats.DurationMs);
             if (sheet != sbLoadedSheet)
             {
                 sbLoadedSheet = sheet;
                 sbLastCol = -1;
                 sbLastRow = -1;
                 sbImage.Size = new Size(SbW * storyboard.Cols, SbH * sheetRows);
-                sbImage.ResourceUrl = url;
+                sbImage.ResourceUrl = storyboard.SheetUrl(sheet);
             }
             if (col != sbLastCol || row != sbLastRow)
             {
                 sbLastCol = col;
                 sbLastRow = row;
-                sbImage.Position = new Position(-col * SbW, -row * SbH);
+                sbImage.PositionX = -col * SbW;
+                sbImage.PositionY = -row * SbH;
             }
             string timeText = Format(targetMs);
             if (sbLastTime != timeText)
@@ -835,7 +841,8 @@ namespace ForgeTube.Ui
                 x = Math.Max(HudTrackX, Math.Min(HudTrackX + HudTrackW - (SbW + 8), px - (SbW + 8) / 2f));
                 y = 996 - 56 - (SbH + 40) - 18;
             }
-            sbBox.Position = new Position(x, y);
+            sbBox.PositionX = x;
+            sbBox.PositionY = y;
             if (!sbShown)
             {
                 sbShown = true;
