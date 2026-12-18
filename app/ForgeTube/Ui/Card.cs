@@ -560,7 +560,6 @@ namespace ForgeTube.Ui
             if (Filled)
             {
                 title.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
-                if (focused) Widgets.Bold(title); else Widgets.Regular(title);
                 meta.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
                 channel.TextColor = focused ? Theme.CardTextFocused : Theme.TextDim;
                 SyncTitleMarquee();
