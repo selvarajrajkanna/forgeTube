@@ -293,7 +293,8 @@ namespace ForgeTube.Ui
         private ImageView sbImage;
         private TextLabel sbTime;
         private StoryboardSpec storyboard;
-        private int sbLoadedSheet = -1;
+        private int sbLoadedSheet = -1, sbLastCol = -1, sbLastRow = -1;
+        private string sbLastTime;
         private bool sbShown;
         private DateTime sbIdleAt;
         private Timer holdSeekTimer;
@@ -355,7 +356,7 @@ namespace ForgeTube.Ui
                 return best;
             }
 
-            public (string url, int sheet, int col, int row) Resolve(long posMs, long durationMs)
+            public (string url, int sheet, int col, int row, int sheetRows) Resolve(long posMs, long durationMs)
             {
                 int frame;
                 if (IntervalMs > 0)
@@ -376,13 +377,15 @@ namespace ForgeTube.Ui
                 int inSheet = frame % perSheet;
                 int row = inSheet / Cols;
                 int col = inSheet % Cols;
+                int remaining = FrameCount - sheet * perSheet;
+                int sheetRows = Math.Max(1, Math.Min(Rows, (remaining + Cols - 1) / Cols));
                 string name = Name.Replace("$M", sheet.ToString());
                 string url = BaseUrl.Replace("$L", Level.ToString()).Replace("$N", name);
                 if (!string.IsNullOrEmpty(Sigh))
                 {
                     url += (url.IndexOf('?') >= 0 ? "&sigh=" : "?sigh=") + Sigh;
                 }
-                return (url, sheet, col, row);
+                return (url, sheet, col, row, sheetRows);
             }
         }
 
@@ -795,15 +798,27 @@ namespace ForgeTube.Ui
                 return;
             }
             EnsureStoryboardUi();
-            var (url, sheet, col, row) = storyboard.Resolve(targetMs, stats.DurationMs);
+            var (url, sheet, col, row, sheetRows) = storyboard.Resolve(targetMs, stats.DurationMs);
             if (sheet != sbLoadedSheet)
             {
                 sbLoadedSheet = sheet;
-                sbImage.Size = new Size(SbW * storyboard.Cols, SbH * storyboard.Rows);
+                sbLastCol = -1;
+                sbLastRow = -1;
+                sbImage.Size = new Size(SbW * storyboard.Cols, SbH * sheetRows);
                 sbImage.ResourceUrl = url;
             }
-            sbImage.Position = new Position(-col * SbW, -row * SbH);
-            sbTime.Text = Format(targetMs);
+            if (col != sbLastCol || row != sbLastRow)
+            {
+                sbLastCol = col;
+                sbLastRow = row;
+                sbImage.Position = new Position(-col * SbW, -row * SbH);
+            }
+            string timeText = Format(targetMs);
+            if (sbLastTime != timeText)
+            {
+                sbLastTime = timeText;
+                sbTime.Text = timeText;
+            }
             float x;
             float y;
             if (chrome.Visibility)
@@ -811,7 +826,7 @@ namespace ForgeTube.Ui
                 double frac = Math.Max(0, Math.Min(1, (double)targetMs / stats.DurationMs));
                 float px = ProgressX + (float)(ProgressWidth * frac);
                 x = Math.Max(ProgressX, Math.Min(ProgressX + ProgressWidth - (SbW + 8), px - (SbW + 8) / 2f));
-                y = TrackY - (SbH + 40) - 24;
+                y = TrackY - (SbH + 40) - (chapterSeekMode ? 64 : 24);
             }
             else
             {
@@ -1139,6 +1154,9 @@ namespace ForgeTube.Ui
             info = playerHandle.TryUse(p => YouTube.Playback(p)) ?? new PlaybackInfo();
             storyboard = StoryboardSpec.Parse(info.StoryboardSpec);
             sbLoadedSheet = -1;
+            sbLastCol = -1;
+            sbLastRow = -1;
+            sbLastTime = null;
             ApplyHdrUiMode((info.Current != null && info.Current.Hdr) || info.ContainerHdr ||
                            info.ColorTransfer == 16 || info.ColorTransfer == 18);
             live = info.Live;
@@ -3100,6 +3118,7 @@ namespace ForgeTube.Ui
             chapterInfoPill.PositionX = pillX;
             chapterInfoPill.Show();
             chapterInfoPill.RaiseToTop();
+            UpdateStoryboardPreview(ch.StartMs);
         }
 
         // ---------------------------------------------------------------- chrome & focus
@@ -3168,6 +3187,10 @@ namespace ForgeTube.Ui
             {
                 t.SizeHeight = track.SizeHeight;
             }
+            if ((!onTimeline || !chapterSeekMode) && pendingSeekMs < 0)
+            {
+                HideStoryboardPreview();
+            }
             UpdateChrome(DateTime.Now);
         }
 
@@ -3175,6 +3198,10 @@ namespace ForgeTube.Ui
         {
             ExitChapterSeekMode();
             focus = Focus.Hidden;
+            if (pendingSeekMs < 0)
+            {
+                HideStoryboardPreview();
+            }
             chromeFade?.Stop();
             chrome.Opacity = 1f;
             chrome.Hide();
