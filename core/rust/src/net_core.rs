@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::{Builder, Runtime};
@@ -70,13 +70,13 @@ pub fn elapsed_us(t0: Instant) -> i64 {
     i64::try_from(t0.elapsed().as_micros()).unwrap_or(i64::MAX)
 }
 
-/// Process-wide lightweight 1-worker Tokio runtime with compact 512 KiB stacks and bounded blocking pool.
+/// Process-wide lightweight 2-worker Tokio runtime with compact 512 KiB stacks and bounded blocking pool.
 pub fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(4)
+            .worker_threads(2)
+            .max_blocking_threads(8)
             .thread_stack_size(512 * 1024)
             .thread_keep_alive(Duration::from_secs(5))
             .thread_name("omega-net")
@@ -141,7 +141,11 @@ const DNS_MAX_ENTRIES: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MEDIA_IO_TIMEOUT: Duration = Duration::from_secs(8);
+const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MEDIA_REUSE_HEADER_TIMEOUT: Duration = Duration::from_millis(2500);
+const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const MEDIA_IO_TIMEOUT: Duration = Duration::from_secs(6);
+const MEDIA_CONN_IDLE_TTL: Duration = Duration::from_secs(12);
 
 struct DnsEntry {
     key: String,
@@ -277,6 +281,10 @@ async fn connect_single(addr: SocketAddr, large_rcvbuf: bool) -> Result<TcpStrea
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
         .map_err(|e| format!("socket {addr}: {e}"))?;
     let _ = sock.set_tcp_nodelay(true);
+    let ka = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock.set_tcp_keepalive(&ka);
     let _ = sock.set_nonblocking(true);
     if large_rcvbuf {
         let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
@@ -664,29 +672,20 @@ pub struct StreamResponse {
 }
 
 // -----------------------------------------------------------------------------
-// Multiplexed HTTP/2 + Pooled HTTP/1.1 Connection Pool
+// Multiplexed HTTP/2 Connection Pool (for API / non-streaming traffic)
 // -----------------------------------------------------------------------------
 
 const H2_IDLE_TTL: Duration = Duration::from_secs(45);
 const H2_MAX_CONNS: usize = 8;
-const H1_IDLE_TTL: Duration = Duration::from_secs(10);
-const H1_MAX_IDLE: usize = 8;
 
 struct H2Entry {
     sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
     last_used: Instant,
 }
 
-struct H1Entry {
-    key: String,
-    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-    last_used: Instant,
-}
-
 #[derive(Default)]
 struct HttpPool {
     h2: HashMap<String, H2Entry>,
-    h1: Vec<H1Entry>,
 }
 
 fn http_pool() -> &'static Mutex<HttpPool> {
@@ -744,39 +743,10 @@ fn remove_h2(key: &str) {
     }
 }
 
-fn take_h1(key: &str) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
-    let mut pool = http_pool().lock().ok()?;
-    let now = Instant::now();
-    pool.h1.retain(|e| {
-        !e.sender.is_closed() && now.saturating_duration_since(e.last_used) < H1_IDLE_TTL
-    });
-    let idx = pool.h1.iter().position(|e| e.key == key)?;
-    Some(pool.h1.remove(idx).sender)
-}
-
-fn put_h1(key: String, sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>) {
-    if sender.is_closed() {
-        return;
-    }
-    if let Ok(mut pool) = http_pool().lock() {
-        let now = Instant::now();
-        pool.h1.retain(|e| {
-            !e.sender.is_closed() && now.saturating_duration_since(e.last_used) < H1_IDLE_TTL
-        });
-        if pool.h1.len() >= H1_MAX_IDLE {
-            pool.h1.remove(0);
-        }
-        pool.h1.push(H1Entry {
-            key,
-            sender,
-            last_used: now,
-        });
-    }
-}
-
 async fn connect_hyper(
     url: &ParsedUrl,
     large_rcvbuf: bool,
+    handshake_timeout: Duration,
     cancel: Option<&CancelHandle>,
 ) -> Result<
     (
@@ -794,7 +764,7 @@ async fn connect_hyper(
         let connector = TlsConnector::from(cfg);
         let t0 = Instant::now();
         let tls_stream = cancellable(cancel, async {
-            tokio::time::timeout(IO_TIMEOUT, connector.connect(server_name, tcp))
+            tokio::time::timeout(handshake_timeout, connector.connect(server_name, tcp))
                 .await
                 .map_err(|_| format!("tls handshake {}: timed out", url.host))?
                 .map_err(|e| format!("tls handshake {}: {e}", url.host))
@@ -817,17 +787,26 @@ async fn connect_hyper(
     if is_h2 {
         let mut builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         builder.timer(TokioTimer::new());
-        builder.adaptive_window(true);
-        builder.keep_alive_interval(Some(Duration::from_secs(10)));
-        builder.keep_alive_timeout(Duration::from_secs(5));
-        builder.keep_alive_while_idle(true);
         if large_rcvbuf || url.host.ends_with(".googlevideo.com") {
-            builder.initial_stream_window_size(2 * 1024 * 1024);
-            builder.initial_connection_window_size(8 * 1024 * 1024);
+            builder.keep_alive_interval(Some(Duration::from_secs(8)));
+            builder.keep_alive_timeout(Duration::from_secs(3));
+            builder.keep_alive_while_idle(true);
+            if large_rcvbuf {
+                builder.initial_stream_window_size(1024 * 1024);
+                builder.initial_connection_window_size(2 * 1024 * 1024);
+            } else {
+                builder.initial_stream_window_size(256 * 1024);
+                builder.initial_connection_window_size(512 * 1024);
+            }
+        } else {
+            builder.adaptive_window(true);
+            builder.keep_alive_interval(Some(Duration::from_secs(10)));
+            builder.keep_alive_timeout(Duration::from_secs(5));
+            builder.keep_alive_while_idle(true);
         }
         let (sender, conn) = cancellable(cancel, async {
             tokio::time::timeout(
-                IO_TIMEOUT,
+                handshake_timeout,
                 builder.handshake::<_, Full<Bytes>>(TokioIo::new(io)),
             )
             .await
@@ -842,7 +821,7 @@ async fn connect_hyper(
     } else {
         let (sender, conn) = cancellable(cancel, async {
             tokio::time::timeout(
-                IO_TIMEOUT,
+                handshake_timeout,
                 hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(io)),
             )
             .await
@@ -854,6 +833,134 @@ async fn connect_hyper(
             let _ = conn.await;
         });
         Ok((false, None, Some(sender)))
+    }
+}
+
+enum MediaSender {
+    H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+    H1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+}
+
+/// Dedicated per-reader connection owned by a single `RangeReader` or `LiveReader`.
+/// Keeps media streaming isolated from API traffic and other tracks so abandoning
+/// a mid-body stream on seek never poisons a shared HTTP/2 connection.
+pub struct MediaConn {
+    host_key: String,
+    sender: MediaSender,
+    last_activity: Instant,
+}
+
+impl MediaConn {
+    pub fn touch(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn is_closed(&self) -> bool {
+        match &self.sender {
+            MediaSender::H2(s) => s.is_closed(),
+            MediaSender::H1(s) => s.is_closed(),
+        }
+    }
+
+    fn is_h2(&self) -> bool {
+        matches!(self.sender, MediaSender::H2(_))
+    }
+
+    async fn send_on(
+        &mut self,
+        url: &ParsedUrl,
+        headers: &[(String, String)],
+        timeout: Duration,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<StreamResponse, String> {
+        let req = build_request("GET", url, headers, Bytes::new(), self.is_h2())?;
+        let resp = cancellable(cancel, async {
+            tokio::time::timeout(timeout, async {
+                match &mut self.sender {
+                    MediaSender::H2(s) => {
+                        s.ready().await.map_err(|_| "h2 closed".to_owned())?;
+                        s.send_request(req)
+                            .await
+                            .map_err(|e| format!("h2 send: {e}"))
+                    }
+                    MediaSender::H1(s) => {
+                        s.ready().await.map_err(|_| "h1 closed".to_owned())?;
+                        s.send_request(req)
+                            .await
+                            .map_err(|e| format!("h1 send: {e}"))
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "media response timeout".to_owned())?
+        })
+        .await?;
+        let (parts, incoming) = resp.into_parts();
+        Ok(StreamResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body: ResponseBody::Hyper {
+                incoming,
+                h2_key: None,
+                timeout: MEDIA_IO_TIMEOUT,
+            },
+        })
+    }
+
+    pub async fn send_get(
+        slot: &mut Option<Self>,
+        url: &ParsedUrl,
+        headers: &[(String, String)],
+        large_rcvbuf: bool,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<StreamResponse, String> {
+        let host_key = url.host_key();
+        let reusable = slot.as_ref().is_some_and(|c| {
+            c.host_key == host_key
+                && c.last_activity.elapsed() < MEDIA_CONN_IDLE_TTL
+                && !c.is_closed()
+        });
+        if reusable {
+            if let Some(conn) = slot.as_mut() {
+                match conn
+                    .send_on(url, headers, MEDIA_REUSE_HEADER_TIMEOUT, cancel)
+                    .await
+                {
+                    Ok(resp) => {
+                        conn.touch();
+                        return Ok(resp);
+                    }
+                    Err(e) if e == "aborted" => {
+                        *slot = None;
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        *slot = None;
+                    }
+                }
+            }
+        } else {
+            *slot = None;
+        }
+
+        let (is_h2, h2_opt, h1_opt) =
+            connect_hyper(url, large_rcvbuf, MEDIA_HANDSHAKE_TIMEOUT, cancel).await?;
+        let sender = if is_h2 {
+            MediaSender::H2(h2_opt.ok_or_else(|| "missing h2 sender".to_owned())?)
+        } else {
+            MediaSender::H1(h1_opt.ok_or_else(|| "missing h1 sender".to_owned())?)
+        };
+        let mut conn = Self {
+            host_key,
+            sender,
+            last_activity: Instant::now(),
+        };
+        let resp = conn
+            .send_on(url, headers, MEDIA_HEADER_TIMEOUT, cancel)
+            .await?;
+        conn.touch();
+        *slot = Some(conn);
+        Ok(resp)
     }
 }
 
@@ -924,42 +1031,8 @@ async fn send_h1_h2_with_timeout(
         }
     }
 
-    // Fast path: reuse warm HTTP/1.1 connection if idle < 10 s.
-    if let Some(mut sender) = take_h1(&key) {
-        let req = build_request(method, url, headers, body.clone(), false)?;
-        let res = cancellable(cancel, async {
-            tokio::time::timeout(timeout, async {
-                sender.ready().await.map_err(|_| "h1 closed".to_owned())?;
-                sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("h1 send: {e}"))
-            })
-            .await
-            .map_err(|_| "h1 response timeout".to_owned())?
-        })
-        .await;
-        match res {
-            Ok(resp) => {
-                put_h1(key, sender);
-                let (parts, incoming) = resp.into_parts();
-                return Ok(StreamResponse {
-                    status: parts.status,
-                    headers: parts.headers,
-                    body: ResponseBody::Hyper {
-                        incoming,
-                        h2_key: None,
-                        timeout,
-                    },
-                });
-            }
-            Err(e) if e == "aborted" => return Err(e),
-            Err(_) => {}
-        }
-    }
-
     // Fresh TCP (+ TLS) connection.
-    let (is_h2, h2_opt, h1_opt) = connect_hyper(url, large_rcvbuf, cancel).await?;
+    let (is_h2, h2_opt, h1_opt) = connect_hyper(url, large_rcvbuf, IO_TIMEOUT, cancel).await?;
     if is_h2 {
         let mut sender = h2_opt.ok_or_else(|| "missing h2 sender".to_owned())?;
         put_h2(key.clone(), sender.clone());
@@ -1009,7 +1082,6 @@ async fn send_h1_h2_with_timeout(
             .map_err(|_| "h1 response timeout".to_owned())?
         })
         .await?;
-        put_h1(key, sender);
         let (parts, incoming) = resp.into_parts();
         Ok(StreamResponse {
             status: parts.status,

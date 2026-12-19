@@ -114,6 +114,7 @@ public:
 
     size_t read(void* dst, size_t n) override;
     void seek_to(uint64_t offset);
+    void set_base_url(const std::string& base_url);
     uint64_t position() const override;
     int64_t total_size() const override;
     const std::string& url() const override;

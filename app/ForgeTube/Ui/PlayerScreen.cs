@@ -417,6 +417,9 @@ namespace ForgeTube.Ui
         private long seekingTargetMs = -1;
         private DateTime seekingUntil;
         private int seekingInFlight;
+        private readonly object seekLock = new();
+        private long queuedSeekMs = -1;
+        private bool seekWorkerActive;
         private DateTime seekStartAt;
         private int seekDirection;
         private DateTime lastSysSampleAt;
@@ -1737,6 +1740,7 @@ namespace ForgeTube.Ui
                         focus == Focus.UpNext ||
                         pendingSeekMs >= 0 ||
                         seekingTargetMs >= 0 ||
+                        stats.Seeking != 0 ||
                         System.Threading.Volatile.Read(ref seekingInFlight) > 0;
             if (busy)
             {
@@ -1868,6 +1872,10 @@ namespace ForgeTube.Ui
                 return;
             }
             closing = true;
+            lock (seekLock)
+            {
+                queuedSeekMs = -1;
+            }
             runtimeStatsTag = null;
             System.Threading.Volatile.Write(ref closingFlag, 1);
             System.Threading.Interlocked.Increment(ref startGen);
@@ -2033,6 +2041,10 @@ namespace ForgeTube.Ui
             ended = false;
             pendingSeekMs = -1;
             seekingTargetMs = -1;
+            lock (seekLock)
+            {
+                queuedSeekMs = -1;
+            }
             ExitChapterSeekMode();
             ClearMarks();
             ClearChapterMarks();
@@ -2063,16 +2075,24 @@ namespace ForgeTube.Ui
                     ShowError(pe);
                     return;
                 }
-                if (seekingTargetMs >= 0 && (Math.Abs(stats.PositionMs - seekingTargetMs) < 3000 || now > seekingUntil))
+                bool seekBusy = System.Threading.Volatile.Read(ref seekingInFlight) > 0 || stats.Seeking != 0;
+                if (seekingTargetMs >= 0 && !seekBusy && (Math.Abs(stats.PositionMs - seekingTargetMs) < 3000 || now > seekingUntil))
                 {
                     seekingTargetMs = -1;
                 }
                 long videoAheadMs = Math.Max(0, stats.VideoSubmittedMs - stats.PositionMs) + stats.VideoQueuedMs;
                 long audioAheadMs = Math.Max(0, stats.AudioSubmittedMs - stats.PositionMs) + stats.AudioQueuedMs;
-                bool starved = stats.State != 3 || videoAheadMs < 1000 || audioAheadMs < 1000;
-                if (System.Threading.Volatile.Read(ref seekingInFlight) > 0 || (seekingTargetMs >= 0 && starved))
+                bool starved = (stats.State != 3 && stats.State != 4) || videoAheadMs < 1000 || audioAheadMs < 1000;
+                if (seekBusy || (seekingTargetMs >= 0 && starved))
                 {
-                    ShowLoading("", opaque: false);
+                    if (stats.Reconnecting != 0 && now > seekingUntil)
+                    {
+                        ShowLoading(T("Reconnecting…"), opaque: false);
+                    }
+                    else
+                    {
+                        ShowLoading("", opaque: false);
+                    }
                 }
                 else if (stats.Reconnecting != 0 && starved)
                 {
@@ -4236,26 +4256,64 @@ namespace ForgeTube.Ui
                 return;
             }
             seekingTargetMs = target;
-            seekingUntil = DateTime.Now.AddMilliseconds(1500);
+            seekingUntil = DateTime.Now.AddMilliseconds(2500);
             noSkipUntil = DateTime.Now.AddSeconds(1.5);
             UpdateChrome(DateTime.Now);
             PlayerHandle h = playerHandle;
-            if (h != null && h.IsAlive)
+            if (h == null || !h.IsAlive)
             {
-                System.Threading.Interlocked.Increment(ref seekingInFlight);
-                ShowLoading("", opaque: false);
-                Task.Run(() =>
-                {
-                    try
-                    {
-                        h.TryUse(p => NativeCore.PlayerSeek(p, target));
-                    }
-                    finally
-                    {
-                        System.Threading.Interlocked.Decrement(ref seekingInFlight);
-                    }
-                });
+                return;
             }
+            ShowLoading("", opaque: false);
+            bool startWorker = false;
+            lock (seekLock)
+            {
+                queuedSeekMs = target;
+                if (!seekWorkerActive)
+                {
+                    seekWorkerActive = true;
+                    startWorker = true;
+                    System.Threading.Interlocked.Increment(ref seekingInFlight);
+                }
+            }
+            if (!startWorker)
+            {
+                return;
+            }
+            Task.Run(() =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        long next;
+                        lock (seekLock)
+                        {
+                            next = queuedSeekMs;
+                            queuedSeekMs = -1;
+                            if (next < 0)
+                            {
+                                seekWorkerActive = false;
+                                break;
+                            }
+                        }
+                        if (closing || !h.IsAlive)
+                        {
+                            break;
+                        }
+                        h.TryUse(p => NativeCore.PlayerSeek(p, next));
+                    }
+                }
+                finally
+                {
+                    lock (seekLock)
+                    {
+                        seekWorkerActive = false;
+                        queuedSeekMs = -1;
+                    }
+                    System.Threading.Interlocked.Decrement(ref seekingInFlight);
+                }
+            });
         }
 
         private void Toast(string text)

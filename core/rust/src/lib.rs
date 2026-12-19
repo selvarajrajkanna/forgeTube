@@ -568,6 +568,23 @@ pub unsafe extern "C" fn omega_rust_range_seek_to(reader: *mut RangeReader, offs
 }
 
 /// # Safety
+/// `reader` must be valid; `url` must point to `url_len` valid UTF-8 bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_range_set_base_url(
+    reader: *mut RangeReader,
+    url: *const c_char,
+    url_len: usize,
+) {
+    if reader.is_null() || url.is_null() || url_len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `url` points to `url_len` readable bytes.
+    let u = unsafe { str_from_raw(url, url_len) };
+    // SAFETY: Exclusive reader access on owning thread.
+    unsafe { (*reader).set_base_url(u) };
+}
+
+/// # Safety
 /// `reader` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn omega_rust_range_position(reader: *const RangeReader) -> u64 {

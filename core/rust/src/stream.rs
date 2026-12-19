@@ -7,8 +7,8 @@ use http::StatusCode;
 
 use crate::http_parse;
 use crate::net_core::{
-    CancelHandle, ParsedUrl, ResponseBody, elapsed_us, log_msg, prof_count, prof_us, runtime,
-    send_media_get,
+    CancelHandle, MediaConn, ParsedUrl, ResponseBody, elapsed_us, log_msg, prof_count, prof_us,
+    runtime,
 };
 
 #[derive(Default)]
@@ -231,6 +231,7 @@ pub struct RangeReader {
     large_rcvbuf: bool,
     cancel: CancelHandle,
     hooks: StreamHooks,
+    conn: Option<MediaConn>,
     active: Option<ActiveStream>,
     pos: u64,
     total: i64,
@@ -272,6 +273,7 @@ impl RangeReader {
             large_rcvbuf,
             cancel: CancelHandle::new(),
             hooks: StreamHooks::default(),
+            conn: None,
             active: None,
             pos: start,
             total: -1,
@@ -292,6 +294,12 @@ impl RangeReader {
 
     pub fn set_hooks(&mut self, hooks: StreamHooks) {
         self.hooks = hooks;
+    }
+
+    pub fn set_base_url(&mut self, base_url: String) {
+        if !base_url.is_empty() {
+            self.base_url = base_url;
+        }
     }
 
     pub fn abort_handle(&self) -> CancelHandle {
@@ -326,8 +334,11 @@ impl RangeReader {
     }
 
     fn attach_body(&mut self, body: ResponseBody, cl: Option<u64>, req_chunk: u64) -> bool {
+        // Keep the first chunk streaming (chunks_opened == 0) so startup and seek deliver
+        // byte 0 to the demuxer immediately without waiting for all 256 KiB of audio.
         if !self.sequential
             && !self.large_rcvbuf
+            && self.chunks_opened > 0
             && req_chunk <= EAGER_DRAIN_MAX_BYTES
             && let Some(cl_u64) = cl
             && cl_u64 <= EAGER_DRAIN_MAX_BYTES
@@ -336,12 +347,17 @@ impl RangeReader {
             match drain_small_body(body, cl_usize, &self.cancel) {
                 Ok(buf) => {
                     if buf.is_empty() {
+                        self.conn = None;
                         "empty range response".clone_into(&mut self.error);
                         return false;
+                    }
+                    if let Some(c) = &mut self.conn {
+                        c.touch();
                     }
                     self.active = Some(ActiveStream::from_buffered(buf));
                 }
                 Err((partial, e)) => {
+                    self.conn = None;
                     if partial.is_empty() || e == "aborted" || self.cancel.is_aborted() {
                         self.error = format!("range body ended early: {e}");
                         return false;
@@ -355,6 +371,7 @@ impl RangeReader {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     fn open_next_inner(&mut self) -> bool {
         self.chunk_bytes_read = 0;
         if self.total >= 0 && self.pos >= self.total.cast_unsigned() {
@@ -364,8 +381,6 @@ impl RangeReader {
         let mut req_chunk = self.chunk_size;
         if self.chunks_opened == 0 && self.first_chunk_size > 0 && self.failures == 0 {
             req_chunk = self.first_chunk_size;
-        } else if self.chunks_opened >= 2 && self.failures == 0 && self.chunk_size >= 1024 * 1024 {
-            req_chunk = (self.chunk_size.saturating_mul(2)).min(8 * 1024 * 1024);
         }
         if req_chunk == 0 {
             req_chunk = 1;
@@ -393,17 +408,16 @@ impl RangeReader {
             let Some(parsed) = self.parsed_url.as_ref() else {
                 return false;
             };
-            // Prefer HTTP/2 over TCP for media streaming: kernel TCP GRO/segmentation + 16 KiB
-            // TLS records use far less Cortex-A72 CPU/heat on 4K/60 than user-space QUIC/H3.
-            let resp = match runtime().block_on(send_media_get(
+            let resp = match runtime().block_on(MediaConn::send_get(
+                &mut self.conn,
                 parsed,
                 &self.req_headers,
                 self.large_rcvbuf,
-                false,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,
                 Err(e) => {
+                    self.conn = None;
                     self.error = e;
                     return false;
                 }
@@ -411,6 +425,7 @@ impl RangeReader {
             let status = resp.status;
             self.last_status = i32::from(status.as_u16());
             if is_redirect(status) {
+                self.conn = None;
                 let loc = resp
                     .headers
                     .get(http::header::LOCATION)
@@ -446,17 +461,20 @@ impl RangeReader {
                 }
             } else if status == StatusCode::OK {
                 if self.pos != 0 {
+                    self.conn = None;
                     self.error = format!("server ignored Range at offset {}", self.pos);
                     return false;
                 }
                 self.sequential = true;
                 self.total = cl.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
             } else {
+                self.conn = None;
                 self.error = format!("http {}", self.last_status);
                 return false;
             }
 
             if !self.attach_body(resp.body, cl, req_chunk) {
+                self.conn = None;
                 return false;
             }
             self.chunks_opened += 1;
@@ -510,12 +528,15 @@ impl RangeReader {
             return false;
         }
 
-        // Always signal recovery so the UI can show "Reconnecting…" if the playback buffer
-        // actually starves (PlayerScreen already suppresses the spinner while >= 1 s is buffered).
-        // Retry the first non-refusal hiccup immediately (0 ms wait) over HTTP/2.
+        // Silently retry the first non-refusal hiccup immediately (0 ms wait) on a fresh socket
+        // unless it was already a slow timeout/connect/DNS failure, so seeks never flash Reconnecting.
+        let slow_or_net_err = self.error.contains("timeout")
+            || self.error.contains("timed out")
+            || self.error.starts_with("connect ")
+            || self.error.starts_with("dns ");
         let fast_first_retry = !refusal && self.failures == 1;
-        self.hooks.notify_recovering(true);
-        if !fast_first_retry {
+        if !fast_first_retry || slow_or_net_err {
+            self.hooks.notify_recovering(true);
             log_msg(&format!(
                 "range: {} at byte {} (http {}), retry {}",
                 self.error, self.pos, self.last_status, self.failures
@@ -523,6 +544,7 @@ impl RangeReader {
         }
 
         self.active = None;
+        self.conn = None;
         let mut got_new_url = false;
         let startup_wait_url = refusal && use_budget && self.pos == 0;
         let refresh_after_ms = if self.hooks.startup_no_refresh_ms > 0 {
@@ -627,6 +649,7 @@ impl RangeReader {
             if self.cancel.is_aborted() || self.hooks.is_aborted() {
                 "aborted".clone_into(&mut self.error);
                 self.active = None;
+                self.conn = None;
                 break;
             }
             if self.active.is_none() && !self.open_next() {
@@ -645,7 +668,12 @@ impl RangeReader {
                     self.active = None;
                     if self.sequential {
                         self.eof = true;
-                    } else if !clean_done {
+                    } else if clean_done {
+                        if let Some(c) = &mut self.conn {
+                            c.touch();
+                        }
+                    } else {
+                        self.conn = None;
                         "range body ended early".clone_into(&mut self.error);
                         if !self.recover() {
                             break;
@@ -667,6 +695,7 @@ impl RangeReader {
                 }
                 Err(e) => {
                     self.active = None;
+                    self.conn = None;
                     if self.sequential {
                         self.error = format!("range body ended early: {e}");
                         self.eof = true;
@@ -721,7 +750,11 @@ impl RangeReader {
                 return;
             }
         }
+        let had_unfinished = self.active.as_ref().is_some_and(|s| !s.is_done());
         self.active = None;
+        if had_unfinished {
+            self.conn = None;
+        }
         self.pos = offset;
     }
 }
@@ -735,6 +768,7 @@ pub struct LiveReader {
     headers: Vec<(String, String)>,
     cancel: CancelHandle,
     hooks: StreamHooks,
+    conn: Option<MediaConn>,
     active: Option<ActiveStream>,
     seq: i64,
     segment_pos: u64,
@@ -752,8 +786,14 @@ impl LiveReader {
         req_headers.push(("Range".to_owned(), "bytes=0-0".to_owned()));
         for redirects in 0..=5 {
             let parsed = ParsedUrl::parse(&cur_url)?;
-            let resp =
-                runtime().block_on(send_media_get(&parsed, &req_headers, true, false, None))?;
+            let mut tmp_conn = None;
+            let resp = runtime().block_on(MediaConn::send_get(
+                &mut tmp_conn,
+                &parsed,
+                &req_headers,
+                true,
+                None,
+            ))?;
             let status = resp.status;
             if is_redirect(status) {
                 let loc = resp
@@ -802,6 +842,7 @@ impl LiveReader {
             headers,
             cancel: CancelHandle::new(),
             hooks: StreamHooks::default(),
+            conn: None,
             active: None,
             seq: first_sequence,
             segment_pos: 0,
@@ -854,15 +895,16 @@ impl LiveReader {
                     return false;
                 }
             };
-            let resp = match runtime().block_on(send_media_get(
+            let resp = match runtime().block_on(MediaConn::send_get(
+                &mut self.conn,
                 &parsed,
                 &req_headers,
                 true,
-                false,
                 Some(&self.cancel),
             )) {
                 Ok(r) => r,
                 Err(e) => {
+                    self.conn = None;
                     self.error = e;
                     return false;
                 }
@@ -870,6 +912,7 @@ impl LiveReader {
             let status = resp.status;
             self.last_status = i32::from(status.as_u16());
             if is_redirect(status) {
+                self.conn = None;
                 let loc = resp
                     .headers
                     .get(http::header::LOCATION)
@@ -896,6 +939,7 @@ impl LiveReader {
                 self.active = Some(ActiveStream::new(resp.body, cl));
                 return true;
             }
+            self.conn = None;
             self.error = format!("segment {}: http {}", self.seq, self.last_status);
             return false;
         }
@@ -917,6 +961,7 @@ impl LiveReader {
             log_msg(&format!("live: {}, retry {}", self.error, self.failures));
         }
         self.active = None;
+        self.conn = None;
         if (self.last_status == 403 || self.last_status == 410)
             && let Some(ref refresh_fn) = self.hooks.refresh_url
         {
@@ -953,6 +998,7 @@ impl LiveReader {
             if self.cancel.is_aborted() || self.hooks.is_aborted() {
                 "aborted".clone_into(&mut self.error);
                 self.active = None;
+                self.conn = None;
                 break;
             }
             if self.active.is_none() && !self.open_segment() {
@@ -977,9 +1023,13 @@ impl LiveReader {
                     let clean = self.active.as_ref().is_some_and(ActiveStream::is_done);
                     self.active = None;
                     if clean {
+                        if let Some(c) = &mut self.conn {
+                            c.touch();
+                        }
                         self.seq += 1;
                         self.segment_pos = 0;
                     } else {
+                        self.conn = None;
                         "segment body ended early".clone_into(&mut self.error);
                         self.last_status = 0;
                         if !self.retry(40) {
@@ -1000,6 +1050,7 @@ impl LiveReader {
                 }
                 Err(e) => {
                     self.active = None;
+                    self.conn = None;
                     self.error = format!("segment body ended early: {e}");
                     self.last_status = 0;
                     if !self.retry(40) {
@@ -1035,5 +1086,326 @@ mod tests {
         assert_eq!(s.remaining_bytes(), Some(0));
         assert!(s.is_done());
         assert_eq!(s.read_some(&mut tail, &cancel), Ok(0));
+    }
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type ByteRange = (u64, Option<u64>);
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<(String, Option<ByteRange>)> {
+        let mut buf = [0u8; 4096];
+        let mut len = 0;
+        loop {
+            let n = stream.read(&mut buf[len..]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            len += n;
+            if let Some(pos) = buf[..len].windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let mut lines = head.lines();
+                let path = lines.next()?.split_whitespace().nth(1)?.to_owned();
+                let mut range = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                    {
+                        let (s, e) = spec.split_once('-')?;
+                        let start = s.parse::<u64>().ok()?;
+                        let end = if e.is_empty() {
+                            None
+                        } else {
+                            Some(e.parse::<u64>().ok()?)
+                        };
+                        range = Some((start, end));
+                    }
+                }
+                return Some((path, range));
+            }
+            if len == buf.len() {
+                return None;
+            }
+        }
+    }
+
+    fn write_partial_response(
+        stream: &mut TcpStream,
+        payload: &[u8],
+        start: u64,
+        end: u64,
+        send_len: usize,
+        keep_alive: bool,
+    ) {
+        let total = payload.len();
+        let full_len = usize::try_from(end - start + 1).expect("range fits usize");
+        let start_idx = usize::try_from(start).expect("start fits usize");
+        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+        let header = format!(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Length: {full_len}\r\n\
+             Content-Range: bytes {start}-{end}/{total}\r\n\
+             Connection: {conn_hdr}\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&payload[start_idx..start_idx + send_len]);
+        let _ = stream.flush();
+    }
+
+    fn test_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from((i * 31 + 17) % 251).expect("byte"))
+            .collect()
+    }
+
+    #[test]
+    fn range_reader_reuses_media_conn_across_chunks() {
+        let data = test_payload(3000);
+        let data_srv = data.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            while let Some((_path, Some((start, end_opt)))) = read_http_request(&mut stream) {
+                let end = end_opt
+                    .unwrap_or((data_srv.len() - 1) as u64)
+                    .min((data_srv.len() - 1) as u64);
+                let send_len = usize::try_from(end - start + 1).expect("len");
+                write_partial_response(&mut stream, &data_srv, start, end, send_len, true);
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/media"), Vec::new(), 1000, 0, true, 0);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 700];
+        loop {
+            let n = reader.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        drop(reader);
+        srv.join().expect("server thread");
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn range_reader_recovers_mid_body_silently_on_first_reset() {
+        let data = test_payload(2048);
+        let data_srv = data.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let srv = std::thread::spawn(move || {
+            // First connection: truncate halfway through the body and close.
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+            let (_, range1) = read_http_request(&mut s1).expect("req 1");
+            let (start1, end1_opt) = range1.expect("range 1");
+            let end1 = end1_opt
+                .unwrap_or((data_srv.len() - 1) as u64)
+                .min((data_srv.len() - 1) as u64);
+            write_partial_response(&mut s1, &data_srv, start1, end1, 512, false);
+            drop(s1);
+
+            // Second connection: serve the remainder cleanly.
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+            while let Some((_, Some((start, end_opt)))) = read_http_request(&mut s2) {
+                let end = end_opt
+                    .unwrap_or((data_srv.len() - 1) as u64)
+                    .min((data_srv.len() - 1) as u64);
+                let send_len = usize::try_from(end - start + 1).expect("len");
+                write_partial_response(&mut s2, &data_srv, start, end, send_len, true);
+            }
+        });
+
+        let reconnecting_events = Arc::new(AtomicUsize::new(0));
+        let reconnecting_cb = Arc::clone(&reconnecting_events);
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/media"), Vec::new(), 1024, 0, true, 0);
+        reader.set_hooks(StreamHooks {
+            on_recovering: Some(Box::new(move |on| {
+                if on {
+                    reconnecting_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..StreamHooks::default()
+        });
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = reader.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        drop(reader);
+        srv.join().expect("server thread");
+
+        assert_eq!(out, data);
+        assert_eq!(reconnecting_events.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn range_reader_abort_cancels_hanging_header_fast() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = read_http_request(&mut s);
+            while !done_srv.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/hang"), Vec::new(), 1024, 0, true, 0);
+        let cancel = reader.abort_handle();
+        let t0 = Instant::now();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel.abort();
+        });
+
+        let mut buf = [0u8; 256];
+        let got = reader.read(&mut buf);
+        let elapsed = t0.elapsed();
+        done.store(true, Ordering::SeqCst);
+        aborter.join().expect("aborter");
+        srv.join().expect("server thread");
+
+        assert_eq!(got, 0);
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn range_reader_seek_drops_unfinished_connection_and_reads_new_offset() {
+        let data = test_payload(4096);
+        let data_srv = data.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = std::thread::spawn(move || {
+            // Connection 1: send partial header+data, leave rest unread until client drops socket.
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+            let (_, r1) = read_http_request(&mut s1).expect("req 1");
+            let (start1, end1_opt) = r1.expect("range 1");
+            let end1 = end1_opt
+                .unwrap_or((data_srv.len() - 1) as u64)
+                .min((data_srv.len() - 1) as u64);
+            write_partial_response(&mut s1, &data_srv, start1, end1, 512, true);
+            drop(s1);
+
+            // Connection 2: serve the seek target cleanly.
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+            while let Some((_, Some((start, end_opt)))) = read_http_request(&mut s2) {
+                let end = end_opt
+                    .unwrap_or((data_srv.len() - 1) as u64)
+                    .min((data_srv.len() - 1) as u64);
+                let send_len = usize::try_from(end - start + 1).expect("len");
+                write_partial_response(&mut s2, &data_srv, start, end, send_len, true);
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/media"), Vec::new(), 2048, 0, true, 0);
+        let mut first = [0u8; 64];
+        assert_eq!(reader.read(&mut first), 64);
+        assert_eq!(&first[..], &data[..64]);
+
+        // Abandon mid-body (> 256 KiB rule bypassed by seeking backwards or past unfinished chunk).
+        // Jump > 2048 bytes ahead so in-place skip cannot satisfy it.
+        reader.seek_to(3000);
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = reader.read(&mut buf);
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+        }
+        drop(reader);
+        srv.join().expect("server thread");
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(tail, &data[3000..]);
+    }
+
+    #[test]
+    fn range_reader_set_base_url_falls_back_after_edge_failures() {
+        let data = test_payload(512);
+        let data_srv = data.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let saw_edge = Arc::new(AtomicUsize::new(0));
+        let saw_base = Arc::new(AtomicUsize::new(0));
+        let saw_edge_srv = Arc::clone(&saw_edge);
+        let saw_base_srv = Arc::clone(&saw_base);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().expect("accept");
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let Some((path, range_opt)) = read_http_request(&mut s) else {
+                    continue;
+                };
+                if path == "/edge" {
+                    saw_edge_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = s.flush();
+                } else if path == "/base" {
+                    saw_base_srv.fetch_add(1, Ordering::SeqCst);
+                    let (start, end_opt) = range_opt.expect("range");
+                    let end = end_opt
+                        .unwrap_or((data_srv.len() - 1) as u64)
+                        .min((data_srv.len() - 1) as u64);
+                    let send_len = usize::try_from(end - start + 1).expect("len");
+                    write_partial_response(&mut s, &data_srv, start, end, send_len, false);
+                    break;
+                }
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/edge"), Vec::new(), 512, 0, true, 0);
+        reader.set_base_url(format!("http://{addr}/base"));
+
+        let mut out = vec![0u8; data.len()];
+        let n = reader.read(&mut out);
+        drop(reader);
+        srv.join().expect("server thread");
+
+        assert_eq!(n, data.len());
+        assert_eq!(out, data);
+        assert!(saw_edge.load(Ordering::SeqCst) >= 2);
+        assert_eq!(saw_base.load(Ordering::SeqCst), 1);
     }
 }

@@ -67,6 +67,7 @@ struct PlayerStats {
     int32_t dsp_bits;            // 32/24/16 PCM output, or 0 for TV HW passthrough
     int32_t dsp_hf;              // 0 off/bypass, 1 16 kHz->20 kHz, 2 12 kHz SWB->20 kHz
     uint32_t video_bitrate_kbps; // rolling 1-second encoded video bitrate (kb/s)
+    int32_t seeking;             // 1 while a seek is pending completion
 };
 
 // Plays one DASH video track + one audio track (fragmented MP4 or WebM over HTTP) with ESPlayer.
@@ -94,6 +95,7 @@ private:
     struct alignas(64) Track {
         esp::StreamType type;
         std::string url;
+        std::string base_url;
         net::Headers stream_headers;
         Clock::time_point last_refresh{};
         media::TrackInfo info;
@@ -115,6 +117,7 @@ private:
         std::atomic<int64_t> submitted_ms{0};
         std::mutex source_mu;
         net::StreamSource* active_source = nullptr;  // owned by demux_loop; guarded by source_mu
+        std::shared_ptr<net::CancelToken> refresh_cancel;  // guarded by source_mu
         std::thread demux_thread, feed_thread;
     };
 

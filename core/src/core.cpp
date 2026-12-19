@@ -846,6 +846,7 @@ void omega_player_get_stats(omega_player* p, omega_player_stats* out) {
     out->dsp_bits = s.dsp_bits;
     out->dsp_hf = s.dsp_hf;
     out->video_bitrate_kbps = s.video_bitrate_kbps;
+    out->seeking = s.seeking;
 }
 
 void omega_player_stop(omega_player* p) {

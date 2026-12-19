@@ -215,6 +215,12 @@ size_t RangeReader::read(void* dst, size_t n) {
 
 void RangeReader::seek_to(uint64_t offset) { omega_rust_range_seek_to(reader_, offset); }
 
+void RangeReader::set_base_url(const std::string& base_url) {
+    if (!base_url.empty()) {
+        omega_rust_range_set_base_url(reader_, base_url.data(), base_url.size());
+    }
+}
+
 // -----------------------------------------------------------------------------
 // LiveReader
 // -----------------------------------------------------------------------------

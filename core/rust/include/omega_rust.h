@@ -166,6 +166,7 @@ OmegaRustCancel* omega_rust_range_cancel(const OmegaRustRangeReader* reader);
 void omega_rust_range_set_hooks(OmegaRustRangeReader* reader, const OmegaRustStreamHooks* hooks);
 size_t omega_rust_range_read(OmegaRustRangeReader* reader, uint8_t* dst, size_t n);
 void omega_rust_range_seek_to(OmegaRustRangeReader* reader, uint64_t offset);
+void omega_rust_range_set_base_url(OmegaRustRangeReader* reader, const char* url, size_t url_len);
 uint64_t omega_rust_range_position(const OmegaRustRangeReader* reader);
 int64_t omega_rust_range_total_size(const OmegaRustRangeReader* reader);
 const char* omega_rust_range_url(const OmegaRustRangeReader* reader, size_t* out_len);

@@ -53,6 +53,7 @@ typedef struct {
     int32_t dsp_bits;        // active PCM DSP depth (32/24/16), or 0 for TV HW passthrough
     int32_t dsp_hf;          // HF band extension: 0 off/bypass, 1 16kHz->20kHz, 2 12kHz SWB->20kHz
     uint32_t video_bitrate_kbps; // rolling 1-second encoded video bitrate (kb/s)
+    int32_t seeking;             // 1 while a seek is pending completion
 } omega_player_stats;
 
 // Resolves a YouTube video id (InnerTube), picks the best video <= max_height + AAC, and starts playing.
