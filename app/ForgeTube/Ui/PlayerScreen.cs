@@ -293,6 +293,8 @@ namespace ForgeTube.Ui
         private ImageView sbImage;
         private TextLabel sbTime;
         private readonly RelativeVector4 sbCell = new RelativeVector4(0f, 0f, 1f, 1f);
+        private ImageView[] sbPrefetch;
+        private readonly int[] sbPrefetchSheet = { -1, -1 };
         private StoryboardSpec storyboard;
         private int sbLoadedSheet = -1, sbLastCol = -1, sbLastRow = -1;
         private string sbLastTime;
@@ -357,6 +359,15 @@ namespace ForgeTube.Ui
                 return best;
             }
 
+            public int SheetCount => Math.Max(1, (FrameCount + (Cols * Rows) - 1) / (Cols * Rows));
+
+            public int RowsForSheet(int sheet)
+            {
+                int perSheet = Cols * Rows;
+                int remaining = FrameCount - sheet * perSheet;
+                return Math.Max(1, Math.Min(Rows, (remaining + Cols - 1) / Cols));
+            }
+
             public (int sheet, int col, int row, int sheetRows) Resolve(long posMs, long durationMs)
             {
                 int frame;
@@ -378,9 +389,7 @@ namespace ForgeTube.Ui
                 int inSheet = frame % perSheet;
                 int row = inSheet / Cols;
                 int col = inSheet % Cols;
-                int remaining = FrameCount - sheet * perSheet;
-                int sheetRows = Math.Max(1, Math.Min(Rows, (remaining + Cols - 1) / Cols));
-                return (sheet, col, row, sheetRows);
+                return (sheet, col, row, RowsForSheet(sheet));
             }
 
             public string SheetUrl(int sheet)
@@ -800,6 +809,95 @@ namespace ForgeTube.Ui
             sbTime.Position = new Position(4, SbH + 8);
             sbBox.Add(sbTime);
             Root.Add(sbBox);
+            // Tiny invisible cache-warming ImageViews to prefetch adjacent storyboard sheets (sheet +/- 1)
+            // without visible overdraw. Cleared on new video load and 10 s idle timeout.
+            sbPrefetch = new ImageView[2];
+            for (int i = 0; i < sbPrefetch.Length; i++)
+            {
+                var iv = new ImageView { Size = new Size(1, 1), Position = new Position(-10, -10), Opacity = 0f };
+                Root.Add(iv);
+                sbPrefetch[i] = iv;
+            }
+        }
+
+        private void PrefetchStoryboardSheets(int currentSheet)
+        {
+            if (storyboard == null || sbPrefetch == null)
+            {
+                return;
+            }
+            int sheetCount = storyboard.SheetCount;
+            int prev = currentSheet - 1 >= 0 ? currentSheet - 1 : -1;
+            int next = currentSheet + 1 < sheetCount ? currentSheet + 1 : -1;
+            int[] targets = { prev, next };
+            bool[] slotKeep = new bool[2];
+            bool[] targetDone = new bool[2];
+            for (int t = 0; t < targets.Length; t++)
+            {
+                if (targets[t] < 0)
+                {
+                    targetDone[t] = true;
+                    continue;
+                }
+                for (int s = 0; s < sbPrefetchSheet.Length; s++)
+                {
+                    if (sbPrefetchSheet[s] == targets[t])
+                    {
+                        slotKeep[s] = true;
+                        targetDone[t] = true;
+                        break;
+                    }
+                }
+            }
+            for (int t = 0; t < targets.Length; t++)
+            {
+                if (targetDone[t])
+                {
+                    continue;
+                }
+                int target = targets[t];
+                for (int s = 0; s < sbPrefetchSheet.Length; s++)
+                {
+                    if (!slotKeep[s])
+                    {
+                        slotKeep[s] = true;
+                        sbPrefetchSheet[s] = target;
+                        int rows = storyboard.RowsForSheet(target);
+                        UiShaders.LoadSpriteSheet(sbPrefetch[s], storyboard.SheetUrl(target), SbW * storyboard.Cols, SbH * rows);
+                        break;
+                    }
+                }
+            }
+            for (int s = 0; s < sbPrefetchSheet.Length; s++)
+            {
+                if (!slotKeep[s] && sbPrefetchSheet[s] != -1)
+                {
+                    sbPrefetchSheet[s] = -1;
+                    sbPrefetch[s].ResourceUrl = "";
+                }
+            }
+        }
+
+        private void ClearStoryboardCache()
+        {
+            sbLoadedSheet = -1;
+            sbLastCol = -1;
+            sbLastRow = -1;
+            if (sbImage != null)
+            {
+                sbImage.ResourceUrl = "";
+            }
+            if (sbPrefetch != null)
+            {
+                for (int i = 0; i < sbPrefetch.Length; i++)
+                {
+                    sbPrefetchSheet[i] = -1;
+                    if (sbPrefetch[i] != null)
+                    {
+                        sbPrefetch[i].ResourceUrl = "";
+                    }
+                }
+            }
         }
 
         private void UpdateStoryboardPreview(long targetMs)
@@ -820,6 +918,7 @@ namespace ForgeTube.Ui
                 UiShaders.LoadSpriteSheet(sbImage, storyboard.SheetUrl(sheet), SbW * storyboard.Cols, SbH * sheetRows);
                 sbCell.Z = 1f / storyboard.Cols;
                 sbCell.W = 1f / sheetRows;
+                PrefetchStoryboardSheets(sheet);
             }
             if (col != sbLastCol || row != sbLastRow)
             {
@@ -1170,9 +1269,7 @@ namespace ForgeTube.Ui
             lastBtCheck = DateTime.Now;
             info = playerHandle.TryUse(p => YouTube.Playback(p)) ?? new PlaybackInfo();
             storyboard = StoryboardSpec.Parse(info.StoryboardSpec);
-            sbLoadedSheet = -1;
-            sbLastCol = -1;
-            sbLastRow = -1;
+            ClearStoryboardCache();
             sbLastTime = null;
             ApplyHdrUiMode((info.Current != null && info.Current.Hdr) || info.ContainerHdr ||
                            info.ColorTransfer == 16 || info.ColorTransfer == 18);
@@ -2140,11 +2237,7 @@ namespace ForgeTube.Ui
             }
             if (sbLoadedSheet >= 0 && !sbShown && (now - sbIdleAt).TotalSeconds >= 10)
             {
-                sbLoadedSheet = -1;
-                if (sbImage != null)
-                {
-                    sbImage.ResourceUrl = "";
-                }
+                ClearStoryboardCache();
             }
             CheckSegments(now);
             DrawMarks();

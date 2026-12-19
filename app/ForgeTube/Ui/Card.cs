@@ -23,8 +23,7 @@ namespace ForgeTube.Ui
         private static readonly Color BadgeBg = new Color(0f, 0f, 0f, 0.82f);
         private readonly View focusBack;
         private readonly ImageView thumb;
-        private readonly ImageView info;
-        private readonly View infoTopPatch;
+        private readonly View info;
         private readonly View progress;
         private TextLabel duration, title, meta, channel;
         private ImageView channelIcon;
@@ -228,16 +227,19 @@ namespace ForgeTube.Ui
             Widgets.Round(thumb, Theme.CardRadius);
             Add(thumb);
 
-            info = new ImageView
+            // Single GPU-rounded info panel (bottom corners only): replaces the round9.9 nine-patch
+            // texture plus top-seam patch view (saves 1 view node + 1 texture bind per card).
+            info = new View
             {
                 Position = new Position(0, thumbH),
                 Size = new Size(width, Theme.CardInfoHeight),
-                ResourceUrl = Theme.Image("round9.9"),
-                Color = Theme.CardInfo,
+                BackgroundColor = Theme.CardInfo,
             };
+            using (var bottomRound = new Vector4(0f, 0f, Theme.CardRadius, Theme.CardRadius))
+            {
+                info.CornerRadius = bottomRound;
+            }
             Add(info);
-            infoTopPatch = Widgets.Box(Theme.CardInfo, width, Theme.CardRadius);
-            info.Add(infoTopPatch);
 
             // On top of the info box's edge: the watched-fraction bar sits on the seam.
             progress = Widgets.Box(Theme.Accent, 0, 5);
@@ -543,6 +545,10 @@ namespace ForgeTube.Ui
             ApplyFocusColors();
             float r = focused ? Theme.CardRadiusFocused : Theme.CardRadius;
             Widgets.Round(thumb, r);
+            using (var bottomRound = new Vector4(0f, 0f, r, r))
+            {
+                info.CornerRadius = bottomRound;
+            }
             Widgets.SetVisible(focusBack, focused);
             if (zoom == null)
             {
@@ -624,8 +630,7 @@ namespace ForgeTube.Ui
         private void ApplyFocusColors()
         {
             Color infoColor = focused ? Theme.CardInfoFocused : Theme.CardInfo;
-            info.Color = infoColor;   // tints the white nine-patch
-            infoTopPatch.BackgroundColor = infoColor;
+            info.BackgroundColor = infoColor;
             if (Filled)
             {
                 title.TextColor = focused ? Theme.CardTextFocused : Theme.Text;
