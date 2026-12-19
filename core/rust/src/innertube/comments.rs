@@ -497,6 +497,7 @@ pub fn set_subscribed(
             return Err(err);
         }
     }
+    super::invalidate_watch_next_tv();
     Ok(())
 }
 

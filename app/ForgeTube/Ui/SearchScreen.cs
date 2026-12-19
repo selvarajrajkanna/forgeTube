@@ -168,12 +168,26 @@ namespace ForgeTube.Ui
 
         public override void OnHide()
         {
+            results?.SetFocused(false);
             if (FocusManager.Instance.GetCurrentFocusView() == queryField)
             {
                 FocusManager.Instance.ClearFocus();
             }
             results?.UnloadAll();
             CancelScope();
+        }
+
+        public override void OnPause()
+        {
+            results?.SetFocused(false);
+        }
+
+        public override void OnResume()
+        {
+            if (focused)
+            {
+                UpdateFocus();
+            }
         }
 
         public override void OnDestroy()

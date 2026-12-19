@@ -181,6 +181,9 @@ namespace ForgeTube.Ui
                 embedHost.Position = new Position(EmbedX, 0);
                 embedHost.Opacity = 1f;
             }
+            // Release focus on the active feed so DALi TextLabel marquee animations stop
+            // driving RenderThread while another screen (e.g. PlayerScreen) is on top.
+            Feed?.SetFocused(false);
             // Free GPU textures of all inactive cached tabs before another screen (e.g. 4K PlayerScreen) runs.
             foreach (View v in feeds.Values)
             {
@@ -195,10 +198,12 @@ namespace ForgeTube.Ui
         public override void OnResume()
         {
             UpdateFocus();
+            shown?.OnResume();
         }
 
         public override void OnPause()
         {
+            Feed?.SetFocused(false);
             shown?.OnPause();
         }
 

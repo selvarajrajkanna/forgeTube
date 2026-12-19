@@ -62,13 +62,17 @@ struct alignas(64) Slot {
     double percentile_ms(double pct) const {
         const uint64_t n = count.load(std::memory_order_relaxed);
         if (n == 0) return 0.0;
+        const uint64_t raw_max = max_us.load(std::memory_order_relaxed);
+        const uint64_t raw_min = min_us.load(std::memory_order_relaxed);
+        const double max_ms = static_cast<double>(raw_max) / 1000.0;
+        const double min_ms = raw_min <= raw_max ? static_cast<double>(raw_min) / 1000.0 : 0.0;
         const uint64_t target = std::max<uint64_t>(1, static_cast<uint64_t>(static_cast<double>(n) * pct));
         uint64_t acc = 0;
         for (int b = 0; b < kBuckets; ++b) {
             acc += buckets[b].load(std::memory_order_relaxed);
-            if (acc >= target) return bucket_mid_ms(b);
+            if (acc >= target) return std::clamp(bucket_mid_ms(b), min_ms, max_ms);
         }
-        return static_cast<double>(max_us.load(std::memory_order_relaxed)) / 1000.0;
+        return max_ms;
     }
 };
 
@@ -191,7 +195,7 @@ private:
 #ifdef __linux__
         char buf[256];
         if (FILE* f = fopen("/proc/self/status", "r")) {
-            std::string rss, peak, threads, vcs, nvcs;
+            std::string rss, hwm, vmpeak, threads, vcs, nvcs;
             while (fgets(buf, sizeof(buf), f)) {
                 auto take = [&](const char* prefix, std::string& dst) {
                     size_t plen = strlen(prefix);
@@ -203,15 +207,16 @@ private:
                     }
                 };
                 take("VmRSS:", rss);
-                take("VmPeak:", peak);
+                take("VmHWM:", hwm);
+                take("VmPeak:", vmpeak);
                 take("Threads:", threads);
                 take("voluntary_ctxt_switches:", vcs);
                 take("nonvoluntary_ctxt_switches:", nvcs);
             }
             fclose(f);
-            out += "proc: rss=" + (rss.empty() ? "?" : rss) + " peak=" + (peak.empty() ? "?" : peak) +
-                   " threads=" + (threads.empty() ? "?" : threads) + " csw=" + (vcs.empty() ? "?" : vcs) + "/" +
-                   (nvcs.empty() ? "?" : nvcs) + "\n";
+            out += "proc: rss=" + (rss.empty() ? "?" : rss) + " hwm=" + (hwm.empty() ? "?" : hwm) +
+                   " vmpeak=" + (vmpeak.empty() ? "?" : vmpeak) + " threads=" + (threads.empty() ? "?" : threads) +
+                   " csw=" + (vcs.empty() ? "?" : vcs) + "/" + (nvcs.empty() ? "?" : nvcs) + "\n";
         }
 
         // Per-thread CPU time from /proc/self/task/*/stat (top 16 threads by CPU ms).

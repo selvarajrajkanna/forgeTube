@@ -869,7 +869,7 @@ impl YtClient {
         if c.auth == "retry" && account_may_help && !token.is_empty() {
             match self.player_with(c, video_id, visitor, &token, decipher_ops, cancel) {
                 Ok((info, _)) if !info.formats.is_empty() => {
-                    log_msg(&format!("yt: {video_id} played as the signed-in account"));
+                    log_msg(&format!("yt: {video_id} resolved as the signed-in account"));
                     return Ok(info);
                 }
                 Ok((_, empty_err)) => {
@@ -955,7 +955,7 @@ impl YtClient {
                         mark_unauth_bot_cooldown();
                     }
                     if i > 0 {
-                        log_msg(&format!("yt: {video_id} played through {cid}"));
+                        log_msg(&format!("yt: {video_id} resolved via {cid}"));
                     }
                     return Ok(info);
                 }
@@ -1026,7 +1026,7 @@ impl YtClient {
                 Ok(mut info) => {
                     info.client.clone_from(&c.client_name);
                     cid.clone_into(&mut info.client_id);
-                    log_msg(&format!("yt: {video_id} played through {cid}"));
+                    log_msg(&format!("yt: {video_id} resolved via {cid}"));
                     return Some(Ok(info));
                 }
                 Err(err) => {

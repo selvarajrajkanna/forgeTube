@@ -30,7 +30,7 @@ namespace ForgeTube.Util
             public long TotalUs;
             public long MinUs = long.MaxValue;
             public long MaxUs;
-            public long Over16Ms;
+            public long Over20Ms;
             public readonly long[] Hist = new long[Buckets];
 
             public Slot(string name) { Name = name; }
@@ -42,21 +42,23 @@ namespace ForgeTube.Util
                 TotalUs += us;
                 if (us < MinUs) MinUs = us;
                 if (us > MaxUs) MaxUs = us;
-                if (us >= 16000) Over16Ms++;
+                if (us >= 20000) Over20Ms++;
                 Hist[BucketFor(us)]++;
             }
 
             public double PercentileMs(double pct)
             {
                 if (Count == 0) return 0.0;
+                double minMs = MinUs <= MaxUs ? MinUs / 1000.0 : 0.0;
+                double maxMs = MaxUs / 1000.0;
                 long target = Math.Max(1, (long)(Count * pct));
                 long acc = 0;
                 for (int b = 0; b < Buckets; b++)
                 {
                     acc += Hist[b];
-                    if (acc >= target) return BucketMidMs(b);
+                    if (acc >= target) return Math.Clamp(BucketMidMs(b), minMs, maxMs);
                 }
-                return MaxUs / 1000.0;
+                return maxMs;
             }
         }
 
@@ -350,7 +352,7 @@ namespace ForgeTube.Util
             rows.Sort((a, b) => b.TotalUs.CompareTo(a.TotalUs));
             if (rows.Count > 0)
             {
-                sb.AppendLine("metric                          count   total_ms   avg_ms   p50_ms   p95_ms   max_ms   >16ms");
+                sb.AppendLine("metric                          count   total_ms   avg_ms   p50_ms   p95_ms   max_ms   >20ms");
                 foreach (Slot s in rows)
                 {
                     if (s.Count == 0) continue;
@@ -359,7 +361,7 @@ namespace ForgeTube.Util
                     double max = s.MaxUs / 1000.0;
                     sb.AppendFormat(CultureInfo.InvariantCulture,
                         "{0,-30} {1,6} {2,10:F1} {3,8:F2} {4,8:F2} {5,8:F2} {6,8:F2} {7,7}\n",
-                        s.Name, s.Count, tot, avg, s.PercentileMs(0.50), s.PercentileMs(0.95), max, s.Over16Ms);
+                        s.Name, s.Count, tot, avg, s.PercentileMs(0.50), s.PercentileMs(0.95), max, s.Over20Ms);
                 }
             }
             if (ctrs.Count > 0)

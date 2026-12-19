@@ -78,11 +78,23 @@ namespace ForgeTube.Ui
         {
             grid.RefreshProgress();
             grid.Wake();
+            RefreshFocus();
         }
 
         public override void OnHide()
         {
+            grid.SetFocused(false);
             grid.UnloadAll();
+        }
+
+        public override void OnPause()
+        {
+            grid.SetFocused(false);
+        }
+
+        public override void OnResume()
+        {
+            RefreshFocus();
         }
 
         public override void OnDestroy()

@@ -291,10 +291,12 @@ namespace ForgeTube.Ui
             }
             grid.RefreshProgress();
             grid.Wake();
+            RefreshFocus();
         }
 
         public override void OnHide()
         {
+            grid.SetFocused(false);
             if (bannerLoaded)
             {
                 bannerLoaded = false;
@@ -302,6 +304,16 @@ namespace ForgeTube.Ui
                 banner.Hide();
             }
             grid.UnloadAll();
+        }
+
+        public override void OnPause()
+        {
+            grid.SetFocused(false);
+        }
+
+        public override void OnResume()
+        {
+            RefreshFocus();
         }
 
         public override void OnDestroy()

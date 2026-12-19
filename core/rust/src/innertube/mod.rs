@@ -634,10 +634,19 @@ impl Drop for WatchNextInFlightGuard<'_> {
     }
 }
 
+pub(crate) fn invalidate_watch_next_tv() {
+    let mut entries = watch_next_cache()
+        .mu
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|e| e.in_flight || !e.key.starts_with("tv:"));
+}
+
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn fetch_watch_next_cached_async<F, Fut>(
+async fn fetch_watch_next_inner<F, Fut>(
     key: &str,
     cancel: Option<&CancelHandle>,
+    force_fresh: bool,
     fetcher: F,
 ) -> Arc<FetchResponse>
 where
@@ -645,6 +654,7 @@ where
     Fut: Future<Output = FetchResponse>,
 {
     let cache = watch_next_cache();
+    let mut waited_in_flight = false;
     loop {
         if cancel.is_some_and(CancelHandle::is_aborted) {
             return Arc::new(FetchResponse {
@@ -661,17 +671,40 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             entries.retain(|e| e.in_flight || (e.ready && e.expires_at.is_some_and(|ex| now < ex)));
-            if let Some(existing) = entries.iter().find(|e| e.key == key) {
-                if existing.ready
-                    && let Some(resp) = existing.response.as_ref()
+            if let Some(pos) = entries.iter().position(|e| e.key == key) {
+                if entries[pos].ready
+                    && let Some(resp) = entries[pos].response.as_ref()
                 {
-                    prof_count(c"yt.watch_next_hit", 1);
-                    return Arc::clone(resp);
-                }
-                if existing.in_flight {
+                    if !force_fresh || waited_in_flight {
+                        prof_count(c"yt.watch_next_hit", 1);
+                        return Arc::clone(resp);
+                    }
+                    // `force_fresh` refuses an older completed entry and starts a fresh
+                    // single-flight fetch that concurrent callers can still coalesce onto.
+                    entries.remove(pos);
+                    prof_count(c"yt.watch_next_miss", 1);
+                    entries.push(WatchNextEntry {
+                        key: key.to_owned(),
+                        expires_at: None,
+                        response: None,
+                        in_flight: true,
+                        ready: false,
+                    });
+                    false
+                } else if entries[pos].in_flight {
                     notified.as_mut().enable();
+                    waited_in_flight = true;
                     true
                 } else {
+                    entries.remove(pos);
+                    prof_count(c"yt.watch_next_miss", 1);
+                    entries.push(WatchNextEntry {
+                        key: key.to_owned(),
+                        expires_at: None,
+                        response: None,
+                        in_flight: true,
+                        ready: false,
+                    });
                     false
                 }
             } else {
@@ -731,7 +764,7 @@ where
             .mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = entries.iter().position(|e| e.key == key) {
+        if let Some(pos) = entries.iter().position(|e| e.key == key && e.in_flight) {
             if res_ok(&res) {
                 entries[pos].response = Some(Arc::clone(&res));
                 entries[pos].expires_at = Some(Instant::now() + WATCH_NEXT_TTL);
@@ -753,6 +786,30 @@ where
         });
     }
     res
+}
+
+pub(crate) async fn fetch_watch_next_cached_async<F, Fut>(
+    key: &str,
+    cancel: Option<&CancelHandle>,
+    fetcher: F,
+) -> Arc<FetchResponse>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = FetchResponse>,
+{
+    fetch_watch_next_inner(key, cancel, false, fetcher).await
+}
+
+pub(crate) async fn fetch_watch_next_fresh_async<F, Fut>(
+    key: &str,
+    cancel: Option<&CancelHandle>,
+    fetcher: F,
+) -> Arc<FetchResponse>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = FetchResponse>,
+{
+    fetch_watch_next_inner(key, cancel, true, fetcher).await
 }
 
 pub(crate) fn fetch_watch_next_cached<F, Fut>(
@@ -1408,6 +1465,87 @@ mod tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"retry-ok");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn watch_next_fresh_coalesces_in_flight_and_replaces_stale_ready() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key = "tv:test_fresh_coalesce:tok";
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Concurrent `details()` (fresh) + `related_tv()` (cached) must share a single POST.
+        let c1 = Arc::clone(&calls);
+        let c2 = Arc::clone(&calls);
+        let (fresh_res, cached_res) = tokio::join!(
+            fetch_watch_next_fresh_async(key, None, move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                FetchResponse {
+                    status: 200,
+                    body: b"live-v1".to_vec(),
+                    error: String::new(),
+                }
+            }),
+            async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                fetch_watch_next_cached_async(key, None, move || async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    FetchResponse {
+                        status: 200,
+                        body: b"dup-never".to_vec(),
+                        error: String::new(),
+                    }
+                })
+                .await
+            }
+        );
+        assert_eq!(fresh_res.body, b"live-v1");
+        assert_eq!(cached_res.body, b"live-v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A later `force_fresh` call must NOT reuse the completed entry (live subscription state).
+        let c3 = Arc::clone(&calls);
+        let refreshed = fetch_watch_next_fresh_async(key, None, move || async move {
+            c3.fetch_add(1, Ordering::SeqCst);
+            FetchResponse {
+                status: 200,
+                body: b"live-v2".to_vec(),
+                error: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(refreshed.body, b"live-v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // And a cached follower immediately sees the refreshed entry without another POST.
+        let c4 = Arc::clone(&calls);
+        let follower = fetch_watch_next_cached_async(key, None, move || async move {
+            c4.fetch_add(1, Ordering::SeqCst);
+            FetchResponse {
+                status: 200,
+                body: b"unused".to_vec(),
+                error: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(follower.body, b"live-v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // `invalidate_watch_next_tv()` drops completed `tv:` entries.
+        invalidate_watch_next_tv();
+        let c5 = Arc::clone(&calls);
+        let after_inv = fetch_watch_next_cached_async(key, None, move || async move {
+            c5.fetch_add(1, Ordering::SeqCst);
+            FetchResponse {
+                status: 200,
+                body: b"live-v3".to_vec(),
+                error: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(after_inv.body, b"live-v3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }
 

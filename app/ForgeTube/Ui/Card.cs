@@ -124,7 +124,7 @@ namespace ForgeTube.Ui
             c.title.AutoScrollStopMode = AutoScrollStopMode.Immediate;
             c.title.Ellipsis = false;
             c.title.AutoScrollSpeed = 55;
-            c.title.AutoScrollLoopCount = 0;
+            c.title.AutoScrollLoopCount = 2;
             c.title.AutoScrollGap = 48;
             c.title.AutoScrollLoopDelay = 0.8f;
             c.title.EnableAutoScroll = true;

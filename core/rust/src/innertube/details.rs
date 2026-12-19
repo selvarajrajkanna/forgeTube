@@ -8,9 +8,10 @@ use crate::remote_config;
 
 use super::{
     CaptionCue, ChannelBadge, Chapter, MAX_BODY_BYTES, VideoDetails, YtClient, client_def,
-    client_headers, dump_body, ensure_visitor, fetch_watch_next_cached_async, http_error,
-    is_ignored_branch, parse_yt_json, post_as_account, post_as_account_async, res_ok, trimmed,
-    yarr, yfind, yint, yobj, ystr, ystr_opt, ysv, ytext, ythumb,
+    client_headers, dump_body, ensure_visitor, fetch_watch_next_cached_async,
+    fetch_watch_next_fresh_async, http_error, is_ignored_branch, parse_yt_json, post_as_account,
+    post_as_account_async, res_ok, trimmed, yarr, yfind, yint, yobj, ystr, ystr_opt, ysv, ytext,
+    ythumb,
 };
 
 pub(crate) fn continuation_token(node: &Value) -> String {
@@ -817,30 +818,35 @@ impl YtClient {
         let headers = client_headers(&def, &visitor);
         let body = dump_body(&def, &[("videoId", video_id)]);
 
-        let (res, tv): (Arc<FetchResponse>, Option<FetchResponse>) = runtime().block_on(async {
-            let web_key = format!("web:{video_id}");
-            let web_fut = fetch_watch_next_cached_async(&web_key, cancel, || async {
-                fetch_async(
-                    "POST",
-                    "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
-                    &headers,
-                    &body,
-                    MAX_BODY_BYTES,
-                    None,
-                )
-                .await
+        let (res, tv): (Arc<FetchResponse>, Option<Arc<FetchResponse>>) =
+            runtime().block_on(async {
+                let web_key = format!("web:{video_id}");
+                let web_fut = fetch_watch_next_cached_async(&web_key, cancel, || async {
+                    fetch_async(
+                        "POST",
+                        "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+                        &headers,
+                        &body,
+                        MAX_BODY_BYTES,
+                        None,
+                    )
+                    .await
+                });
+                if access_token.is_empty() {
+                    (web_fut.await, None)
+                } else {
+                    // Fetch live signed-in account state (ignoring older completed cache entries),
+                    // while coalescing with any concurrent TV /next (e.g. related_tv) and publishing
+                    // the fresh response to WatchNextCache so related_tv reuses it without a duplicate POST.
+                    let tv_key = format!("tv:{video_id}:{access_token}");
+                    let tv_fields = [("videoId", video_id)];
+                    let tv_fut = fetch_watch_next_fresh_async(&tv_key, cancel, || async {
+                        post_as_account_async("next", &tv_fields, access_token, None).await
+                    });
+                    let (w, t) = tokio::join!(web_fut, tv_fut);
+                    (w, Some(t))
+                }
             });
-            if access_token.is_empty() {
-                (web_fut.await, None)
-            } else {
-                // Always fetch signed-in account state fresh (never from WatchNextCache) so the
-                // subscribe button reflects the live subscription status.
-                let tv_fields = [("videoId", video_id)];
-                let tv_fut = post_as_account_async("next", &tv_fields, access_token, cancel);
-                let (w, t) = tokio::join!(web_fut, tv_fut);
-                (w, Some(t))
-            }
-        });
 
         if !res_ok(&res) {
             return Err(http_error("next", &res));
