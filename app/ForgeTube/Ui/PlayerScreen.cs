@@ -535,14 +535,10 @@ namespace ForgeTube.Ui
             int extraRowsHeight = InList ? Theme.RowHeight : 0;
             chrome = new View { Size = new Size(1920, 1080 + ChromeLift + extraRowsHeight) };
             Root.Add(chrome);
-            // Single-quad dithered GLSL scrims (zero PNG texture sampling, no 8-bit OLED banding);
-            // below the screen, under the suggestions row, the bottom scrim's darkest shade continues.
-            var topScrim = new View { Size = new Size(1920, 120) };
-            UiShaders.ApplyScrim(topScrim, topDown: true, maxAlpha: 0.72f, curve: 1.55f);
-            chrome.Add(topScrim);
-            var bottomScrim = new View { Size = new Size(1920, 300), Position = new Position(0, 780) };
-            UiShaders.ApplyScrim(bottomScrim, topDown: false, maxAlpha: 0.84f, curve: 1.65f);
-            chrome.Add(bottomScrim);
+            // Light gradients (top for the clock, bottom for the controls) instead of opaque bands; below the
+            // screen, under the suggestions row, the bottom one's darkest shade continues.
+            chrome.Add(new ImageView { ResourceUrl = Theme.Image("scrim_top"), Size = new Size(1920, 120) });
+            chrome.Add(new ImageView { ResourceUrl = Theme.Image("scrim_bottom"), Size = new Size(1920, 300), Position = new Position(0, 780) });
             var under = Widgets.Box(new Color(0, 0, 0, 0.8f), 1920, ChromeLift + extraRowsHeight);
             under.PositionY = 1080;
             chrome.Add(under);
