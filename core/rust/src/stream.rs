@@ -53,8 +53,11 @@ fn is_redirect(status: StatusCode) -> bool {
 // demux queue sleeps or playback is paused.
 const EAGER_DRAIN_MAX_BYTES: u64 = 256 * 1024;
 
+// Bounded async body-pump channel capacity (~128 KiB max buffering at 16 KiB H2 DATA frames).
+const PUMP_QUEUE_CHUNKS: usize = 8;
+
 struct ActiveStream {
-    body: Option<ResponseBody>,
+    pump_rx: Option<tokio::sync::mpsc::Receiver<Result<Bytes, String>>>,
     buf: Bytes,
     remaining: Option<u64>,
     done: bool,
@@ -62,13 +65,47 @@ struct ActiveStream {
 }
 
 impl ActiveStream {
-    fn new(body: ResponseBody, content_length: Option<u64>) -> Self {
-        let done = content_length == Some(0);
+    fn new(mut body: ResponseBody, content_length: Option<u64>, cancel: &CancelHandle) -> Self {
+        if content_length == Some(0) {
+            return Self {
+                pump_rx: None,
+                buf: Bytes::new(),
+                remaining: content_length,
+                done: true,
+                pending_err: None,
+            };
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(PUMP_QUEUE_CHUNKS);
+        let cancel_c = cancel.clone();
+        runtime().spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => break,
+                    res = body.next_chunk(Some(&cancel_c)) => match res {
+                        Ok(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(body);
+        });
         Self {
-            body: if done { None } else { Some(body) },
+            pump_rx: Some(rx),
             buf: Bytes::new(),
             remaining: content_length,
-            done,
+            done: false,
             pending_err: None,
         }
     }
@@ -76,7 +113,7 @@ impl ActiveStream {
     fn from_buffered(buf: Bytes) -> Self {
         let rem = buf.len() as u64;
         Self {
-            body: None,
+            pump_rx: None,
             buf,
             remaining: Some(rem),
             done: rem == 0,
@@ -93,7 +130,22 @@ impl ActiveStream {
     }
 
     fn must_drop_conn(&self) -> bool {
-        self.body.is_some() || self.pending_err.is_some()
+        self.pump_rx.is_some() || self.pending_err.is_some()
+    }
+
+    fn finish_pump(&mut self) {
+        if let Some(mut rx) = self.pump_rx.take() {
+            // Let the pump drop `ResponseBody` before `MediaConn::send_get` reuses the socket.
+            if matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ) {
+                let _ = runtime().block_on(async {
+                    tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+                });
+            }
+        }
+        self.done = true;
     }
 
     fn drain_buf(&mut self, dst: &mut [u8]) -> usize {
@@ -106,84 +158,125 @@ impl ActiveStream {
         if let Some(rem) = &mut self.remaining {
             *rem = rem.saturating_sub(take as u64);
             if *rem == 0 {
-                self.body = None;
-                self.done = true;
+                self.finish_pump();
             }
         }
         take
     }
 
-    fn read_some(&mut self, dst: &mut [u8], cancel: &CancelHandle) -> Result<usize, String> {
+    fn consume_chunk(&mut self, mut chunk: Bytes, dst: &mut [u8], filled: &mut usize) -> bool {
+        let take = (dst.len() - *filled).min(chunk.len());
+        dst[*filled..*filled + take].copy_from_slice(&chunk[..take]);
+        chunk.advance(take);
+        *filled += take;
+        if let Some(rem) = &mut self.remaining {
+            *rem = rem.saturating_sub(take as u64);
+            if *rem == 0 {
+                if !chunk.is_empty() {
+                    self.buf = chunk;
+                }
+                self.finish_pump();
+                return true;
+            }
+        }
+        if !chunk.is_empty() {
+            self.buf = chunk;
+            return true;
+        }
+        false
+    }
+
+    fn read_some(&mut self, dst: &mut [u8]) -> Result<usize, String> {
         if let Some(err) = self.pending_err.take() {
             return Err(err);
         }
         if self.done || dst.is_empty() {
             return Ok(0);
         }
-        // Fast path: satisfy from already-buffered bytes without entering Tokio.
+        // Fast path 1: satisfy from leftover chunk bytes without touching the channel or Tokio.
         let mut filled = self.drain_buf(dst);
         if filled == dst.len() || self.done {
             return Ok(filled);
         }
-        let Some(body) = self.body.as_mut() else {
+        // Fast path 2: drain already-decrypted frames from the bounded pump channel with zero `block_on`.
+        while filled < dst.len() && !self.done {
+            let Some(rx) = self.pump_rx.as_mut() else {
+                self.done = true;
+                return Ok(filled);
+            };
+            match rx.try_recv() {
+                Ok(Ok(chunk)) => {
+                    if self.consume_chunk(chunk, dst, &mut filled) {
+                        return Ok(filled);
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.pump_rx = None;
+                    self.done = true;
+                    if filled > 0 {
+                        self.pending_err = Some(e);
+                        return Ok(filled);
+                    }
+                    return Err(e);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.pump_rx = None;
+                    self.done = true;
+                    if self.remaining.is_some_and(|rem| rem > 0) {
+                        let e = "premature eof".to_owned();
+                        if filled > 0 {
+                            self.pending_err = Some(e);
+                            return Ok(filled);
+                        }
+                        return Err(e);
+                    }
+                    return Ok(filled);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if filled > 0 {
+                        return Ok(filled);
+                    }
+                    break;
+                }
+            }
+        }
+        if filled == dst.len() || self.done {
+            return Ok(filled);
+        }
+        // Slow path: wait for the next frame from the async pump task.
+        let Some(rx) = self.pump_rx.as_mut() else {
             self.done = true;
             return Ok(filled);
         };
-        // Fill the remaining slice inside a single `block_on` entry instead of re-entering
-        // the Tokio runtime for every 16 KiB HTTP/2 or HTTP/3 DATA frame.
-        let (stream_eof, stream_err) = runtime().block_on(async {
-            while filled < dst.len() {
-                match body.next_chunk(Some(cancel)).await {
-                    Ok(Some(mut chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let take = (dst.len() - filled).min(chunk.len());
-                        dst[filled..filled + take].copy_from_slice(&chunk[..take]);
-                        chunk.advance(take);
-                        filled += take;
-                        if let Some(rem) = &mut self.remaining {
-                            *rem = rem.saturating_sub(take as u64);
-                            if *rem == 0 {
-                                if !chunk.is_empty() {
-                                    self.buf = chunk;
-                                }
-                                return (true, None);
-                            }
-                        }
-                        if !chunk.is_empty() {
-                            self.buf = chunk;
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        let premature = self.remaining.is_some_and(|rem| rem > 0);
-                        return (
-                            true,
-                            if premature {
-                                Some("premature eof".to_owned())
-                            } else {
-                                None
-                            },
-                        );
-                    }
-                    Err(e) => return (true, Some(e)),
+        let next = runtime().block_on(rx.recv());
+        match next {
+            Some(Ok(chunk)) => {
+                let _ = self.consume_chunk(chunk, dst, &mut filled);
+                Ok(filled)
+            }
+            Some(Err(e)) => {
+                self.pump_rx = None;
+                self.done = true;
+                if filled > 0 {
+                    self.pending_err = Some(e);
+                    return Ok(filled);
                 }
+                Err(e)
             }
-            (false, None)
-        });
-        if stream_eof {
-            self.body = None;
-            self.done = true;
-        }
-        if let Some(e) = stream_err {
-            if filled > 0 {
-                self.pending_err = Some(e);
-                return Ok(filled);
+            None => {
+                self.pump_rx = None;
+                self.done = true;
+                if self.remaining.is_some_and(|rem| rem > 0) {
+                    let e = "premature eof".to_owned();
+                    if filled > 0 {
+                        self.pending_err = Some(e);
+                        return Ok(filled);
+                    }
+                    return Err(e);
+                }
+                Ok(filled)
             }
-            return Err(e);
         }
-        Ok(filled)
     }
 }
 
@@ -375,7 +468,7 @@ impl RangeReader {
                 }
             }
         } else {
-            self.active = Some(ActiveStream::new(body, cl));
+            self.active = Some(ActiveStream::new(body, cl, &self.cancel));
         }
         true
     }
@@ -674,7 +767,7 @@ impl RangeReader {
                 continue;
             }
             let read_res = match self.active.as_mut() {
-                Some(stream) => stream.read_some(&mut dst[total..], &self.cancel),
+                Some(stream) => stream.read_some(&mut dst[total..]),
                 None => continue,
             };
             match read_res {
@@ -751,7 +844,7 @@ impl RangeReader {
                 let step = usize::try_from(to_skip)
                     .unwrap_or(sink.len())
                     .min(sink.len());
-                match stream.read_some(&mut sink[..step], &self.cancel) {
+                match stream.read_some(&mut sink[..step]) {
                     Ok(0) | Err(_) => break,
                     Ok(got) => {
                         self.pos += got as u64;
@@ -950,7 +1043,7 @@ impl LiveReader {
             if (status == StatusCode::OK && self.segment_pos == 0)
                 || (status == StatusCode::PARTIAL_CONTENT && self.segment_pos > 0)
             {
-                self.active = Some(ActiveStream::new(resp.body, cl));
+                self.active = Some(ActiveStream::new(resp.body, cl, &self.cancel));
                 return true;
             }
             self.conn = None;
@@ -1029,7 +1122,7 @@ impl LiveReader {
                 continue;
             }
             let read_res = match self.active.as_mut() {
-                Some(stream) => stream.read_some(&mut dst[total..], &self.cancel),
+                Some(stream) => stream.read_some(&mut dst[total..]),
                 None => continue,
             };
             match read_res {
@@ -1083,23 +1176,22 @@ mod tests {
 
     #[test]
     fn buffered_active_stream_reads_and_completes_without_body() {
-        let cancel = CancelHandle::new();
         let mut s = ActiveStream::from_buffered(Bytes::from_static(b"abcdef"));
         assert_eq!(s.remaining_bytes(), Some(6));
         assert!(!s.is_done());
 
         let mut out = [0u8; 4];
-        assert_eq!(s.read_some(&mut out, &cancel), Ok(4));
+        assert_eq!(s.read_some(&mut out), Ok(4));
         assert_eq!(&out, b"abcd");
         assert_eq!(s.remaining_bytes(), Some(2));
         assert!(!s.is_done());
 
         let mut tail = [0u8; 4];
-        assert_eq!(s.read_some(&mut tail, &cancel), Ok(2));
+        assert_eq!(s.read_some(&mut tail), Ok(2));
         assert_eq!(&tail[..2], b"ef");
         assert_eq!(s.remaining_bytes(), Some(0));
         assert!(s.is_done());
-        assert_eq!(s.read_some(&mut tail, &cancel), Ok(0));
+        assert_eq!(s.read_some(&mut tail), Ok(0));
     }
 
     use std::io::{Read, Write};

@@ -477,6 +477,18 @@ void omega_yt_preload(const char* video_id) {
             std::lock_guard<std::mutex> lock(st.mutex);
             if (st.in_flight == vid) st.in_flight.clear();
             if (ok && g_auth_gen.load(std::memory_order_acquire) == auth_gen) {
+                std::string warm_video, warm_audio;
+                for (const auto& f : info.formats) {
+                    if (f.url.rfind("https://", 0) != 0) continue;
+                    if (warm_video.empty() && f.mime.rfind("video/", 0) == 0) {
+                        warm_video = f.url;
+                    } else if (warm_audio.empty() && f.mime.rfind("audio/", 0) == 0) {
+                        warm_audio = f.url;
+                    }
+                    if (!warm_video.empty() && !warm_audio.empty()) break;
+                }
+                if (!warm_video.empty()) omega::net::prewarm_url(warm_video);
+                if (!warm_audio.empty()) omega::net::prewarm_url(warm_audio);
                 st.entries.erase(std::remove_if(st.entries.begin(), st.entries.end(),
                                                 [&](const PreloadedVideo& e) { return e.video_id == vid; }),
                                  st.entries.end());

@@ -156,6 +156,12 @@ void warmup() {
     omega_rust_net_warmup();
 }
 
+void prewarm_url(const std::string& url) {
+    if (url.empty()) return;
+    ensure_rust_net_init();
+    omega_rust_net_prewarm_url(url.data(), url.size());
+}
+
 std::string tls_info() {
     ensure_rust_net_init();
     char buf[128]{};

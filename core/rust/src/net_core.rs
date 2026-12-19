@@ -263,6 +263,71 @@ pub async fn resolve_cached(
         .map(|(addrs, _)| addrs)
 }
 
+/// Non-blocking DNS + TLS 1.3 session-ticket pre-warm for an upcoming media URL (e.g. Up Next).
+/// Deduplicated per `host_key` with a 30 s cooldown; closes the probe socket immediately after
+/// the handshake so it never poisons the connection pool.
+pub fn prewarm_url(raw_url: &str) {
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    const MAX_ENTRIES: usize = 32;
+    const PREWARM_TIMEOUT: Duration = Duration::from_secs(4);
+
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let Ok(parsed) = ParsedUrl::parse(raw_url) else {
+        return;
+    };
+    let key = parsed.host_key();
+    let should_warm = {
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let Ok(mut g) = map.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        g.retain(|_, ts| now.saturating_duration_since(*ts) < COOLDOWN);
+        if g.contains_key(&key) {
+            false
+        } else {
+            if g.len() >= MAX_ENTRIES
+                && let Some(oldest) = g.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+            g.insert(key, now);
+            true
+        }
+    };
+    if !should_warm {
+        return;
+    }
+
+    runtime().spawn(async move {
+        let Ok(tcp) = connect_tcp(&parsed.host, parsed.port, false, None).await else {
+            return;
+        };
+        if !parsed.tls {
+            return;
+        }
+        let Ok(cfg) = tls::client_config_h2() else {
+            return;
+        };
+        let Ok(server_name) = ServerName::try_from(parsed.host.clone()) else {
+            return;
+        };
+        let connector = TlsConnector::from(cfg);
+        if let Ok(Ok(tls_stream)) =
+            tokio::time::timeout(PREWARM_TIMEOUT, connector.connect(server_name, tcp)).await
+        {
+            let (_, conn) = tls_stream.get_ref();
+            let h2 = conn.alpn_protocol() == Some(b"h2");
+            if let Some(suite) = conn.negotiated_cipher_suite() {
+                tls::record_status(
+                    &parsed.host,
+                    tls::format_cipher(suite, if h2 { "H2" } else { "H1" }),
+                );
+            }
+        }
+    });
+}
+
 pub fn invalidate_dns(host: &str, port: u16) {
     let key = format!("{host}:{port}");
     if let Ok(mut c) = dns_cache().lock() {
@@ -1112,5 +1177,39 @@ async fn send_h1_h2_with_timeout(
                 timeout,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn prewarm_url_connects_once_and_dedups_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{addr}/videoplayback");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if let Ok((_s, _)) = listener.accept() {
+                    accepts_srv.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        prewarm_url(&url);
+        prewarm_url(&url);
+        srv.join().expect("server thread");
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 }

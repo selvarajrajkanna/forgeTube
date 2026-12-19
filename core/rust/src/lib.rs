@@ -188,6 +188,18 @@ pub extern "C" fn omega_rust_net_warmup() {
 }
 
 /// # Safety
+/// `url` must point to `url_len` valid UTF-8 bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_net_prewarm_url(url: *const c_char, url_len: usize) {
+    if url.is_null() || url_len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `url` points to `url_len` readable bytes.
+    let u = unsafe { str_from_raw(url, url_len) };
+    net_core::prewarm_url(&u);
+}
+
+/// # Safety
 /// `dst` must be writable for `dst_cap` bytes if non-null and `dst_cap > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn omega_rust_net_tls_info(dst: *mut c_char, dst_cap: usize) -> usize {

@@ -2,13 +2,12 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::fetch::{fetch_async, fetch_blocking};
+use crate::fetch::fetch_async;
 use crate::net_core::{CancelHandle, log_msg, runtime};
 use crate::{auth, remote_config};
 
@@ -125,7 +124,12 @@ fn add_client(fields: &mut Vec<(&'static str, String)>, client_name: &str, versi
     fields.push(("hl", "en_US".to_owned()));
 }
 
-fn ping(url: &str, token: &str, user_agent: &str, cancel: Option<&CancelHandle>) -> i32 {
+async fn ping_async(
+    url: &str,
+    token: &str,
+    user_agent: &str,
+    cancel: Option<&CancelHandle>,
+) -> i32 {
     let ua = if user_agent.is_empty() {
         remote_config::str_path(&["innertube", "browse", "userAgent"], "")
     } else {
@@ -135,14 +139,15 @@ fn ping(url: &str, token: &str, user_agent: &str, cancel: Option<&CancelHandle>)
         ("User-Agent".to_owned(), ua),
         ("Authorization".to_owned(), format!("Bearer {token}")),
     ];
-    let res = fetch_blocking(
+    let res = fetch_async(
         "GET",
         &account_host(url),
         &headers,
         &[],
         1024 * 1024,
         cancel,
-    );
+    )
+    .await;
     if res.error.is_empty() { res.status } else { -1 }
 }
 
@@ -189,7 +194,7 @@ fn build_tracking_player_body(
     serde_json::to_vec(&body).map_err(|e| format!("json encode: {e}"))
 }
 
-fn tracking_urls_with(
+async fn tracking_urls_with_async(
     c: &remote_config::ClientConfig,
     video_id: &str,
     token: &str,
@@ -217,14 +222,15 @@ fn tracking_urls_with(
         ("Authorization".to_owned(), format!("Bearer {token}")),
         ("Origin".to_owned(), "https://www.youtube.com".to_owned()),
     ];
-    let res = fetch_blocking(
+    let res = fetch_async(
         "POST",
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
         &headers,
         &body_bytes,
         16 * 1024 * 1024,
         cancel,
-    );
+    )
+    .await;
     if !res.error.is_empty() || !(200..300).contains(&res.status) {
         let diag = if res.error.is_empty() {
             format!("http {}", res.status)
@@ -277,18 +283,28 @@ fn tracking_urls_with(
     Err(diag)
 }
 
-fn fetch_tracking_urls(
+async fn access_token_async(cancel: &CancelHandle) -> String {
+    let cancel_c = cancel.clone();
+    runtime()
+        .spawn_blocking(move || auth::access_token(Some(&cancel_c)).unwrap_or_default())
+        .await
+        .unwrap_or_default()
+}
+
+async fn fetch_tracking_urls_async(
     video_id: &str,
     token: &str,
-    sts_fn: &(dyn Fn() -> i32 + Send + Sync),
-    signal: &StopSignal,
+    sts_fn: Arc<dyn Fn() -> i32 + Send + Sync>,
     cancel: &CancelHandle,
 ) -> Result<TrackingUrls, String> {
-    if signal.is_stopped() || cancel.is_aborted() {
+    if cancel.is_aborted() {
         return Err("aborted".to_owned());
     }
-    let sts = sts_fn();
-    if signal.is_stopped() || cancel.is_aborted() {
+    let sts = runtime()
+        .spawn_blocking(move || sts_fn())
+        .await
+        .unwrap_or(0);
+    if cancel.is_aborted() {
         return Err("aborted".to_owned());
     }
     let mut candidates = Vec::new();
@@ -311,7 +327,7 @@ fn fetch_tracking_urls(
 
     let mut last_diag = "unknown".to_owned();
     for c in &candidates {
-        match tracking_urls_with(c, video_id, token, sts, Some(cancel)) {
+        match tracking_urls_with_async(c, video_id, token, sts, Some(cancel)).await {
             Ok(tr) => return Ok(tr),
             Err(d) => last_diag = d,
         }
@@ -319,46 +335,27 @@ fn fetch_tracking_urls(
     Err(last_diag)
 }
 
-struct StopSignal {
-    stopped: Mutex<bool>,
-    cv: Condvar,
+async fn wait_500ms_or_cancel(cancel: &CancelHandle) -> bool {
+    if cancel.is_aborted() {
+        return true;
+    }
+    let tok = cancel.token();
+    tokio::select! {
+        biased;
+        () = tok.cancelled() => true,
+        () = tokio::time::sleep(Duration::from_millis(500)) => false,
+    }
 }
 
-impl StopSignal {
-    fn new() -> Self {
-        Self {
-            stopped: Mutex::new(false),
-            cv: Condvar::new(),
-        }
-    }
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
 
-    fn is_stopped(&self) -> bool {
-        self.stopped.lock().is_ok_and(|g| *g)
-    }
-
-    fn stop(&self) {
-        if let Ok(mut g) = self.stopped.lock() {
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.0;
+        if let Ok(mut g) = mu.lock() {
             *g = true;
-            self.cv.notify_all();
+            cv.notify_all();
         }
-    }
-
-    fn wait_500ms(&self) -> bool {
-        let Ok(mut g) = self.stopped.lock() else {
-            return true;
-        };
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while !*g {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let Ok((guard, _)) = self.cv.wait_timeout(g, deadline - now) else {
-                return true;
-            };
-            g = guard;
-        }
-        true
     }
 }
 
@@ -436,9 +433,8 @@ async fn drain_final_pings() {
 }
 
 pub struct WatchReporter {
-    signal: Arc<StopSignal>,
     cancel: CancelHandle,
-    thread: Option<JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl WatchReporter {
@@ -449,55 +445,50 @@ impl WatchReporter {
         sts_fn: Box<dyn Fn() -> i32 + Send + Sync>,
         initial: TrackingUrls,
     ) -> Self {
-        let signal = Arc::new(StopSignal::new());
         let cancel = CancelHandle::new();
-        let sig_c = Arc::clone(&signal);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let cancel_c = cancel.clone();
-        let thread = thread::spawn(move || {
-            run_loop(
-                &video_id,
-                length_ms,
-                position_fn.as_ref(),
-                sts_fn.as_ref(),
-                initial,
-                &sig_c,
-                &cancel_c,
-            );
+        let done_c = Arc::clone(&done);
+        let pos_fn: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::from(position_fn);
+        let sts_arc: Arc<dyn Fn() -> i32 + Send + Sync> = Arc::from(sts_fn);
+        runtime().spawn(async move {
+            let _guard = DoneGuard(done_c);
+            run_loop(&video_id, length_ms, pos_fn, sts_arc, initial, &cancel_c).await;
         });
-        Self {
-            signal,
-            cancel,
-            thread: Some(thread),
-        }
+        Self { cancel, done }
     }
 }
 
 impl Drop for WatchReporter {
     fn drop(&mut self) {
-        self.signal.stop();
         self.cancel.abort();
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
+        let (mu, cv) = &*self.done;
+        if let Ok(mut g) = mu.lock() {
+            while !*g {
+                let Ok(next) = cv.wait(g) else {
+                    break;
+                };
+                g = next;
+            }
         }
     }
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-fn run_loop(
+async fn run_loop(
     video_id: &str,
     length_ms: i64,
-    position_fn: &(dyn Fn() -> i64 + Send + Sync),
-    sts_fn: &(dyn Fn() -> i32 + Send + Sync),
+    position_fn: Arc<dyn Fn() -> i64 + Send + Sync>,
+    sts_fn: Arc<dyn Fn() -> i32 + Send + Sync>,
     initial: TrackingUrls,
-    signal: &StopSignal,
     cancel: &CancelHandle,
 ) {
-    let token = auth::access_token(Some(cancel)).unwrap_or_default();
-    if token.is_empty() || signal.is_stopped() {
+    let token = access_token_async(cancel).await;
+    if token.is_empty() || cancel.is_aborted() {
         return;
     }
     let tr = if initial.playback.is_empty() {
-        match fetch_tracking_urls(video_id, &token, sts_fn, signal, cancel) {
+        match fetch_tracking_urls_async(video_id, &token, sts_fn, cancel).await {
             Ok(urls) => urls,
             Err(diag) => {
                 log_msg(&format!(
@@ -509,7 +500,7 @@ fn run_loop(
     } else {
         initial
     };
-    if signal.is_stopped() {
+    if cancel.is_aborted() {
         return;
     }
 
@@ -542,7 +533,7 @@ fn run_loop(
     pf.push(("muted", "0".to_owned()));
     pf.push(("volume", "100".to_owned()));
 
-    let pb_status = ping(&stats_url(&tr.playback, &pf), &token, &ua, Some(cancel));
+    let pb_status = ping_async(&stats_url(&tr.playback, &pf), &token, &ua, Some(cancel)).await;
     if !(200..300).contains(&pb_status) {
         log_msg(&format!(
             "history: playback ping {video_id} -> failed (http {pb_status})"
@@ -554,8 +545,8 @@ fn run_loop(
     let mut last: i64 = -1;
     let mut waited = 0;
 
-    while !signal.is_stopped() {
-        let final_report = signal.wait_500ms();
+    while !cancel.is_aborted() {
+        let final_report = wait_500ms_or_cancel(cancel).await;
         let pos = position_fn();
         if pos >= 0 {
             if span_start < 0 || pos < last || pos - last > 5000 {
@@ -574,7 +565,7 @@ fn run_loop(
         if tr.watchtime.is_empty() {
             continue;
         }
-        let tok = auth::access_token(Some(cancel)).unwrap_or_default();
+        let tok = access_token_async(cancel).await;
         if tok.is_empty() {
             return;
         }
@@ -614,7 +605,7 @@ fn run_loop(
             });
             break;
         }
-        let wt_status = ping(&final_url, &tok, &ua, Some(cancel));
+        let wt_status = ping_async(&final_url, &tok, &ua, Some(cancel)).await;
         if !(200..300).contains(&wt_status) {
             log_msg(&format!(
                 "history: watchtime {video_id} {:.0}-{:.0} s -> failed (http {wt_status})",
@@ -652,5 +643,19 @@ mod tests {
         assert_eq!(seconds_text(12.3456), "12.346");
         assert_eq!(seconds_text(-5.0), "0.000");
         assert_eq!(seconds_text(0.05), "0.050");
+    }
+
+    #[test]
+    fn watch_reporter_async_teardown_is_fast() {
+        let t0 = Instant::now();
+        let reporter = WatchReporter::start(
+            "vid12345678".to_owned(),
+            60_000,
+            Box::new(|| -1),
+            Box::new(|| 0),
+            TrackingUrls::default(),
+        );
+        drop(reporter);
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

@@ -130,6 +130,7 @@ typedef struct OmegaRustStreamHooks {
 void omega_rust_net_init(const char* cacert_pem, size_t cacert_len, OmegaRustLogFn logger,
                          OmegaRustProfUsFn prof_us, OmegaRustProfCountFn prof_count);
 void omega_rust_net_warmup(void);
+void omega_rust_net_prewarm_url(const char* url, size_t url_len);
 size_t omega_rust_net_tls_info(char* dst, size_t dst_cap);
 void omega_rust_sha256(const uint8_t* data, size_t len, uint8_t out32[32]);
 

@@ -162,6 +162,9 @@ void ensure_init();
 // Pre-warms the shared rustls context and DNS cache for primary YouTube hosts.
 void warmup();
 
+// Non-blocking DNS + TLS 1.3 session-ticket pre-warm for an upcoming media URL (e.g. Up Next).
+void prewarm_url(const std::string& url);
+
 // Returns a compact summary of the active TLS ciphersuite, HW AES status, and HTTP version
 // (e.g. "TLS1.3 AES-128-GCM (HW) H2"), preferring media CDN connections once established.
 std::string tls_info();
