@@ -349,6 +349,8 @@ impl<'a> ByteReader<'a> {
         }
         let mut v = if keep_marker {
             u64::from(first)
+        } else if len == 8 {
+            0
         } else {
             u64::from(first & (0xFFu8 >> len))
         };
@@ -734,5 +736,211 @@ pub(crate) mod test_util {
         let mut tail = [0u8; 4];
         assert_eq!(src.read_bytes(&mut tail), 4);
         assert_eq!(tail, [0x2C, 0x2D, 0x2E, 0x2F]);
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn mul_div_u64_and_i64_match_reference_over_edge_and_prng_inputs() {
+        use super::{mul_div_i64, mul_div_u64};
+
+        let u_edges = [
+            0u64,
+            1,
+            2,
+            3,
+            1000,
+            90_000,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            i64::MAX.cast_unsigned(),
+            u64::MAX / 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &a in &u_edges {
+            for &b in &u_edges {
+                for &c in &u_edges {
+                    let expected = if c == 0 {
+                        0
+                    } else {
+                        u64::try_from((u128::from(a) * u128::from(b)) / u128::from(c))
+                            .unwrap_or(u64::MAX)
+                    };
+                    assert_eq!(mul_div_u64(a, b, c), expected, "a={a} b={b} c={c}");
+                }
+            }
+        }
+
+        let i_edges = [
+            i64::MIN,
+            i64::MIN + 1,
+            -90_000,
+            -1,
+            0,
+            1,
+            90_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for &a in &i_edges {
+            for &b in &u_edges {
+                for &c in &u_edges {
+                    let got = mul_div_i64(a, b, c);
+                    if c == 0 || a == 0 || b == 0 {
+                        assert_eq!(got, 0);
+                    } else if b == c {
+                        assert_eq!(got, a);
+                    } else {
+                        let mag = mul_div_u64(a.unsigned_abs(), b, c);
+                        let max_pos = i64::MAX.cast_unsigned();
+                        let expected = if a < 0 {
+                            if mag > max_pos {
+                                i64::MIN
+                            } else {
+                                -(mag.cast_signed())
+                            }
+                        } else if mag >= max_pos {
+                            i64::MAX
+                        } else {
+                            mag.cast_signed()
+                        };
+                        assert_eq!(got, expected, "a={a} b={b} c={c}");
+                    }
+                }
+            }
+        }
+
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        for _ in 0..2000 {
+            let a = xorshift64(&mut rng);
+            let b = xorshift64(&mut rng);
+            let c = xorshift64(&mut rng) | 1;
+            let expected =
+                u64::try_from((u128::from(a) * u128::from(b)) / u128::from(c)).unwrap_or(u64::MAX);
+            assert_eq!(mul_div_u64(a, b, c), expected);
+            let ai = a.cast_signed();
+            let got_i = mul_div_i64(ai, b, c);
+            if ai < 0 {
+                assert!(got_i <= 0);
+            } else {
+                assert!(got_i >= 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ebml_vint_fuzz_invariants() {
+        use super::ByteReader;
+
+        // Exhaustive check over every leading byte and buffer length 0..=9.
+        for first in 0u8..=255 {
+            for len in 0usize..=9 {
+                let mut buf = vec![0xFFu8; len];
+                if len > 0 {
+                    buf[0] = first;
+                }
+                for keep_marker in [true, false] {
+                    let mut r = ByteReader::new(&buf);
+                    let before = r.left();
+                    if let Some((val, unknown)) = r.read_ebml_vint(keep_marker) {
+                        let consumed = before - r.left();
+                        assert!((1..=8).contains(&consumed));
+                        if keep_marker {
+                            assert!(consumed <= 4);
+                            assert!(!unknown);
+                            assert!(val != 0);
+                        } else {
+                            let all_ones_first = first == (0xFFu8 >> (consumed - 1));
+                            assert_eq!(unknown, all_ones_first, "first={first:#04x} len={len}");
+                        }
+                    } else {
+                        assert_eq!(r.left(), before);
+                    }
+                }
+            }
+        }
+
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..2000 {
+            let len = usize::try_from(xorshift64(&mut rng) % 10).unwrap_or(0);
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *b = xorshift64(&mut rng) as u8;
+                }
+            }
+            for keep_marker in [true, false] {
+                let mut r = ByteReader::new(&buf);
+                let mut prev = r.left();
+                while let Some((_v, _unk)) = r.read_ebml_vint(keep_marker) {
+                    assert!(r.left() < prev);
+                    prev = r.left();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{ByteReader, mul_div_i64, mul_div_u64};
+
+    #[kani::proof]
+    fn proof_mul_div_u64_no_panic_and_matches_u128() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let c: u64 = kani::any();
+        let got = mul_div_u64(a, b, c);
+        let expected = if c == 0 {
+            0
+        } else {
+            u64::try_from((u128::from(a) * u128::from(b)) / u128::from(c)).unwrap_or(u64::MAX)
+        };
+        assert_eq!(got, expected);
+    }
+
+    #[kani::proof]
+    fn proof_mul_div_i64_no_panic_and_bounds() {
+        let a: i64 = kani::any();
+        let b: u64 = kani::any();
+        let c: u64 = kani::any();
+        let got = mul_div_i64(a, b, c);
+        if c == 0 || a == 0 || b == 0 {
+            assert_eq!(got, 0);
+        } else if a < 0 {
+            assert!(got <= 0);
+        } else {
+            assert!(got >= 0);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_ebml_vint_bounds() {
+        let bytes: [u8; 9] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let keep_marker: bool = kani::any();
+        let mut r = ByteReader::new(&bytes[..len]);
+        let before = r.left();
+        if let Some((_v, unknown)) = r.read_ebml_vint(keep_marker) {
+            let consumed = before - r.left();
+            assert!(consumed >= 1 && consumed <= 8);
+            assert!(consumed <= before);
+            if keep_marker {
+                assert!(consumed <= 4);
+                assert!(!unknown);
+            }
+        } else {
+            assert_eq!(r.left(), before);
+        }
     }
 }

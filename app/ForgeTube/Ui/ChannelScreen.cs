@@ -55,12 +55,12 @@ namespace ForgeTube.Ui
             };
             banner.Hide();
             Root.Add(banner);
-            var bannerScrim = new ImageView
+            var bannerScrim = new View
             {
-                ResourceUrl = Theme.Image("scrim_bottom"),
                 Size = new Size(1920, GridTop),
                 Position = new Position(0, 0),
             };
+            UiShaders.ApplyScrim(bannerScrim, topDown: false, maxAlpha: 0.96f, curve: 1.45f);
             Root.Add(bannerScrim);
 
             var avatarBack = Widgets.Rounded(Theme.Surface, 120, 120, 60);

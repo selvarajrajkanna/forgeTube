@@ -18,7 +18,8 @@ namespace ForgeTube.Ui
         public bool Shown { get; private set; } = true;   // managed mirror of Visibility (rows show / hide far cards)
 
         private readonly int width, thumbH;
-        private static readonly Color FocusBackColor = new Color(0f, 0f, 0f, 0.55f);
+        private const float FocusGlowPad = 12f;
+        private const float FocusGlowBlur = 12f;
         private static readonly Color BadgeBg = new Color(0f, 0f, 0f, 0.82f);
         private readonly View focusBack;
         private readonly ImageView thumb;
@@ -210,10 +211,15 @@ namespace ForgeTube.Ui
             PivotPoint = Tizen.NUI.PivotPoint.Center;
             PositionUsesPivotPoint = false;  // positions stay top-left based
 
-            // Pre-allocated non-blurred drop backing: avoids creating/destroying a 24px Gaussian BoxShadow
-            // shader on every D-pad focus change under Tizen's global 4x MSAA.
-            focusBack = Widgets.Rounded(FocusBackColor, width + 4, cardH + 2, Theme.CardRadius + 2);
-            focusBack.Position = new Position(-2, 5);
+            // Pre-allocated single-quad analytic SDF drop shadow + subtle rim glow: avoids creating/destroying
+            // a 24px Gaussian BoxShadow shader on every D-pad focus change under Tizen's global 4x MSAA.
+            int pad = (int)FocusGlowPad;
+            focusBack = new View
+            {
+                Size = new Size(width + pad * 2, cardH + pad * 2),
+                Position = new Position(-pad, -pad),
+            };
+            UiShaders.ApplyFocusGlow(focusBack, Theme.CardRadiusFocused, FocusGlowPad, FocusGlowBlur);
             focusBack.Hide();
             Add(focusBack);
 
@@ -537,7 +543,6 @@ namespace ForgeTube.Ui
             ApplyFocusColors();
             float r = focused ? Theme.CardRadiusFocused : Theme.CardRadius;
             Widgets.Round(thumb, r);
-            Widgets.Round(focusBack, r + 2);
             Widgets.SetVisible(focusBack, focused);
             if (zoom == null)
             {

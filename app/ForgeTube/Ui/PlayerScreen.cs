@@ -289,9 +289,10 @@ namespace ForgeTube.Ui
         private bool hudTrackShown;
         private int lastHudFillW = -1;
         private const int HudTrackW = 1320, HudTrackX = (1920 - HudTrackW) / 2, HudTrackY = 1016, HudTrackH = 5;
-        private View sbBox, sbFrame;
+        private View sbBox;
         private ImageView sbImage;
         private TextLabel sbTime;
+        private readonly RelativeVector4 sbCell = new RelativeVector4(0f, 0f, 1f, 1f);
         private StoryboardSpec storyboard;
         private int sbLoadedSheet = -1, sbLastCol = -1, sbLastRow = -1;
         private string sbLastTime;
@@ -525,10 +526,14 @@ namespace ForgeTube.Ui
             int extraRowsHeight = InList ? Theme.RowHeight : 0;
             chrome = new View { Size = new Size(1920, 1080 + ChromeLift + extraRowsHeight) };
             Root.Add(chrome);
-            // Light gradients (top for the clock, bottom for the controls) instead of opaque bands; below the
-            // screen, under the suggestions row, the bottom one's darkest shade continues.
-            chrome.Add(new ImageView { ResourceUrl = Theme.Image("scrim_top"), Size = new Size(1920, 120) });
-            chrome.Add(new ImageView { ResourceUrl = Theme.Image("scrim_bottom"), Size = new Size(1920, 300), Position = new Position(0, 780) });
+            // Single-quad dithered GLSL scrims (zero PNG texture sampling, no 8-bit OLED banding);
+            // below the screen, under the suggestions row, the bottom scrim's darkest shade continues.
+            var topScrim = new View { Size = new Size(1920, 120) };
+            UiShaders.ApplyScrim(topScrim, topDown: true, maxAlpha: 0.72f, curve: 1.55f);
+            chrome.Add(topScrim);
+            var bottomScrim = new View { Size = new Size(1920, 300), Position = new Position(0, 780) };
+            UiShaders.ApplyScrim(bottomScrim, topDown: false, maxAlpha: 0.84f, curve: 1.65f);
+            chrome.Add(bottomScrim);
             var under = Widgets.Box(new Color(0, 0, 0, 0.8f), 1920, ChromeLift + extraRowsHeight);
             under.PositionY = 1080;
             chrome.Add(under);
@@ -779,17 +784,16 @@ namespace ForgeTube.Ui
             sbBox.BorderlineWidth = 1.5f;
             sbBox.BorderlineColor = new Color(1f, 1f, 1f, 0.18f);
             sbBox.Hide();
-            sbFrame = new View
+            // Single GPU-rounded ImageView cropped via RelativeVector4 PixelArea (zero ClipToBoundingBox
+            // pass and no oversized sprite-sheet view).
+            sbImage = new ImageView
             {
                 Position = new Position(4, 4),
                 Size = new Size(SbW, SbH),
-                ClippingMode = ClippingModeType.ClipToBoundingBox,
                 BackgroundColor = Color.Black,
             };
-            Widgets.Round(sbFrame, 10);
-            sbImage = new ImageView { Size = new Size(SbW, SbH) };
-            sbFrame.Add(sbImage);
-            sbBox.Add(sbFrame);
+            Widgets.Round(sbImage, 10);
+            sbBox.Add(sbImage);
             sbTime = Widgets.Bold(Widgets.Label("", Theme.SmallSize, Theme.Text, SbW, 28));
             sbTime.HorizontalAlignment = HorizontalAlignment.Center;
             sbTime.VerticalAlignment = VerticalAlignment.Center;
@@ -812,15 +816,18 @@ namespace ForgeTube.Ui
                 sbLoadedSheet = sheet;
                 sbLastCol = -1;
                 sbLastRow = -1;
-                sbImage.Size = new Size(SbW * storyboard.Cols, SbH * sheetRows);
-                sbImage.ResourceUrl = storyboard.SheetUrl(sheet);
+                // Keep the sheet unscaled so PixelArea UV crops align pixel-for-pixel.
+                UiShaders.LoadSpriteSheet(sbImage, storyboard.SheetUrl(sheet), SbW * storyboard.Cols, SbH * sheetRows);
+                sbCell.Z = 1f / storyboard.Cols;
+                sbCell.W = 1f / sheetRows;
             }
             if (col != sbLastCol || row != sbLastRow)
             {
                 sbLastCol = col;
                 sbLastRow = row;
-                sbImage.PositionX = -col * SbW;
-                sbImage.PositionY = -row * SbH;
+                sbCell.X = (float)col / storyboard.Cols;
+                sbCell.Y = (float)row / sheetRows;
+                sbImage.PixelArea = sbCell;
             }
             string timeText = Format(targetMs);
             if (sbLastTime != timeText)

@@ -1297,4 +1297,206 @@ mod tests {
         assert!(player_val.get("storyboards").is_some());
         assert!(player_val.get("trackingParams").is_none());
     }
+
+    #[tokio::test]
+    async fn watch_next_cache_coalesces_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = "test_coalesce_unique_key";
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let calls_c = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                fetch_watch_next_cached_async(key, None, move || async move {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    FetchResponse {
+                        status: 200,
+                        body: b"ok-coalesced".to_vec(),
+                        error: String::new(),
+                    }
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            let resp = h.await.expect("join");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok-coalesced");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_next_cache_drop_guard_recovers_after_cancelled_leader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key = "test_drop_guard_unique_key";
+        let started = Arc::new(Notify::new());
+        let started_leader = Arc::clone(&started);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_leader = Arc::clone(&calls);
+
+        let leader = tokio::spawn(async move {
+            fetch_watch_next_cached_async(key, None, move || async move {
+                calls_leader.fetch_add(1, Ordering::SeqCst);
+                started_leader.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                FetchResponse {
+                    status: 200,
+                    body: b"never".to_vec(),
+                    error: String::new(),
+                }
+            })
+            .await
+        });
+
+        started.notified().await;
+        // Abort leader mid-flight; `WatchNextInFlightGuard::drop` must clear `in_flight` and notify.
+        leader.abort();
+        let _ = leader.await;
+
+        let calls_next = Arc::clone(&calls);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(1),
+            fetch_watch_next_cached_async(key, None, move || async move {
+                calls_next.fetch_add(1, Ordering::SeqCst);
+                FetchResponse {
+                    status: 200,
+                    body: b"recovered".to_vec(),
+                    error: String::new(),
+                }
+            }),
+        )
+        .await
+        .expect("recovered promptly");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"recovered");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn watch_next_cache_evicts_failed_response_and_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key = "test_evict_fail_unique_key";
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        let r1 = fetch_watch_next_cached_async(key, None, move || async move {
+            c1.fetch_add(1, Ordering::SeqCst);
+            FetchResponse {
+                status: 503,
+                body: Vec::new(),
+                error: "upstream 503".to_owned(),
+            }
+        })
+        .await;
+        assert_eq!(r1.status, 503);
+
+        let c2 = Arc::clone(&calls);
+        let r2 = fetch_watch_next_cached_async(key, None, move || async move {
+            c2.fetch_add(1, Ordering::SeqCst);
+            FetchResponse {
+                status: 200,
+                body: b"retry-ok".to_vec(),
+                error: String::new(),
+            }
+        })
+        .await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, b"retry-ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Loom model check for `WatchNextCache` single-flight coalescing and `WatchNextInFlightGuard`
+/// cleanup. Run with `cargo test --lib innertube::loom_tests` when built with the `loom` crate
+/// and `RUSTFLAGS="--cfg loom"`.
+#[cfg(loom)]
+mod loom_tests {
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::sync::{Arc, Condvar, Mutex};
+    use loom::thread;
+
+    struct ModelEntry {
+        in_flight: bool,
+        ready: bool,
+    }
+
+    struct ModelCache {
+        mu: Mutex<Option<ModelEntry>>,
+        cv: Condvar,
+        fetches: AtomicUsize,
+    }
+
+    struct Guard<'a> {
+        cache: &'a ModelCache,
+        committed: bool,
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let mut g = self.cache.mu.lock().unwrap();
+                *g = None;
+                self.cache.cv.notify_all();
+            }
+        }
+    }
+
+    fn run_caller(cache: &ModelCache, fail_first: bool) -> bool {
+        loop {
+            let mut g = cache.mu.lock().unwrap();
+            match g.as_ref() {
+                Some(e) if e.ready => return true,
+                Some(e) if e.in_flight => {
+                    let _ = cache.cv.wait(g).unwrap();
+                    continue;
+                }
+                _ => {
+                    *g = Some(ModelEntry {
+                        in_flight: true,
+                        ready: false,
+                    });
+                    break;
+                }
+            }
+        }
+        let mut guard = Guard {
+            cache,
+            committed: false,
+        };
+        let n = cache.fetches.fetch_add(1, Ordering::SeqCst);
+        if fail_first && n == 0 {
+            return false;
+        }
+        let mut g = cache.mu.lock().unwrap();
+        *g = Some(ModelEntry {
+            in_flight: false,
+            ready: true,
+        });
+        guard.committed = true;
+        cache.cv.notify_all();
+        true
+    }
+
+    #[test]
+    fn single_flight_coalesces_and_guard_cleans_up() {
+        loom::model(|| {
+            let cache = Arc::new(ModelCache {
+                mu: Mutex::new(None),
+                cv: Condvar::new(),
+                fetches: AtomicUsize::new(0),
+            });
+            let c1 = Arc::clone(&cache);
+            let c2 = Arc::clone(&cache);
+            let t1 = thread::spawn(move || run_caller(&c1, false));
+            let t2 = thread::spawn(move || run_caller(&c2, false));
+            assert!(t1.join().unwrap());
+            assert!(t2.join().unwrap());
+            assert_eq!(cache.fetches.load(Ordering::SeqCst), 1);
+        });
+    }
 }

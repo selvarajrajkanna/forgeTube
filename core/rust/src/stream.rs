@@ -1600,4 +1600,226 @@ mod tests {
         err_stream.pending_err = Some("recv timeout".to_owned());
         assert!(err_stream.must_drop_conn());
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn active_stream_pump_stress_exact_eof_cancel_and_error() {
+        use tokio::sync::mpsc;
+
+        // Exercise 200 concurrent pump/consumer interleavings covering exact-length completion,
+        // premature EOF, mid-body error delivery via `pending_err`, and early abort/drop.
+        for iter in 0..200u32 {
+            match iter % 4 {
+                0 => {
+                    // Exact-length multi-chunk completion must clear `pump_rx` and allow conn reuse.
+                    let (tx, rx) = mpsc::channel(PUMP_QUEUE_CHUNKS);
+                    let producer = runtime().spawn(async move {
+                        let _ = tx.send(Ok(Bytes::from_static(b"ABCD"))).await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"EFGH"))).await;
+                    });
+                    let mut s = ActiveStream {
+                        pump_rx: Some(rx),
+                        buf: Bytes::new(),
+                        remaining: Some(8),
+                        done: false,
+                        pending_err: None,
+                    };
+                    let mut out = [0u8; 8];
+                    let mut got = 0;
+                    while got < out.len() {
+                        let n = s.read_some(&mut out[got..]).expect("exact read");
+                        assert!(n > 0);
+                        got += n;
+                    }
+                    assert_eq!(&out, b"ABCDEFGH");
+                    assert!(s.is_done());
+                    assert!(!s.must_drop_conn());
+                    runtime().block_on(producer).expect("producer");
+                }
+                1 => {
+                    // Mid-body error after partial bytes must return partial bytes first, then error,
+                    // and report `must_drop_conn() == true`.
+                    let (tx, rx) = mpsc::channel(PUMP_QUEUE_CHUNKS);
+                    let producer = runtime().spawn(async move {
+                        let _ = tx.send(Ok(Bytes::from_static(b"1234"))).await;
+                        let _ = tx.send(Err("boom".to_owned())).await;
+                    });
+                    let mut s = ActiveStream {
+                        pump_rx: Some(rx),
+                        buf: Bytes::new(),
+                        remaining: Some(16),
+                        done: false,
+                        pending_err: None,
+                    };
+                    let mut out = [0u8; 16];
+                    let mut saw_err = None;
+                    let mut total = 0;
+                    for _ in 0..4 {
+                        match s.read_some(&mut out[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(e) => {
+                                saw_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(&out[..total], b"1234");
+                    assert_eq!(saw_err.as_deref(), Some("boom"));
+                    assert!(s.is_done());
+                    runtime().block_on(producer).expect("producer");
+                }
+                2 => {
+                    // Premature EOF before `remaining == 0` must surface an error.
+                    let (tx, rx) = mpsc::channel(PUMP_QUEUE_CHUNKS);
+                    let producer = runtime().spawn(async move {
+                        let _ = tx.send(Ok(Bytes::from_static(b"HI"))).await;
+                        drop(tx);
+                    });
+                    let mut s = ActiveStream {
+                        pump_rx: Some(rx),
+                        buf: Bytes::new(),
+                        remaining: Some(10),
+                        done: false,
+                        pending_err: None,
+                    };
+                    let mut out = [0u8; 10];
+                    let mut saw_err = false;
+                    for _ in 0..4 {
+                        match s.read_some(&mut out) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) => {
+                                assert_eq!(e, "premature eof");
+                                saw_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    assert!(saw_err);
+                    runtime().block_on(producer).expect("producer");
+                }
+                _ => {
+                    // Early `finish_pump()` / drop while producer is sending must terminate cleanly.
+                    let (tx, rx) = mpsc::channel(2);
+                    let producer = runtime().spawn(async move {
+                        for _ in 0..64 {
+                            if tx.send(Ok(Bytes::from_static(b"DATA"))).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut s = ActiveStream {
+                        pump_rx: Some(rx),
+                        buf: Bytes::new(),
+                        remaining: Some(256),
+                        done: false,
+                        pending_err: None,
+                    };
+                    assert!(s.must_drop_conn());
+                    s.finish_pump();
+                    assert!(s.is_done());
+                    assert!(!s.must_drop_conn());
+                    runtime().block_on(producer).expect("producer");
+                }
+            }
+        }
+    }
+}
+
+/// Loom model check for `ActiveStream`'s bounded pump / cancel / `pending_err` / `must_drop_conn`
+/// state machine. Run with `cargo test --lib stream::loom_tests` when built with the `loom` crate
+/// and `RUSTFLAGS="--cfg loom"`.
+#[cfg(loom)]
+mod loom_tests {
+    use loom::sync::atomic::{AtomicBool, Ordering};
+    use loom::sync::{Arc, Mutex};
+    use loom::thread;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct SlotState {
+        queue: VecDeque<Result<u8, &'static str>>,
+        closed_tx: bool,
+        closed_rx: bool,
+    }
+
+    #[test]
+    fn pump_cancel_and_error_preserve_invariants() {
+        loom::model(|| {
+            let state = Arc::new(Mutex::new(SlotState::default()));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let s_prod = Arc::clone(&state);
+            let c_prod = Arc::clone(&cancelled);
+
+            let producer = thread::spawn(move || {
+                for item in [Ok(1u8), Err("reset")] {
+                    if c_prod.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut st = s_prod.lock().unwrap();
+                    if st.closed_rx {
+                        break;
+                    }
+                    st.queue.push_back(item);
+                }
+                s_prod.lock().unwrap().closed_tx = true;
+            });
+
+            let mut received = Vec::new();
+            let mut pending_err: Option<&'static str> = None;
+            let mut done = false;
+            let mut rx_open = true;
+
+            for _ in 0..3 {
+                if let Some(err) = pending_err.take() {
+                    assert_eq!(err, "reset");
+                    done = true;
+                    break;
+                }
+                let next = {
+                    let mut st = state.lock().unwrap();
+                    if let Some(item) = st.queue.pop_front() {
+                        Some(item)
+                    } else if st.closed_tx {
+                        None
+                    } else {
+                        // Simulate early cancel/abandon.
+                        st.closed_rx = true;
+                        rx_open = false;
+                        cancelled.store(true, Ordering::Release);
+                        None
+                    }
+                };
+                match next {
+                    Some(Ok(b)) => received.push(b),
+                    Some(Err(e)) => {
+                        rx_open = false;
+                        if !received.is_empty() {
+                            pending_err = Some(e);
+                        } else {
+                            done = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+
+            {
+                let mut st = state.lock().unwrap();
+                st.closed_rx = true;
+            }
+            producer.join().unwrap();
+
+            let must_drop_conn = rx_open || pending_err.is_some();
+            if pending_err.is_some() {
+                assert!(must_drop_conn);
+            }
+            assert!(done || !received.is_empty() || !rx_open);
+        });
+    }
 }

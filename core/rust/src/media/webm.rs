@@ -937,4 +937,140 @@ mod tests {
         assert_eq!(d.error(), "laced blocks are not supported");
         assert_eq!(sink.samples.len(), 0);
     }
+
+    #[test]
+    fn webm_fuzz_mutations_and_random_inputs_never_panic() {
+        let base = synthetic_webm();
+
+        // Truncate at every byte boundary.
+        for cut in 0..=base.len() {
+            let mut d = RustDemuxer::open_sniffed(Box::new(SliceSource::new(base[..cut].to_vec())));
+            if d.read_header() {
+                let mut sink = VecSink::default();
+                let _ = d.read_fragment(&mut sink);
+            }
+        }
+
+        // Single-byte corruptions (including unknown-size 0xFF and zero VINT markers).
+        for idx in 0..base.len() {
+            for val in [0x00u8, 0x01, 0x7F, 0x80, 0xFF] {
+                let mut mutated = base.clone();
+                mutated[idx] = val;
+                let mut d = RustDemuxer::open_sniffed(Box::new(SliceSource::new(mutated)));
+                if d.read_header() {
+                    let mut sink = VecSink::default();
+                    for _ in 0..4 {
+                        if !d.read_fragment(&mut sink) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deterministic PRNG EBML-prefixed inputs.
+        let mut rng = 0xC6BC_2796_92B5_C323u64;
+        let next = |s: &mut u64| {
+            let mut x = *s;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *s = x;
+            x
+        };
+        for _ in 0..1000 {
+            let n = usize::try_from(next(&mut rng) % 160).unwrap_or(0);
+            let mut buf = Vec::with_capacity(n + 8);
+            buf.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+            for _ in 0..n {
+                #[allow(clippy::cast_possible_truncation)]
+                buf.push(next(&mut rng) as u8);
+            }
+            let mut d = RustDemuxer::open_sniffed(Box::new(SliceSource::new(buf)));
+            if d.read_header() {
+                let mut sink = VecSink::default();
+                for _ in 0..3 {
+                    if !d.read_fragment(&mut sink) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::WebmReader;
+    use crate::media::{BufferedSource, ByteSource, SampleSink};
+
+    struct SymbolicSource<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl ByteSource for SymbolicSource<'_> {
+        fn read_raw(&mut self, dst: &mut [u8]) -> usize {
+            let avail = self.data.len().saturating_sub(self.pos);
+            let n = avail.min(dst.len());
+            dst[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            n
+        }
+    }
+
+    struct CountingSink {
+        count: usize,
+    }
+
+    impl SampleSink for CountingSink {
+        fn has_batch_cb(&self) -> bool {
+            false
+        }
+
+        fn emit_sample_with(
+            &mut self,
+            len: usize,
+            _pts_ms: i64,
+            _duration_ms: i64,
+            _key: bool,
+            fill: &mut dyn FnMut(&mut [u8]) -> bool,
+        ) -> bool {
+            if len > 128 || self.count >= 8 {
+                return false;
+            }
+            let mut buf = [0u8; 128];
+            let ok = fill(&mut buf[..len]);
+            if ok {
+                self.count += 1;
+            }
+            ok
+        }
+
+        fn set_duration(&mut self, _rel_idx: usize, _duration_ms: i64) {}
+        fn flush_batch(&mut self, _count: usize) -> bool {
+            true
+        }
+        fn rollback(&mut self) {}
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_webm_read_header_and_fragment_no_panic() {
+        let data: [u8; 96] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let src = BufferedSource::new(
+            Box::new(SymbolicSource {
+                data: &data[..len],
+                pos: 0,
+            }),
+            0,
+        );
+        let mut reader = WebmReader::new(src);
+        if reader.read_header() {
+            let mut sink = CountingSink { count: 0 };
+            let _ = reader.read_fragment(&mut sink);
+        }
+    }
 }
