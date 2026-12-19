@@ -173,7 +173,9 @@ bool sink_flush_batch(void* ctx, size_t count) {
     const size_t avail = c->out->size() - c->batch_base;
     const size_t take = std::min(count, avail);
     if (c->batch_base == 0 && take == c->out->size()) {
-        return (*c->batch_cb)(*c->out);
+        std::deque<Sample> batch;
+        batch.swap(*c->out);
+        return (*c->batch_cb)(batch);
     }
     std::deque<Sample> batch;
     for (size_t i = 0; i < take; ++i) {

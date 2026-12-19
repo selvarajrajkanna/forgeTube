@@ -156,7 +156,17 @@ pub fn parse_url(url: &[u8]) -> Option<UrlView> {
 
 #[inline]
 fn is_valid_port(port: &[u8]) -> bool {
-    !port.is_empty() && port.len() <= 5 && port.iter().all(u8::is_ascii_digit)
+    if port.is_empty() || port.len() > 5 {
+        return false;
+    }
+    let mut val = 0u32;
+    for &b in port {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        val = val * 10 + u32::from(b - b'0');
+    }
+    (1..=65535).contains(&val)
 }
 
 #[cfg(test)]
@@ -237,6 +247,8 @@ mod tests {
         assert!(parse_url(b"ftp://example.com").is_none());
         assert!(parse_url(b"https:///nohost").is_none());
         assert!(parse_url(b"http://example.com:/badport").is_none());
+        assert!(parse_url(b"http://example.com:0/badport").is_none());
+        assert!(parse_url(b"http://example.com:65536/badport").is_none());
         assert!(parse_url(b"http://[]/empty").is_none());
     }
 }

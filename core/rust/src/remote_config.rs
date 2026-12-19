@@ -171,6 +171,12 @@ fn parse_client_cfg(val: Option<&Value>) -> ClientConfig {
     }
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn val_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
 pub fn init(default_json: &str) {
     let parsed: Value = serde_json::from_str(default_json)
         .ok()
@@ -179,7 +185,7 @@ pub fn init(default_json: &str) {
     let built_in_ver = parsed
         .as_object()
         .and_then(|o| o.get("version"))
-        .and_then(Value::as_i64)
+        .and_then(val_i64)
         .unwrap_or(0);
     if let Ok(mut s) = state().lock() {
         s.built_in_version = built_in_ver;
@@ -217,7 +223,7 @@ fn refresh_inner() -> Result<(), String> {
     let remote_ver = remote
         .as_object()
         .and_then(|o| o.get("version"))
-        .and_then(Value::as_i64)
+        .and_then(val_i64)
         .unwrap_or(0);
 
     let mut s = state()

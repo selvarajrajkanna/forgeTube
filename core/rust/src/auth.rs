@@ -7,6 +7,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::fetch::fetch_blocking;
 use crate::net_core::{CancelHandle, log_msg};
@@ -77,43 +78,128 @@ struct AccountStoreFile {
     accounts: Vec<Account>,
 }
 
-#[derive(Deserialize)]
-struct LegacyAuthFile {
-    #[serde(default)]
-    refresh_token: String,
-    #[serde(default)]
-    client_id: String,
-    #[serde(default)]
-    client_secret: String,
-}
-
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct DeviceCodeResp {
-    #[serde(default)]
     device_code: String,
-    #[serde(default)]
     user_code: String,
-    #[serde(default)]
     verification_url: String,
     interval: Option<i32>,
     expires_in: Option<i32>,
-    #[serde(default)]
     error: String,
-    #[serde(default)]
     error_description: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct TokenResp {
-    #[serde(default)]
     refresh_token: String,
-    #[serde(default)]
     access_token: String,
     expires_in: Option<i32>,
-    #[serde(default)]
     error: String,
-    #[serde(default)]
     error_description: String,
+}
+
+fn val_str(obj: &serde_json::Map<String, Value>, key: &str) -> String {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn val_i32(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i32> {
+    let v = obj.get(key)?;
+    if let Some(i) = v.as_i64() {
+        return i32::try_from(i).ok();
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite() && *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX))
+        .map(|f| f as i32)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn val_i64(obj: &serde_json::Map<String, Value>, key: &str) -> i64 {
+    obj.get(key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        })
+        .unwrap_or(0)
+}
+
+fn parse_device_code_resp(raw: &[u8]) -> DeviceCodeResp {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw) else {
+        return DeviceCodeResp::default();
+    };
+    DeviceCodeResp {
+        device_code: val_str(&obj, "device_code"),
+        user_code: val_str(&obj, "user_code"),
+        verification_url: val_str(&obj, "verification_url"),
+        interval: val_i32(&obj, "interval"),
+        expires_in: val_i32(&obj, "expires_in"),
+        error: val_str(&obj, "error"),
+        error_description: val_str(&obj, "error_description"),
+    }
+}
+
+fn parse_token_resp(raw: &[u8]) -> TokenResp {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw) else {
+        return TokenResp::default();
+    };
+    TokenResp {
+        refresh_token: val_str(&obj, "refresh_token"),
+        access_token: val_str(&obj, "access_token"),
+        expires_in: val_i32(&obj, "expires_in"),
+        error: val_str(&obj, "error"),
+        error_description: val_str(&obj, "error_description"),
+    }
+}
+
+fn parse_legacy_auth(raw: &[u8]) -> Option<Account> {
+    let Value::Object(obj) = serde_json::from_slice::<Value>(raw).ok()? else {
+        return None;
+    };
+    let refresh_token = val_str(&obj, "refresh_token");
+    if refresh_token.is_empty() {
+        return None;
+    }
+    Some(Account {
+        id: "1".to_owned(),
+        refresh_token,
+        client_id: val_str(&obj, "client_id"),
+        client_secret: val_str(&obj, "client_secret"),
+        ..Account::default()
+    })
+}
+
+fn parse_account_store(raw: &[u8]) -> Option<(String, Vec<Account>)> {
+    let Value::Object(obj) = serde_json::from_slice::<Value>(raw).ok()? else {
+        return None;
+    };
+    let arr = obj.get("accounts")?.as_array()?;
+    let active = val_str(&obj, "active");
+    let mut accounts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(aobj) = item.as_object() else {
+            continue;
+        };
+        let id = val_str(aobj, "id");
+        let refresh_token = val_str(aobj, "refresh_token");
+        if id.is_empty() || refresh_token.is_empty() {
+            continue;
+        }
+        accounts.push(Account {
+            id,
+            refresh_token,
+            client_id: val_str(aobj, "client_id"),
+            client_secret: val_str(aobj, "client_secret"),
+            name: val_str(aobj, "name"),
+            handle: val_str(aobj, "handle"),
+            photo: val_str(aobj, "photo"),
+            access_token: val_str(aobj, "access_token"),
+            access_expires_epoch: val_i64(aobj, "access_expires_at"),
+        });
+    }
+    Some((active, accounts))
 }
 
 #[derive(Default)]
@@ -328,42 +414,24 @@ impl AuthInner {
     }
 
     fn load_store(&mut self) {
+        let mut loaded = false;
         if let Ok(raw) = fs::read(&self.store_path) {
-            if let Ok(store) = serde_json::from_slice::<AccountStoreFile>(&raw)
-                && !store.accounts.is_empty()
-            {
-                for acc in store.accounts {
-                    if !acc.id.is_empty() && !acc.refresh_token.is_empty() {
-                        self.accounts.push(acc);
-                    }
-                }
-                self.active_id = store.active;
-            } else if let Ok(legacy) = serde_json::from_slice::<LegacyAuthFile>(&raw)
-                && !legacy.refresh_token.is_empty()
-            {
-                let acc = Account {
-                    id: "1".to_owned(),
-                    refresh_token: legacy.refresh_token,
-                    client_id: legacy.client_id,
-                    client_secret: legacy.client_secret,
-                    ..Account::default()
-                };
+            if let Some((active, accounts)) = parse_account_store(&raw) {
+                self.accounts = accounts;
+                self.active_id = active;
+                loaded = true;
+            } else if let Some(acc) = parse_legacy_auth(&raw) {
                 self.active_id.clone_from(&acc.id);
                 self.accounts.push(acc);
                 self.save();
+                loaded = true;
             }
-        } else if Path::new(&self.legacy_path).exists()
+        }
+        if !loaded
+            && Path::new(&self.legacy_path).exists()
             && let Ok(raw) = fs::read(&self.legacy_path)
-            && let Ok(legacy) = serde_json::from_slice::<LegacyAuthFile>(&raw)
-            && !legacy.refresh_token.is_empty()
+            && let Some(acc) = parse_legacy_auth(&raw)
         {
-            let acc = Account {
-                id: "1".to_owned(),
-                refresh_token: legacy.refresh_token,
-                client_id: legacy.client_id,
-                client_secret: legacy.client_secret,
-                ..Account::default()
-            };
             self.active_id.clone_from(&acc.id);
             self.accounts.push(acc);
             self.save();
@@ -449,7 +517,7 @@ pub fn begin(cancel: Option<&CancelHandle>) -> Result<DeviceCode, String> {
         form_escape(&scope)
     );
     let (status, raw) = post_form(DEVICE_CODE_URL, &body, cancel)?;
-    let resp: DeviceCodeResp = serde_json::from_slice(&raw).unwrap_or_default();
+    let resp = parse_device_code_resp(&raw);
     if status != 200 || resp.device_code.is_empty() {
         return Err(oauth_err_msg(&resp.error_description, &resp.error, status));
     }
@@ -480,11 +548,11 @@ pub fn poll(device_code: &str, cancel: Option<&CancelHandle>) -> (PollResult, St
         Ok(r) => r,
         Err(e) => return (PollResult::Failed, e),
     };
-    let resp: TokenResp = serde_json::from_slice(&raw).unwrap_or_default();
+    let resp = parse_token_resp(&raw);
     if status == 200 && !resp.refresh_token.is_empty() {
         let store = shared_store();
         if let Ok(mut g) = store.mu.lock() {
-            let ttl = (resp.expires_in.unwrap_or(3600) - 60).max(60);
+            let ttl = resp.expires_in.unwrap_or(3600).saturating_sub(60).max(60);
             let exp_epoch = if resp.access_token.is_empty() {
                 0
             } else {
@@ -583,9 +651,9 @@ pub fn access_token(cancel: Option<&CancelHandle>) -> Result<String, String> {
     store.cv.notify_all();
 
     let (status, raw) = fetch_res?;
-    let resp: TokenResp = serde_json::from_slice(&raw).unwrap_or_default();
+    let resp = parse_token_resp(&raw);
     if status == 200 && !resp.access_token.is_empty() {
-        let ttl = (resp.expires_in.unwrap_or(3600) - 60).max(60);
+        let ttl = resp.expires_in.unwrap_or(3600).saturating_sub(60).max(60);
         let exp_epoch = now_epoch_s() + i64::from(ttl);
         for a in &mut g.accounts {
             if a.id == req_id {
@@ -714,5 +782,53 @@ mod tests {
             prefilled_verification_url("https://example.com/dev?x=1", "12 34"),
             "https://example.com/dev?x=1&user_code=12%2034"
         );
+    }
+
+    #[test]
+    fn lenient_parsers_tolerate_null_and_preserve_error_code() {
+        let store_raw = br#"{
+            "v": 2,
+            "active": "1",
+            "accounts": [
+                {"id": "1", "refresh_token": "rt1", "name": "Alice", "photo": null, "access_expires_at": "bad"},
+                {"id": "2", "refresh_token": "rt2", "handle": null}
+            ]
+        }"#;
+        let (active, accounts) = parse_account_store(store_raw).expect("store");
+        assert_eq!(active, "1");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].name, "Alice");
+        assert_eq!(accounts[0].photo, "");
+        assert_eq!(accounts[0].access_expires_epoch, 0);
+
+        let err_raw = br#"{"error":"invalid_grant","error_description":null,"expires_in":null}"#;
+        let tok = parse_token_resp(err_raw);
+        assert_eq!(tok.error, "invalid_grant");
+        assert_eq!(tok.error_description, "");
+        assert_eq!(tok.expires_in, None);
+    }
+
+    #[test]
+    fn load_store_falls_back_to_legacy_when_accounts_json_corrupt() {
+        let dir = std::env::temp_dir().join(format!("forgetube_auth_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let store_path = dir.join("accounts.json");
+        let legacy_path = dir.join("auth.json");
+        fs::write(&store_path, b"{truncated").expect("write corrupt");
+        fs::write(
+            &legacy_path,
+            br#"{"refresh_token":"legacy_rt","client_id":"cid","client_secret":"csec"}"#,
+        )
+        .expect("write legacy");
+
+        let mut inner = AuthInner {
+            store_path: store_path.to_string_lossy().into_owned(),
+            legacy_path: legacy_path.to_string_lossy().into_owned(),
+            ..AuthInner::default()
+        };
+        inner.load_store();
+        assert_eq!(inner.accounts.len(), 1);
+        assert_eq!(inner.accounts[0].refresh_token, "legacy_rt");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

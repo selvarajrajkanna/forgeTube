@@ -92,6 +92,10 @@ impl ActiveStream {
         self.done
     }
 
+    fn must_drop_conn(&self) -> bool {
+        self.body.is_some() || self.pending_err.is_some()
+    }
+
     fn drain_buf(&mut self, dst: &mut [u8]) -> usize {
         if self.buf.is_empty() || dst.is_empty() {
             return 0;
@@ -187,15 +191,22 @@ fn drain_small_body(
     mut body: ResponseBody,
     expected_len: usize,
     cancel: &CancelHandle,
+    hooks: &StreamHooks,
 ) -> Result<Bytes, (Bytes, String)> {
     let mut out = BytesMut::with_capacity(expected_len);
     let err = runtime().block_on(async {
         while out.len() < expected_len {
+            if hooks.is_aborted() {
+                return Some("aborted".to_owned());
+            }
             match body.next_chunk(Some(cancel)).await {
                 Ok(Some(chunk)) => {
                     if !chunk.is_empty() {
                         let take = chunk.len().min(expected_len - out.len());
                         out.extend_from_slice(&chunk[..take]);
+                    }
+                    if hooks.is_aborted() {
+                        return Some("aborted".to_owned());
                     }
                 }
                 Ok(None) => {
@@ -243,7 +254,6 @@ pub struct RangeReader {
     failures: i32,
     refusals: i32,
     refusal_elapsed_ms: i32,
-    chunk_bytes_read: u64,
     startup_url_refreshed: bool,
     refusal_started_at: Option<Instant>,
     refused: bool,
@@ -285,7 +295,6 @@ impl RangeReader {
             failures: 0,
             refusals: 0,
             refusal_elapsed_ms: 0,
-            chunk_bytes_read: 0,
             startup_url_refreshed: false,
             refusal_started_at: None,
             refused: false,
@@ -344,7 +353,7 @@ impl RangeReader {
             && cl_u64 <= EAGER_DRAIN_MAX_BYTES
             && let Ok(cl_usize) = usize::try_from(cl_u64)
         {
-            match drain_small_body(body, cl_usize, &self.cancel) {
+            match drain_small_body(body, cl_usize, &self.cancel, &self.hooks) {
                 Ok(buf) => {
                     if buf.is_empty() {
                         self.conn = None;
@@ -373,7 +382,6 @@ impl RangeReader {
 
     #[allow(clippy::too_many_lines)]
     fn open_next_inner(&mut self) -> bool {
-        self.chunk_bytes_read = 0;
         if self.total >= 0 && self.pos >= self.total.cast_unsigned() {
             self.eof = true;
             return false;
@@ -459,6 +467,11 @@ impl RangeReader {
                 {
                     self.total = val;
                 }
+                if cl == Some(0) && (self.total < 0 || self.pos < self.total.cast_unsigned()) {
+                    self.conn = None;
+                    "empty range response".clone_into(&mut self.error);
+                    return false;
+                }
             } else if status == StatusCode::OK {
                 if self.pos != 0 {
                     self.conn = None;
@@ -528,14 +541,16 @@ impl RangeReader {
             return false;
         }
 
-        // Silently retry the first non-refusal hiccup immediately (0 ms wait) on a fresh socket
-        // unless it was already a slow timeout/connect/DNS failure, so seeks never flash Reconnecting.
+        // Silently retry the first transient transport reset (including mid-body disconnects on a
+        // 200/206 response) immediately (0 ms wait) on a fresh socket, while preserving backoff,
+        // logging, and reconnecting signal for HTTP errors and slow timeout/connect/DNS failures.
         let slow_or_net_err = self.error.contains("timeout")
             || self.error.contains("timed out")
             || self.error.starts_with("connect ")
             || self.error.starts_with("dns ");
-        let fast_first_retry = !refusal && self.failures == 1;
-        if !fast_first_retry || slow_or_net_err {
+        let transport_err = self.last_status == 0 || (200..300).contains(&self.last_status);
+        let fast_first_retry = !refusal && self.failures == 1 && transport_err && !slow_or_net_err;
+        if !fast_first_retry {
             self.hooks.notify_recovering(true);
             log_msg(&format!(
                 "range: {} at byte {} (http {}), retry {}",
@@ -688,7 +703,6 @@ impl RangeReader {
                         self.startup_url_refreshed = false;
                         self.hooks.notify_recovering(false);
                     }
-                    self.chunk_bytes_read += got as u64;
                     total += got;
                     self.pos += got as u64;
                     prof_count(c"net.media_bytes", got as u64);
@@ -720,7 +734,6 @@ impl RangeReader {
         self.failures = 0;
         self.refusals = 0;
         self.refusal_elapsed_ms = 0;
-        self.chunk_bytes_read = 0;
         self.startup_url_refreshed = false;
         if offset == self.pos {
             return;
@@ -750,9 +763,12 @@ impl RangeReader {
                 return;
             }
         }
-        let had_unfinished = self.active.as_ref().is_some_and(|s| !s.is_done());
+        let drop_conn = self
+            .active
+            .as_ref()
+            .is_some_and(ActiveStream::must_drop_conn);
         self.active = None;
-        if had_unfinished {
+        if drop_conn {
             self.conn = None;
         }
         self.pos = offset;
@@ -784,9 +800,9 @@ impl LiveReader {
         let mut cur_url = url.to_owned();
         let mut req_headers = headers.to_vec();
         req_headers.push(("Range".to_owned(), "bytes=0-0".to_owned()));
+        let mut tmp_conn = None;
         for redirects in 0..=5 {
             let parsed = ParsedUrl::parse(&cur_url)?;
-            let mut tmp_conn = None;
             let resp = runtime().block_on(MediaConn::send_get(
                 &mut tmp_conn,
                 &parsed,
@@ -796,6 +812,9 @@ impl LiveReader {
             ))?;
             let status = resp.status;
             if is_redirect(status) {
+                if !tmp_conn.as_ref().is_some_and(MediaConn::is_h2) {
+                    tmp_conn = None;
+                }
                 let loc = resp
                     .headers
                     .get(http::header::LOCATION)
@@ -824,13 +843,8 @@ impl LiveReader {
                     }
                 ));
             }
-            let seq = head
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| "live head: invalid X-Head-Seqnum".to_owned())?;
-            if seq < 0 {
-                return Err("live head: invalid X-Head-Seqnum".to_owned());
-            }
+            let seq = http_parse::parse_nonneg_i64(head.trim().as_bytes())
+                .ok_or_else(|| "live head: invalid X-Head-Seqnum".to_owned())?;
             return Ok(seq);
         }
         Err("live head: too many redirects".to_owned())
@@ -1407,5 +1421,91 @@ mod tests {
         assert_eq!(out, data);
         assert!(saw_edge.load(Ordering::SeqCst) >= 2);
         assert_eq!(saw_base.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn range_reader_empty_206_does_not_spin_forever() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_http_request(&mut s);
+                let _ = s.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\nContent-Range: bytes 0-511/1024\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/empty"), Vec::new(), 512, 0, true, 0);
+        let cancel = reader.abort_handle();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.abort();
+        });
+        let mut buf = [0u8; 64];
+        let got = reader.read(&mut buf);
+        aborter.join().expect("aborter");
+        drop(reader);
+        // Server thread may still be waiting on accept if reader aborted early; only verify no tight spin.
+        assert_eq!(got, 0);
+        assert!(hits.load(Ordering::SeqCst) <= 3);
+        drop(srv);
+    }
+
+    #[test]
+    fn range_reader_seek_retains_clean_buffered_audio_and_drops_pending_err_conn() {
+        let data = test_payload(2048);
+        let data_srv = data.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = std::thread::spawn(move || {
+            // Single connection serves chunk 0 (streaming), chunk 1 (eager-drained), and seek target.
+            let (mut s, _) = listener.accept().expect("accept");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            while let Some((_, Some((start, end_opt)))) = read_http_request(&mut s) {
+                let end = end_opt
+                    .unwrap_or((data_srv.len() - 1) as u64)
+                    .min((data_srv.len() - 1) as u64);
+                let send_len = usize::try_from(end - start + 1).expect("len");
+                write_partial_response(&mut s, &data_srv, start, end, send_len, true);
+            }
+        });
+
+        let mut reader =
+            RangeReader::new(format!("http://{addr}/audio"), Vec::new(), 512, 0, false, 0);
+        // Drain chunk 0 (512 bytes) cleanly, then read 64 bytes of chunk 1 (eager-drained, body == None).
+        let mut buf = [0u8; 576];
+        assert_eq!(reader.read(&mut buf), 576);
+        assert_eq!(&buf[..], &data[..576]);
+
+        // Seek backwards while chunk 1 still has unread buffered bytes: must reuse the clean conn!
+        reader.seek_to(1024);
+        let mut tail = [0u8; 128];
+        assert_eq!(reader.read(&mut tail), 128);
+        assert_eq!(&tail[..], &data[1024..1152]);
+        drop(reader);
+        srv.join().expect("server thread");
+
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Verify `must_drop_conn()` is true when `pending_err` is set even though `is_done()` is true.
+        let mut err_stream = ActiveStream::from_buffered(Bytes::new());
+        err_stream.done = true;
+        err_stream.pending_err = Some("recv timeout".to_owned());
+        assert!(err_stream.must_drop_conn());
     }
 }

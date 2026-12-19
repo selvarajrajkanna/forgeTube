@@ -577,6 +577,9 @@ fn parse_adaptive_formats(
             if ystr_opt(f, "type") == "FORMAT_STREAM_TYPE_OTF" {
                 continue;
             }
+            if ybool(f, "isDrc", false) {
+                continue;
+            }
             let url = if c.decipher {
                 let mut sc = ystr(f, "signatureCipher");
                 if sc.is_empty() {
@@ -600,9 +603,6 @@ fn parse_adaptive_formats(
                 }
                 u
             };
-            if ybool(f, "isDrc", false) {
-                continue;
-            }
             let (mime, codecs) = split_mime(ystr_opt(f, "mimeType"));
             let avg_br = yint(f, "averageBitrate");
             let ch = yint(f, "audioChannels") as i32;
@@ -763,6 +763,7 @@ impl YtClient {
             self.set_refusal(status, reason);
             return Err(err);
         }
+        self.clear_refusal();
 
         let details = yobj(&root, "videoDetails");
         let mut out = VideoInfo {

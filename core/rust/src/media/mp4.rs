@@ -941,6 +941,7 @@ impl Fmp4Reader {
                     sink.rollback();
                     self.next_dts = initial_dts;
                 }
+                self.active_runs = 0;
                 "truncated box".clone_into(&mut self.error);
                 return false;
             }
@@ -963,6 +964,7 @@ impl Fmp4Reader {
                         sink.rollback();
                         self.next_dts = initial_dts;
                     }
+                    self.active_runs = 0;
                     "truncated box".clone_into(&mut self.error);
                     return false;
                 }
@@ -983,6 +985,7 @@ impl Fmp4Reader {
                 sink.rollback();
                 self.next_dts = initial_dts;
             }
+            self.active_runs = 0;
             "truncated box".clone_into(&mut self.error);
             return false;
         }
@@ -997,6 +1000,7 @@ impl Fmp4Reader {
         sink: &mut dyn SampleSink,
     ) -> bool {
         let Some(buf_end) = payload_start.checked_add(self.frag_buf.len() as u64) else {
+            self.active_runs = 0;
             "sample outside mdat".clone_into(&mut self.error);
             return false;
         };
@@ -1009,6 +1013,7 @@ impl Fmp4Reader {
                 if at < payload_start || at > buf_end || sz > buf_end - at {
                     sink.rollback();
                     self.next_dts = initial_dts;
+                    self.active_runs = 0;
                     "sample outside mdat".clone_into(&mut self.error);
                     return false;
                 }
@@ -1020,7 +1025,7 @@ impl Fmp4Reader {
                 let duration_ms = scale_ticks_to_ms(i64::from(rs.duration), self.track.timescale);
                 let key = (rs.flags & 0x0001_0000) == 0;
                 let src_slice = &self.frag_buf[off..end];
-                sink.emit_sample_with(
+                if !sink.emit_sample_with(
                     src_slice.len(),
                     pts_ms,
                     duration_ms,
@@ -1029,7 +1034,13 @@ impl Fmp4Reader {
                         dst.copy_from_slice(src_slice);
                         true
                     },
-                );
+                ) {
+                    sink.rollback();
+                    self.next_dts = initial_dts;
+                    self.active_runs = 0;
+                    "sample emit failed".clone_into(&mut self.error);
+                    return false;
+                }
                 self.next_dts = self.next_dts.wrapping_add(u64::from(rs.duration));
                 at += sz;
             }

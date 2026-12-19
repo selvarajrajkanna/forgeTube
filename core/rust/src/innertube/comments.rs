@@ -408,7 +408,7 @@ impl YtClient {
         let (mut doc_res, mut votes_res) =
             self.fetch_comments_pair(&def, &visitor, &token, access_token, cancel);
 
-        if doc_res.is_err() && from_cache {
+        if doc_res.is_err() && from_cache && !cancel.is_some_and(CancelHandle::is_aborted) {
             let headers = client_headers(&def, &visitor);
             let wbody = dump_body(&def, &[("videoId", video_id)]);
             let wres = fetch_blocking(
@@ -431,6 +431,7 @@ impl YtClient {
                 out.disabled = true;
                 return Ok(out);
             }
+            self.store_comments_token(video_id, &token);
             let (d2, v2) = self.fetch_comments_pair(&def, &visitor, &token, access_token, cancel);
             doc_res = d2;
             votes_res = v2;

@@ -102,8 +102,7 @@ protected:
     Hooks hooks_;
 };
 
-// Forward-only reader over a remote media track fetched via Rust HTTP/3 (QUIC on googlevideo)
-// with automatic HTTP/2 / HTTP/1.1 fallback.
+// Forward-only reader over a remote media track fetched via Rust HTTP/2 / HTTP/1.1 + rustls.
 class RangeReader : public StreamSource {
 public:
     RangeReader(std::string url, Headers headers, uint64_t chunk_size = 4 * 1024 * 1024, uint64_t start = 0,
@@ -130,7 +129,7 @@ private:
     mutable std::string error_;
 };
 
-// YouTube live track: numbered fMP4 segments (url&sq=N) read back to back over Rust HTTP/3 + HTTP/2.
+// YouTube live track: numbered fMP4 segments (url&sq=N) read back to back over Rust HTTP/2 / HTTP/1.1.
 class LiveReader : public StreamSource {
 public:
     LiveReader(std::string url, Headers headers, int64_t first_sequence);
@@ -164,7 +163,7 @@ void ensure_init();
 void warmup();
 
 // Returns a compact summary of the active TLS ciphersuite, HW AES status, and HTTP version
-// (e.g. "TLS1.3 AES-128-GCM (HW) H3"), preferring media CDN connections once established.
+// (e.g. "TLS1.3 AES-128-GCM (HW) H2"), preferring media CDN connections once established.
 std::string tls_info();
 
 }  // namespace omega::net

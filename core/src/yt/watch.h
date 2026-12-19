@@ -4,6 +4,8 @@
 #include <functional>
 #include <string>
 
+#include "net/http.h"
+
 struct OmegaRustWatchReporter;
 
 namespace omega::yt {
@@ -21,13 +23,18 @@ class WatchReporter {
 public:
     using PositionFn = std::function<int64_t()>;  // current playback position in ms (-1: not playing)
 
+    struct CallbackCtx {
+        PositionFn position;
+        net::CancelToken cancel;
+    };
+
     WatchReporter(std::string video_id, int64_t length_ms, PositionFn position, TrackingUrls initial = {});
     ~WatchReporter();
     WatchReporter(const WatchReporter&) = delete;
     WatchReporter& operator=(const WatchReporter&) = delete;
 
 private:
-    PositionFn position_;
+    CallbackCtx cb_ctx_;
     OmegaRustWatchReporter* raw_ = nullptr;
 };
 

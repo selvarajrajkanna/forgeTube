@@ -13,7 +13,7 @@
 namespace omega::yt {
 namespace {
 
-inline std::string to_str(const char* p, size_t len) { return p ? std::string(p, len) : std::string(); }
+inline std::string to_str(const char* p, size_t len) { return (p && len) ? std::string(p, len) : std::string(); }
 
 void str_sink(void* ctx, const char* data, size_t len) {
     if (ctx) static_cast<std::string*>(ctx)->assign(data ? data : "", len);
@@ -417,16 +417,16 @@ bool Client::warm_visitor(std::string& error) {
     return omega_rust_yt_client_warm_visitor(raw_, current_cancel(), &str_sink, &error);
 }
 
-const Client::Refusal& Client::refusal() const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
-    omega_rust_yt_client_refusal(raw_, &str_sink, &refusal_.status, &str_sink, &refusal_.reason);
-    return refusal_;
+Client::Refusal Client::refusal() const {
+    Refusal out;
+    omega_rust_yt_client_refusal(raw_, &str_sink, &out.status, &str_sink, &out.reason);
+    return out;
 }
 
-const std::string& Client::last_response() const {
-    std::lock_guard<std::mutex> lock(cache_mu_);
-    omega_rust_yt_client_last_response(raw_, &str_sink, &last_response_);
-    return last_response_;
+std::string Client::last_response() const {
+    std::string out;
+    omega_rust_yt_client_last_response(raw_, &str_sink, &out);
+    return out;
 }
 
 void Client::set_capture_response(bool v) { omega_rust_yt_client_set_capture(raw_, v); }

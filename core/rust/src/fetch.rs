@@ -241,17 +241,32 @@ async fn fetch_async_inner(
 
         let status = resp.status;
         if is_redirect(status)
-            && redirects < 5
             && let Some(loc) = resp
                 .headers
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             && !loc.is_empty()
         {
-            cur_url = loc.to_owned();
+            if redirects == 5 {
+                return FetchResponse {
+                    status: 0,
+                    body: Vec::new(),
+                    error: "too many redirects".to_owned(),
+                };
+            }
+            cur_url = resolve_redirect_url(&parsed, loc);
+            if let Ok(next_parsed) = ParsedUrl::parse(&cur_url)
+                && next_parsed.host_key() != parsed.host_key()
+            {
+                cur_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            }
             if status == StatusCode::SEE_OTHER {
                 "GET".clone_into(&mut cur_method);
                 cur_body = Bytes::new();
+                cur_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-type")
+                        && !k.eq_ignore_ascii_case("content-length")
+                });
             }
             continue;
         }
@@ -324,9 +339,27 @@ async fn fetch_async_inner(
     }
 }
 
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_owned();
+    }
+    let scheme = if base.tls { "https" } else { "http" };
+    if location.starts_with("//") {
+        return format!("{scheme}:{location}");
+    }
+    if location.starts_with('/') {
+        return format!("{scheme}://{}{location}", base.authority());
+    }
+    let path_only = base
+        .path
+        .split_once(['?', '#'])
+        .map_or(base.path.as_str(), |(p, _)| p);
+    let dir = path_only.rfind('/').map_or("/", |i| &path_only[..=i]);
+    format!("{scheme}://{}{dir}{location}", base.authority())
+}
+
 pub fn warmup() {
     let _ = tls::client_config_h2();
-    let _ = tls::client_config_h3();
     runtime().block_on(async {
         for host in [
             "www.youtube.com",

@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -213,17 +212,14 @@ public:
     struct Refusal {
         std::string status, reason;
     };
-    const Refusal& refusal() const;
+    Refusal refusal() const;
 
     // Raw JSON of the last player/browse response (dev tooling: ytcheck --dump).
-    const std::string& last_response() const;
+    std::string last_response() const;
     void set_capture_response(bool v);
 
 private:
     OmegaRustYtClient* raw_ = nullptr;
-    mutable std::mutex cache_mu_;
-    mutable Refusal refusal_;
-    mutable std::string last_response_;
 };
 
 // Playable video formats at or below max_height, best first: highest resolution, then fps, then the codec

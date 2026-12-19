@@ -1,4 +1,4 @@
-//! Process-wide `rustls` (`aws-lc-rs`) TLS/QUIC configuration, SHA-256, and cipher tracking.
+//! Process-wide `rustls` (`aws-lc-rs`) TLS configuration, SHA-256, and cipher tracking.
 
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,12 +7,7 @@ use aws_lc_rs::digest;
 use rustls::client::Resumption;
 use rustls::{CipherSuite, ClientConfig, ProtocolVersion, RootCertStore, SupportedCipherSuite};
 
-struct TlsConfigs {
-    h2: Arc<ClientConfig>,
-    h3: Arc<ClientConfig>,
-}
-
-static TLS_CONFIGS: OnceLock<Result<TlsConfigs, String>> = OnceLock::new();
+static TLS_CONFIG_H2: Mutex<Option<Arc<ClientConfig>>> = Mutex::new(None);
 static CA_PEM_STORE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 #[derive(Default)]
@@ -58,60 +53,49 @@ fn build_provider(hw_aes: bool) -> rustls::crypto::CryptoProvider {
     provider
 }
 
-fn build_configs() -> Result<TlsConfigs, String> {
+fn build_h2_config() -> Result<Arc<ClientConfig>, String> {
     // Take ownership of the buffered PEM so the ~230 KiB heap copy is freed once RootCertStore is built.
     let pem = CA_PEM_STORE
         .lock()
         .ok()
         .and_then(|mut g| g.take())
         .unwrap_or_default();
+    if pem.is_empty() {
+        return Err("tls: CA bundle not initialized".to_owned());
+    }
 
     let mut roots = RootCertStore::empty();
-    if !pem.is_empty() {
-        let mut cursor = Cursor::new(pem.as_slice());
-        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
-            .filter_map(Result::ok)
-            .collect();
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err("tls: no valid CA certificates parsed".to_owned());
-        }
+    let mut cursor = Cursor::new(pem.as_slice());
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
+        .filter_map(Result::ok)
+        .collect();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err("tls: no valid CA certificates parsed".to_owned());
     }
 
     let provider = Arc::new(build_provider(hw_aes_active()));
-    let base = ClientConfig::builder_with_provider(provider)
+    let mut h2 = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("tls config: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-
-    let mut h2 = base.clone();
     h2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     h2.resumption = Resumption::in_memory_sessions(32);
 
-    let mut h3 = base;
-    h3.alpn_protocols = vec![b"h3".to_vec()];
-    h3.resumption = Resumption::in_memory_sessions(32);
-
-    Ok(TlsConfigs {
-        h2: Arc::new(h2),
-        h3: Arc::new(h3),
-    })
-}
-
-fn configs() -> Result<&'static TlsConfigs, String> {
-    TLS_CONFIGS
-        .get_or_init(build_configs)
-        .as_ref()
-        .map_err(Clone::clone)
+    Ok(Arc::new(h2))
 }
 
 pub fn client_config_h2() -> Result<Arc<ClientConfig>, String> {
-    configs().map(|c| Arc::clone(&c.h2))
-}
-
-pub fn client_config_h3() -> Result<Arc<ClientConfig>, String> {
-    configs().map(|c| Arc::clone(&c.h3))
+    let mut guard = TLS_CONFIG_H2
+        .lock()
+        .map_err(|_| "tls config lock poisoned".to_owned())?;
+    if let Some(cfg) = guard.as_ref() {
+        return Ok(Arc::clone(cfg));
+    }
+    let cfg = build_h2_config()?;
+    *guard = Some(Arc::clone(&cfg));
+    Ok(cfg)
 }
 
 /// Computes SHA-256 digest using `aws-lc-rs` (replaces `psa_hash_compute` for `SponsorBlock`).
@@ -197,11 +181,6 @@ pub fn record_status(host: &str, formatted: String) {
             guard.fallback = formatted;
         }
     }
-}
-
-pub fn record_h3_status(host: &str) {
-    let accel = if hw_aes_active() { " (HW)" } else { " (SW)" };
-    record_status(host, format!("TLS1.3 AES-128-GCM{accel} H3"));
 }
 
 pub fn tls_info() -> String {

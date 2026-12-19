@@ -945,20 +945,24 @@ pub unsafe extern "C" fn omega_rust_cfg_str(
     out_sink: Option<StrSinkFn>,
     out_ctx: *mut c_void,
 ) {
-    let mut keys = Vec::with_capacity(path_len);
+    // SAFETY: Caller guarantees `fallback` is valid for `fallback_len` bytes.
+    let fb = unsafe { str_from_raw(fallback, fallback_len) };
+    let mut keys = Vec::new();
     if !path.is_null() && path_len > 0 {
         // SAFETY: Caller guarantees `path` has `path_len` entries.
         let ptrs = unsafe { slice::from_raw_parts(path, path_len) };
+        keys.reserve(ptrs.len());
         for &p in ptrs {
-            if !p.is_null() {
-                // SAFETY: Each entry is a NUL-terminated C string.
-                let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("");
-                keys.push(s);
+            if p.is_null() {
+                // SAFETY: Guaranteed by caller contract.
+                unsafe { emit_str(out_sink, out_ctx, &fb) };
+                return;
             }
+            // SAFETY: Each entry is a NUL-terminated C string.
+            let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("");
+            keys.push(s);
         }
     }
-    // SAFETY: Caller guarantees `fallback` is valid for `fallback_len` bytes.
-    let fb = unsafe { str_from_raw(fallback, fallback_len) };
     let val = remote_config::str_path(&keys, &fb);
     // SAFETY: Guaranteed by caller contract.
     unsafe { emit_str(out_sink, out_ctx, &val) };

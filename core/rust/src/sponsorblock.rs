@@ -1,9 +1,9 @@
-//! `SponsorBlock` skip-segment client using typed `serde_json` deserialization.
+//! `SponsorBlock` skip-segment client using lenient `serde_json` parsing.
 
 use std::fmt::Write;
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde_json::Value;
 
 use crate::fetch::fetch_blocking;
 use crate::net_core::{CancelHandle, elapsed_us, prof_us};
@@ -19,22 +19,6 @@ pub struct SkipSegment {
     pub end_s: f64,
 }
 
-#[derive(Deserialize)]
-struct ApiVideoEntry {
-    #[serde(rename = "videoID", default)]
-    video_id: String,
-    #[serde(default)]
-    segments: Vec<ApiSegment>,
-}
-
-#[derive(Deserialize)]
-struct ApiSegment {
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    segment: Vec<f64>,
-}
-
 fn sha256_prefix4(video_id: &str) -> String {
     let digest = tls::sha256(video_id.as_bytes());
     let mut out = String::with_capacity(4);
@@ -43,24 +27,49 @@ fn sha256_prefix4(video_id: &str) -> String {
 }
 
 fn parse_segments(body: &[u8], video_id: &str) -> Result<Vec<SkipSegment>, String> {
-    let entries: Vec<ApiVideoEntry> =
+    let root: Value =
         serde_json::from_slice(body).map_err(|_| "sponsorblock: invalid json".to_owned())?;
+    let Some(entries) = root.as_array() else {
+        return Err("sponsorblock: invalid json".to_owned());
+    };
     let mut out = Vec::new();
     for entry in entries {
-        if entry.video_id != video_id {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(vid) = obj.get("videoID").and_then(Value::as_str) else {
+            continue;
+        };
+        if vid != video_id {
             continue;
         }
-        for seg in entry.segments {
-            if seg.segment.len() == 2 {
-                let start_s = seg.segment[0];
-                let end_s = seg.segment[1];
-                if start_s.is_finite() && end_s.is_finite() && start_s >= 0.0 && end_s > start_s {
-                    out.push(SkipSegment {
-                        category: seg.category,
-                        start_s,
-                        end_s,
-                    });
-                }
+        let Some(segs) = obj.get("segments").and_then(Value::as_array) else {
+            continue;
+        };
+        for seg in segs {
+            let Some(sobj) = seg.as_object() else {
+                continue;
+            };
+            let Some(pair) = sobj.get("segment").and_then(Value::as_array) else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            let (Some(start_s), Some(end_s)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+                continue;
+            };
+            if start_s.is_finite() && end_s.is_finite() && start_s >= 0.0 && end_s > start_s {
+                let category = sobj
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                out.push(SkipSegment {
+                    category,
+                    start_s,
+                    end_s,
+                });
             }
         }
     }
@@ -134,5 +143,21 @@ mod tests {
     #[test]
     fn sha256_prefix4_matches_standard() {
         assert_eq!(sha256_prefix4("abc"), "ba78");
+    }
+
+    #[test]
+    fn tolerates_malformed_entries_in_same_bucket() {
+        let raw = br#"[
+            {"videoID":"other","segments":[{"category":null,"segment":["bad",2.0]}]},
+            {"videoID":"abc123","segments":[
+                {"category":null,"segment":[1.0,2.0]},
+                {"category":"sponsor","segment":[10.0,20.0]},
+                {"category":"bad","segment":["x",5.0]}
+            ]}
+        ]"#;
+        let segs = parse_segments(raw, "abc123").expect("segments");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].category, "");
+        assert_eq!(segs[1].category, "sponsor");
     }
 }

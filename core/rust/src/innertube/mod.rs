@@ -612,6 +612,29 @@ fn watch_next_cache() -> &'static WatchNextCache {
     })
 }
 
+struct WatchNextInFlightGuard<'a> {
+    cache: &'static WatchNextCache,
+    key: &'a str,
+    committed: bool,
+}
+
+impl Drop for WatchNextInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut entries = self
+            .cache
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|e| !(e.key == self.key && e.in_flight));
+        drop(entries);
+        self.cache.notify.notify_waiters();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn fetch_watch_next_cached_async<F, Fut>(
     key: &str,
     cancel: Option<&CancelHandle>,
@@ -630,7 +653,8 @@ where
                 error: "cancelled".to_owned(),
             });
         }
-        let wait_fut = {
+        let mut notified = std::pin::pin!(cache.notify.notified());
+        let waiting = {
             let mut entries = cache
                 .mu
                 .lock()
@@ -645,9 +669,10 @@ where
                     return Arc::clone(resp);
                 }
                 if existing.in_flight {
-                    Some(cache.notify.notified())
+                    notified.as_mut().enable();
+                    true
                 } else {
-                    None
+                    false
                 }
             } else {
                 prof_count(c"yt.watch_next_miss", 1);
@@ -663,10 +688,10 @@ where
                     in_flight: true,
                     ready: false,
                 });
-                None
+                false
             }
         };
-        if let Some(notified) = wait_fut {
+        if waiting {
             if let Some(c) = cancel {
                 let tok = c.token();
                 tokio::select! {
@@ -692,6 +717,12 @@ where
         break;
     }
 
+    let mut guard = WatchNextInFlightGuard {
+        cache,
+        key,
+        committed: false,
+    };
+
     // Shared across concurrent details()/related()/comments(): fetcher must not carry caller cancel.
     let res = Arc::new(fetcher().await);
 
@@ -711,6 +742,7 @@ where
             }
         }
     }
+    guard.committed = true;
     cache.notify.notify_waiters();
 
     if cancel.is_some_and(CancelHandle::is_aborted) {

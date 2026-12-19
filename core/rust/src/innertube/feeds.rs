@@ -287,11 +287,19 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
         .and_then(|m| yobj(m, "contentMetadataViewModel"))
         .and_then(|cm| yarr(cm, "metadataRows"))
     {
-        for row in rows {
+        for (row_idx, row) in rows.iter().enumerate() {
             if let Some(mparts) = yarr(row, "metadataParts") {
                 for part in mparts {
                     let text = ytext(yobj(part, "text"));
-                    push_meta_parts(&text, &mut parts);
+                    if row_idx == 0 {
+                        // Keep channel names containing '·' or '•' intact so views/published never shift.
+                        let clean = trimmed(&text);
+                        if !clean.is_empty() {
+                            parts.push(clean);
+                        }
+                    } else {
+                        push_meta_parts(&text, &mut parts);
+                    }
                 }
             }
         }
@@ -545,9 +553,13 @@ fn extract_autoplay_video_id(autoplay: &Value) -> String {
     if let Some(sets) = yobj(autoplay, "autoplay").and_then(|a| yarr(a, "sets")) {
         for st in sets {
             if ystr_opt(st, "mode") == "NORMAL" {
-                return yobj(st, "autoplayVideoRenderer")
+                let id = yobj(st, "autoplayVideoRenderer")
                     .and_then(|avr| yfind(avr, "watchEndpoint"))
                     .map_or_else(String::new, |we| ystr(we, "videoId"));
+                if !id.is_empty() {
+                    return id;
+                }
+                break;
             }
         }
     }
@@ -863,7 +875,12 @@ impl YtClient {
         let mut about_desc = String::new();
         if let Some(meta) = yfind(&root, "channelMetadataRenderer") {
             header.title = ystr(meta, "title");
-            header.avatar = ythumb(yobj(meta, "avatar"));
+            let av = ythumb(yobj(meta, "avatar"));
+            header.avatar = if av.is_empty() {
+                av
+            } else {
+                normalize_avatar_url(av)
+            };
             about_desc = field_text(meta, "description");
         }
         if let Some(page) = yfind(&root, "pageHeaderViewModel") {
@@ -880,13 +897,23 @@ impl YtClient {
                 .and_then(|img| yarr(img, "sources"))
                 && let Some(last) = sources.last()
             {
-                header.banner = ystr(last, "url");
+                let bn = ystr(last, "url");
+                header.banner = if bn.is_empty() {
+                    bn
+                } else {
+                    normalize_avatar_url(bn)
+                };
             }
         }
         if header.banner.is_empty()
             && let Some(c4) = yfind(&root, "c4TabbedHeaderRenderer")
         {
-            header.banner = ythumb(yobj(c4, "banner"));
+            let bn = ythumb(yobj(c4, "banner"));
+            header.banner = if bn.is_empty() {
+                bn
+            } else {
+                normalize_avatar_url(bn)
+            };
         }
         if continuation.is_empty() {
             let about_tok = extract_about_token(&root);
@@ -1264,5 +1291,42 @@ mod tests {
         assert_eq!(feed.items[1].channel, "Channel B");
         assert_eq!(feed.items[1].views, "45K views");
         assert_eq!(feed.items[1].published, "2 weeks ago");
+    }
+
+    #[test]
+    fn parse_lockup_keeps_channel_separator_and_autoplay_falls_back() {
+        let lockup = json!({
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "contentId": "lock1234567",
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Separator Test" },
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [
+                                { "metadataParts": [{ "text": { "content": "News · Live" } }] },
+                                { "metadataParts": [{ "text": { "content": "10K views • 1 day ago" } }] }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let mut feed = Feed::default();
+        parse_lockup(&lockup, &mut feed);
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].channel, "News · Live");
+        assert_eq!(feed.items[0].views, "10K views");
+        assert_eq!(feed.items[0].published, "1 day ago");
+
+        let autoplay = json!({
+            "autoplay": {
+                "sets": [
+                    { "mode": "NORMAL", "autoplayVideoRenderer": {} }
+                ]
+            },
+            "fallback": { "watchEndpoint": { "videoId": "fb123456789" } }
+        });
+        assert_eq!(extract_autoplay_video_id(&autoplay), "fb123456789");
     }
 }

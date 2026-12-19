@@ -1,15 +1,15 @@
-//! Shared Tokio runtime, cancellation, Happy Eyeballs DNS cache, HTTP/1.1+2 pool, and HTTP/3 (QUIC) pool.
+//! Shared Tokio runtime, cancellation, Happy Eyeballs DNS cache, and HTTP/2 + HTTP/1.1 connection pool.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -216,13 +216,13 @@ async fn resolve_raw(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     Ok(addrs)
 }
 
-pub async fn resolve_cached(
+async fn resolve_cached_flagged(
     host: &str,
     port: u16,
     cancel: Option<&CancelHandle>,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<(Vec<SocketAddr>, bool), String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
+        return Ok((vec![SocketAddr::new(ip, port)], false));
     }
     let key = format!("{host}:{port}");
     let hit = dns_cache().lock().ok().and_then(|mut c| c.lookup(&key));
@@ -243,14 +243,24 @@ pub async fn resolve_cached(
                 });
             }
         }
-        return Ok(addrs);
+        return Ok((addrs, true));
     }
     prof_count(c"http.dns_miss", 1);
     let addrs = cancellable(cancel, resolve_raw(host, port)).await?;
     if let Ok(mut c) = dns_cache().lock() {
         c.put(key, addrs.clone());
     }
-    Ok(addrs)
+    Ok((addrs, false))
+}
+
+pub async fn resolve_cached(
+    host: &str,
+    port: u16,
+    cancel: Option<&CancelHandle>,
+) -> Result<Vec<SocketAddr>, String> {
+    resolve_cached_flagged(host, port, cancel)
+        .await
+        .map(|(addrs, _)| addrs)
 }
 
 pub fn invalidate_dns(host: &str, port: u16) {
@@ -289,7 +299,21 @@ async fn connect_single(addr: SocketAddr, large_rcvbuf: bool) -> Result<TcpStrea
     if large_rcvbuf {
         let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
     }
-    let _ = sock.connect(&addr.into());
+    if let Err(e) = sock.connect(&addr.into()) {
+        let in_progress = e.kind() == std::io::ErrorKind::WouldBlock || {
+            #[cfg(unix)]
+            {
+                e.raw_os_error() == Some(libc::EINPROGRESS)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if !in_progress {
+            return Err(format!("connect {addr}: {e}"));
+        }
+    }
     let std_stream: std::net::TcpStream = sock.into();
     let stream = TcpStream::from_std(std_stream).map_err(|e| format!("tcp {addr}: {e}"))?;
     tokio::time::timeout(CONNECT_TIMEOUT, stream.writable())
@@ -382,7 +406,7 @@ pub async fn connect_tcp(
     large_rcvbuf: bool,
     cancel: Option<&CancelHandle>,
 ) -> Result<TcpStream, String> {
-    let addrs = resolve_cached(host, port, cancel).await?;
+    let (addrs, from_cache) = resolve_cached_flagged(host, port, cancel).await?;
     let t0 = Instant::now();
     match cancellable(cancel, connect_tcp_addrs(&addrs, large_rcvbuf)).await {
         Ok((stream, winner)) => {
@@ -391,7 +415,7 @@ pub async fn connect_tcp(
             Ok(stream)
         }
         Err(err) => {
-            if err == "aborted" {
+            if err == "aborted" || !from_cache {
                 return Err(err);
             }
             invalidate_dns(host, port);
@@ -540,10 +564,10 @@ pub fn build_request(
     url: &ParsedUrl,
     headers: &[(String, String)],
     body: Bytes,
-    h2_or_h3: bool,
+    is_h2: bool,
 ) -> Result<Request<Full<Bytes>>, String> {
     let m = Method::from_bytes(method.as_bytes()).map_err(|_| "bad method".to_owned())?;
-    let uri = if h2_or_h3 {
+    let uri = if is_h2 {
         url.to_full_uri()?
     } else {
         url.to_origin_uri()?
@@ -557,11 +581,18 @@ pub fn build_request(
         }
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
-            if h2_or_h3 {
+            if is_h2 {
                 continue;
             }
         }
-        if h2_or_h3 && k.eq_ignore_ascii_case("connection") {
+        // RFC 9113 §8.2.2 forbids connection-specific headers on HTTP/2.
+        if is_h2
+            && (k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("keep-alive")
+                || k.eq_ignore_ascii_case("proxy-connection")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("upgrade"))
+        {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
@@ -574,7 +605,7 @@ pub fn build_request(
     if !has_ua {
         builder = builder.header(http::header::USER_AGENT, "forgetube");
     }
-    if !h2_or_h3 && !has_host {
+    if !is_h2 && !has_host {
         builder = builder.header(http::header::HOST, url.authority());
     }
     builder
@@ -583,18 +614,13 @@ pub fn build_request(
 }
 
 // -----------------------------------------------------------------------------
-// Unified Streaming Response Body (H1 / H2 / H3)
+// Unified Streaming Response Body (H1 / H2)
 // -----------------------------------------------------------------------------
 
 pub enum ResponseBody {
     Hyper {
         incoming: Incoming,
         h2_key: Option<String>,
-        timeout: Duration,
-    },
-    H3 {
-        stream: Box<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>>,
-        host_key: String,
         timeout: Duration,
     },
 }
@@ -625,7 +651,7 @@ impl ResponseBody {
                         Ok(f) => f,
                         Err(e) => {
                             if let Some(k) = h2_key.as_deref() {
-                                remove_h2(k);
+                                remove_h2_if_closed(k);
                             }
                             return Err(format!("recv error: {e}"));
                         }
@@ -634,29 +660,6 @@ impl ResponseBody {
                         && !data.is_empty()
                     {
                         return Ok(Some(data));
-                    }
-                },
-                Self::H3 {
-                    stream,
-                    host_key,
-                    timeout,
-                } => loop {
-                    let chunk = match tokio::time::timeout(*timeout, stream.recv_data()).await {
-                        Ok(Ok(c)) => c,
-                        Ok(Err(e)) => {
-                            evict_h3_on_error(host_key);
-                            return Err(format!("h3 recv error: {e}"));
-                        }
-                        Err(_) => {
-                            evict_h3_on_error(host_key);
-                            return Err("h3 recv timeout".to_owned());
-                        }
-                    };
-                    let Some(mut buf) = chunk else {
-                        return Ok(None);
-                    };
-                    if buf.has_remaining() {
-                        return Ok(Some(buf.copy_to_bytes(buf.remaining())));
                     }
                 },
             }
@@ -739,6 +742,14 @@ fn put_h2(key: String, sender: hyper::client::conn::http2::SendRequest<Full<Byte
 
 fn remove_h2(key: &str) {
     if let Ok(mut pool) = http_pool().lock() {
+        pool.h2.remove(key);
+    }
+}
+
+fn remove_h2_if_closed(key: &str) {
+    if let Ok(mut pool) = http_pool().lock()
+        && pool.h2.get(key).is_some_and(|e| e.sender.is_closed())
+    {
         pool.h2.remove(key);
     }
 }
@@ -862,7 +873,7 @@ impl MediaConn {
         }
     }
 
-    fn is_h2(&self) -> bool {
+    pub(crate) fn is_h2(&self) -> bool {
         matches!(self.sender, MediaSender::H2(_))
     }
 
@@ -1024,7 +1035,12 @@ async fn send_h1_h2_with_timeout(
                     },
                 });
             }
-            Err(e) if e == "aborted" => return Err(e),
+            Err(e) if e == "aborted" => {
+                if sender.is_closed() {
+                    remove_h2(&key);
+                }
+                return Err(e);
+            }
             Err(_) => {
                 remove_h2(&key);
             }
@@ -1035,7 +1051,6 @@ async fn send_h1_h2_with_timeout(
     let (is_h2, h2_opt, h1_opt) = connect_hyper(url, large_rcvbuf, IO_TIMEOUT, cancel).await?;
     if is_h2 {
         let mut sender = h2_opt.ok_or_else(|| "missing h2 sender".to_owned())?;
-        put_h2(key.clone(), sender.clone());
         let req = build_request(method, url, headers, body, true)?;
         let resp = cancellable(cancel, async {
             tokio::time::timeout(timeout, async {
@@ -1051,6 +1066,7 @@ async fn send_h1_h2_with_timeout(
         .await;
         match resp {
             Ok(r) => {
+                put_h2(key.clone(), sender);
                 let (parts, incoming) = r.into_parts();
                 Ok(StreamResponse {
                     status: parts.status,
@@ -1063,7 +1079,11 @@ async fn send_h1_h2_with_timeout(
                 })
             }
             Err(e) => {
-                remove_h2(&key);
+                if e == "aborted" && !sender.is_closed() {
+                    put_h2(key, sender);
+                } else if sender.is_closed() {
+                    remove_h2(&key);
+                }
                 Err(e)
             }
         }
@@ -1093,311 +1113,4 @@ async fn send_h1_h2_with_timeout(
             },
         })
     }
-}
-
-// -----------------------------------------------------------------------------
-// HTTP/3 (QUIC) Pool for *.googlevideo.com (with automatic H2 fallback)
-// -----------------------------------------------------------------------------
-
-const H3_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-const H3_HEADER_TIMEOUT: Duration = Duration::from_secs(4);
-const H3_BLOCK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-const H3_ERROR_WINDOW: Duration = Duration::from_secs(60);
-const H3_IDLE_TTL: Duration = Duration::from_secs(20);
-const H3_MAX_CONNS: usize = 4;
-
-struct H3Entry {
-    sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-struct H3State {
-    v4_endpoint: Option<quinn::Endpoint>,
-    v6_endpoint: Option<quinn::Endpoint>,
-    blocked_until: Option<Instant>,
-    error_window_start: Option<Instant>,
-    stream_errors: u32,
-    conns: HashMap<String, H3Entry>,
-}
-
-fn h3_state() -> &'static Mutex<H3State> {
-    static STATE: OnceLock<Mutex<H3State>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(H3State::default()))
-}
-
-pub fn should_try_h3(url: &ParsedUrl) -> bool {
-    if !url.tls || !url.host.ends_with(".googlevideo.com") {
-        return false;
-    }
-    h3_state()
-        .lock()
-        .is_ok_and(|s| s.blocked_until.is_none_or(|t| Instant::now() >= t))
-}
-
-fn mark_h3_blocked() {
-    if let Ok(mut s) = h3_state().lock() {
-        s.blocked_until = Some(Instant::now() + H3_BLOCK_COOLDOWN);
-        s.stream_errors = 0;
-        s.error_window_start = None;
-        s.conns.clear();
-    }
-}
-
-fn evict_h3_on_error(key: &str) {
-    let mut tripped = false;
-    if let Ok(mut s) = h3_state().lock() {
-        s.conns.remove(key);
-        let now = Instant::now();
-        let reset = s
-            .error_window_start
-            .is_none_or(|t| now.saturating_duration_since(t) > H3_ERROR_WINDOW);
-        if reset {
-            s.error_window_start = Some(now);
-            s.stream_errors = 1;
-        } else {
-            s.stream_errors = s.stream_errors.saturating_add(1);
-            if s.stream_errors >= 2 {
-                s.blocked_until = Some(now + H3_BLOCK_COOLDOWN);
-                s.stream_errors = 0;
-                s.error_window_start = None;
-                s.conns.clear();
-                tripped = true;
-            }
-        }
-    }
-    if tripped {
-        log_msg("net: repeated h3 stream errors, falling back to HTTP/2 for 5 min");
-    }
-}
-
-fn make_quinn_client_config() -> Result<quinn::ClientConfig, String> {
-    let tls_cfg = tls::client_config_h3()?;
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
-        .map_err(|e| format!("h3 tls config: {e}"))?;
-    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    let mut transport = quinn::TransportConfig::default();
-    if let Ok(idle) = Duration::from_secs(20).try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
-    transport.keep_alive_interval(Some(Duration::from_secs(8)));
-    // Connection window = 4x stream window so a paused 4K video stream never starves audio.
-    transport.receive_window((8u32 * 1024 * 1024).into());
-    transport.stream_receive_window((2u32 * 1024 * 1024).into());
-    cfg.transport_config(Arc::new(transport));
-    Ok(cfg)
-}
-
-fn get_quinn_endpoint(is_ipv6: bool) -> Result<quinn::Endpoint, String> {
-    let mut guard = h3_state()
-        .lock()
-        .map_err(|_| "h3 state poisoned".to_owned())?;
-    let slot = if is_ipv6 {
-        &mut guard.v6_endpoint
-    } else {
-        &mut guard.v4_endpoint
-    };
-    if let Some(ep) = slot {
-        return Ok(ep.clone());
-    }
-    let bind_addr = if is_ipv6 {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
-    let mut ep =
-        quinn::Endpoint::client(bind_addr).map_err(|e| format!("h3 endpoint bind: {e}"))?;
-    ep.set_default_client_config(make_quinn_client_config()?);
-    *slot = Some(ep.clone());
-    Ok(ep)
-}
-
-async fn send_h3_on(
-    sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    host_key: &str,
-    url: &ParsedUrl,
-    headers: &[(String, String)],
-    cancel: Option<&CancelHandle>,
-) -> Result<StreamResponse, String> {
-    let uri = url.to_full_uri()?;
-    let mut builder = Request::builder().method(Method::GET).uri(uri);
-    let mut has_ua = false;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("user-agent") {
-            has_ua = true;
-        }
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
-            continue;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, val);
-        }
-    }
-    if !has_ua {
-        builder = builder.header(http::header::USER_AGENT, "forgetube");
-    }
-    let req = builder.body(()).map_err(|e| format!("h3 req: {e}"))?;
-
-    cancellable(cancel, async {
-        tokio::time::timeout(H3_HEADER_TIMEOUT, async {
-            let mut stream = sender
-                .send_request(req)
-                .await
-                .map_err(|e| format!("h3 send: {e}"))?;
-            stream
-                .finish()
-                .await
-                .map_err(|e| format!("h3 finish: {e}"))?;
-            let resp = stream
-                .recv_response()
-                .await
-                .map_err(|e| format!("h3 resp: {e}"))?;
-            Ok(StreamResponse {
-                status: resp.status(),
-                headers: resp.headers().clone(),
-                body: ResponseBody::H3 {
-                    stream: Box::new(stream),
-                    host_key: host_key.to_owned(),
-                    timeout: MEDIA_IO_TIMEOUT,
-                },
-            })
-        })
-        .await
-        .map_err(|_| "h3 header timeout".to_owned())?
-    })
-    .await
-}
-
-/// Attempts an HTTP/3 GET on `*.googlevideo.com`. Returns `Err` to let caller fall back to HTTP/2.
-pub async fn try_send_h3_get(
-    url: &ParsedUrl,
-    headers: &[(String, String)],
-    large_rcvbuf: bool,
-    cancel: Option<&CancelHandle>,
-) -> Result<StreamResponse, String> {
-    let key = media_pool_key(url, large_rcvbuf);
-
-    // Fast path: reuse multiplexed H3 connection.
-    let cached = h3_state().lock().ok().and_then(|mut s| {
-        let now = Instant::now();
-        s.conns
-            .retain(|_, e| now.saturating_duration_since(e.last_used) < H3_IDLE_TTL);
-        s.conns.get_mut(&key).map(|e| {
-            e.last_used = now;
-            e.sender.clone()
-        })
-    });
-    if let Some(mut sender) = cached {
-        match send_h3_on(&mut sender, &key, url, headers, cancel).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) if e == "aborted" => return Err(e),
-            Err(_) => {
-                evict_h3_on_error(&key);
-                // Fall straight back to HTTP/2 on a stale/broken pooled H3 connection instead of
-                // blocking another QUIC handshake on the same media read.
-                return Err("pooled h3 failed".to_owned());
-            }
-        }
-    }
-
-    let addrs = resolve_cached(&url.host, url.port, cancel).await?;
-    let addr = addrs[0];
-    let ep = get_quinn_endpoint(addr.is_ipv6())?;
-    let connecting = ep
-        .connect(addr, &url.host)
-        .map_err(|e| format!("h3 connect: {e}"))?;
-
-    let t0 = Instant::now();
-    let conn = match cancellable(cancel, async {
-        tokio::time::timeout(H3_CONNECT_TIMEOUT, connecting)
-            .await
-            .map_err(|_| "h3 handshake timed out".to_owned())?
-            .map_err(|e| format!("h3 handshake: {e}"))
-    })
-    .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if e != "aborted" {
-                mark_h3_blocked();
-            }
-            return Err(e);
-        }
-    };
-    prof_us(c"http.tls_handshake", elapsed_us(t0));
-    tls::record_h3_status(&url.host);
-
-    let quinn_conn = h3_quinn::Connection::new(conn);
-    let (mut driver, mut sender) = cancellable(cancel, async {
-        tokio::time::timeout(H3_CONNECT_TIMEOUT, h3::client::new(quinn_conn))
-            .await
-            .map_err(|_| "h3 init timeout".to_owned())?
-            .map_err(|e| format!("h3 init: {e}"))
-    })
-    .await?;
-    tokio::spawn(async move {
-        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-    });
-
-    if let Ok(mut s) = h3_state().lock() {
-        let now = Instant::now();
-        s.conns
-            .retain(|_, e| now.saturating_duration_since(e.last_used) < H3_IDLE_TTL);
-        if !s.conns.contains_key(&key)
-            && s.conns.len() >= H3_MAX_CONNS
-            && let Some(oldest) = s
-                .conns
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-        {
-            s.conns.remove(&oldest);
-        }
-        s.conns.insert(
-            key.clone(),
-            H3Entry {
-                sender: sender.clone(),
-                last_used: now,
-            },
-        );
-    }
-    match send_h3_on(&mut sender, &key, url, headers, cancel).await {
-        Ok(resp) => Ok(resp),
-        Err(e) => {
-            if e != "aborted" {
-                evict_h3_on_error(&key);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Sends a media GET using HTTP/3 (QUIC) on `*.googlevideo.com` with transparent HTTP/2 fallback.
-pub async fn send_media_get(
-    url: &ParsedUrl,
-    headers: &[(String, String)],
-    large_rcvbuf: bool,
-    prefer_h3: bool,
-    cancel: Option<&CancelHandle>,
-) -> Result<StreamResponse, String> {
-    if prefer_h3 && should_try_h3(url) {
-        match try_send_h3_get(url, headers, large_rcvbuf, cancel).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) if e == "aborted" => return Err(e),
-            Err(_) => {}
-        }
-    }
-    send_h1_h2_with_timeout(
-        "GET",
-        url,
-        headers,
-        Bytes::new(),
-        large_rcvbuf,
-        MEDIA_IO_TIMEOUT,
-        cancel,
-    )
-    .await
 }

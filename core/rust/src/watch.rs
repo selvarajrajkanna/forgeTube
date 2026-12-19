@@ -1,13 +1,14 @@
 //! `YouTube` watch-history playback & watchtime pings (`WatchReporter`).
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::fetch::fetch_blocking;
+use crate::fetch::{fetch_async, fetch_blocking};
 use crate::net_core::{CancelHandle, log_msg, runtime};
 use crate::{auth, remote_config};
 
@@ -280,9 +281,16 @@ fn fetch_tracking_urls(
     video_id: &str,
     token: &str,
     sts_fn: &(dyn Fn() -> i32 + Send + Sync),
-    cancel: Option<&CancelHandle>,
+    signal: &StopSignal,
+    cancel: &CancelHandle,
 ) -> Result<TrackingUrls, String> {
+    if signal.is_stopped() || cancel.is_aborted() {
+        return Err("aborted".to_owned());
+    }
     let sts = sts_fn();
+    if signal.is_stopped() || cancel.is_aborted() {
+        return Err("aborted".to_owned());
+    }
     let mut candidates = Vec::new();
     for entry in remote_config::player_clients(false) {
         if entry.client_name == "TVHTML5" {
@@ -303,7 +311,7 @@ fn fetch_tracking_urls(
 
     let mut last_diag = "unknown".to_owned();
     for c in &candidates {
-        match tracking_urls_with(c, video_id, token, sts, cancel) {
+        match tracking_urls_with(c, video_id, token, sts, Some(cancel)) {
             Ok(tr) => return Ok(tr),
             Err(d) => last_diag = d,
         }
@@ -336,15 +344,94 @@ impl StopSignal {
     }
 
     fn wait_500ms(&self) -> bool {
-        let Ok(g) = self.stopped.lock() else {
+        let Ok(mut g) = self.stopped.lock() else {
             return true;
         };
-        if *g {
-            return true;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !*g {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let Ok((guard, _)) = self.cv.wait_timeout(g, deadline - now) else {
+                return true;
+            };
+            g = guard;
         }
-        self.cv
-            .wait_timeout(g, Duration::from_millis(500))
-            .map_or(true, |(guard, _)| *guard)
+        true
+    }
+}
+
+struct FinalPingJob {
+    video_id: String,
+    url: String,
+    token: String,
+    user_agent: String,
+    span_start_ms: i64,
+    span_end_ms: i64,
+}
+
+#[derive(Default)]
+struct FinalPingState {
+    pending: VecDeque<FinalPingJob>,
+    running: bool,
+}
+
+fn final_ping_queue() -> &'static Mutex<FinalPingState> {
+    static Q: OnceLock<Mutex<FinalPingState>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(FinalPingState::default()))
+}
+
+fn enqueue_final_ping(job: FinalPingJob) {
+    const MAX_PENDING: usize = 4;
+    let should_spawn = {
+        let Ok(mut q) = final_ping_queue().lock() else {
+            return;
+        };
+        if q.pending.len() >= MAX_PENDING {
+            q.pending.pop_front();
+        }
+        q.pending.push_back(job);
+        if q.running {
+            false
+        } else {
+            q.running = true;
+            true
+        }
+    };
+    if should_spawn {
+        runtime().spawn(drain_final_pings());
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+async fn drain_final_pings() {
+    loop {
+        let next = {
+            let Ok(mut q) = final_ping_queue().lock() else {
+                return;
+            };
+            let Some(job) = q.pending.pop_front() else {
+                q.running = false;
+                return;
+            };
+            job
+        };
+        let mut headers = Vec::with_capacity(2);
+        headers.push(("Authorization".to_owned(), format!("Bearer {}", next.token)));
+        if !next.user_agent.is_empty() {
+            headers.push(("User-Agent".to_owned(), next.user_agent));
+        }
+        let res = fetch_async("GET", &next.url, &headers, &[], 64 * 1024, None).await;
+        let st = if res.error.is_empty() { res.status } else { 0 };
+        if !(200..300).contains(&st) {
+            log_msg(&format!(
+                "history: final watchtime {} {:.0}-{:.0} s -> failed (http {st})",
+                next.video_id,
+                (next.span_start_ms as f64) / 1000.0,
+                (next.span_end_ms as f64) / 1000.0
+            ));
+        }
     }
 }
 
@@ -410,7 +497,7 @@ fn run_loop(
         return;
     }
     let tr = if initial.playback.is_empty() {
-        match fetch_tracking_urls(video_id, &token, sts_fn, Some(cancel)) {
+        match fetch_tracking_urls(video_id, &token, sts_fn, signal, cancel) {
             Ok(urls) => urls,
             Err(diag) => {
                 log_msg(&format!(
@@ -487,8 +574,7 @@ fn run_loop(
         if tr.watchtime.is_empty() {
             continue;
         }
-        let tok =
-            auth::access_token(if final_report { None } else { Some(cancel) }).unwrap_or_default();
+        let tok = auth::access_token(Some(cancel)).unwrap_or_default();
         if tok.is_empty() {
             return;
         }
@@ -516,20 +602,15 @@ fn run_loop(
         let final_url = stats_url(&tr.watchtime, &wf);
 
         if final_report {
-            let vid = video_id.to_owned();
-            let ua_c = ua.clone();
-            let s0 = span_start;
-            let s1 = last;
-            // Send the final resume-point ping asynchronously without blocking Player teardown.
-            runtime().spawn_blocking(move || {
-                let st = ping(&final_url, &tok, &ua_c, None);
-                if !(200..300).contains(&st) {
-                    log_msg(&format!(
-                        "history: final watchtime {vid} {:.0}-{:.0} s -> failed (http {st})",
-                        (s0 as f64) / 1000.0,
-                        (s1 as f64) / 1000.0
-                    ));
-                }
+            // Send the final resume-point ping via a bounded async FIFO queue without blocking
+            // Player teardown or holding threads from Tokio's DNS blocking pool.
+            enqueue_final_ping(FinalPingJob {
+                video_id: video_id.to_owned(),
+                url: final_url,
+                token: tok,
+                user_agent: ua.clone(),
+                span_start_ms: span_start,
+                span_end_ms: last,
             });
             break;
         }

@@ -607,7 +607,7 @@ impl WebmReader {
             self.cluster_time.saturating_add(i64::from(rel)),
             self.timecode_scale,
         );
-        sink.emit_sample_with(
+        if !sink.emit_sample_with(
             payload.len(),
             pts_ms,
             0,
@@ -616,7 +616,10 @@ impl WebmReader {
                 dst.copy_from_slice(payload);
                 true
             },
-        );
+        ) {
+            "sample emit failed".clone_into(&mut self.error);
+            return Err(());
+        }
         pending_pts.push(pts_ms);
         Ok(true)
     }
