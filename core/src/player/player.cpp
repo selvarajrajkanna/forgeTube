@@ -665,6 +665,8 @@ bool Player::start() {
         stream_refused_ = false;
         dsp_confirmed_ = false;
         paused_ = false;
+        paused_by_focus_ = false;
+        buffering_paused_ = false;
         eos_ = false;
         errors_ = 0;
         feed_from_ms_ = 0;
@@ -990,16 +992,23 @@ bool Player::seek(int64_t ms) {
     const int64_t started_ms = started_at_ms_.load();
     stall_grace_until_ms_ = (started_ms > 0 ? (now_ms - started_ms) : 0) + 3000;
     int rc = -1;
+    bool resume_after_seek = false;
     {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
         if (!handle_ || !running_.load() || stopped_.load()) {
             seek_pending_ = false;
             return false;
         }
+        if (buffering_paused_.exchange(false, std::memory_order_relaxed) && !paused_) {
+            resume_after_seek = true;
+        }
         seek_started_us_.store(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),
             std::memory_order_relaxed);
         rc = api_->seek(handle_, static_cast<uint64_t>(target));
+        if (rc == 0 && resume_after_seek) {
+            api_->resume(handle_);
+        }
     }
     if (rc != 0 && running_.load() && !stopped_.load()) {
         sleep_ms(50);
@@ -1009,6 +1018,9 @@ bool Player::seek(int64_t ms) {
             return false;
         }
         rc = api_->seek(handle_, static_cast<uint64_t>(target));
+        if (rc == 0 && resume_after_seek) {
+            api_->resume(handle_);
+        }
     }
     int64_t resume_pos = target;
     bool seek_ok = (rc == 0);
@@ -1018,6 +1030,9 @@ bool Player::seek(int64_t ms) {
         bool got_pos = false;
         {
             std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+            if (handle_ && resume_after_seek && !paused_) {
+                api_->resume(handle_);
+            }
             if (handle_ && api_->get_playing_time && api_->get_playing_time(handle_, &esp_pos) == 0) {
                 got_pos = true;
             }
@@ -1516,6 +1531,7 @@ void Player::control_loop() {
     uint64_t last_pos = 0;
     auto last_advance = Clock::now();
     auto last_poll = Clock::now();
+    auto buffering_started = Clock::now();
     uint64_t prev_poll_pos = 0;
     uint64_t seek_prev_pos = 0;
     int seek_advances = 0;
@@ -1544,7 +1560,7 @@ void Player::control_loop() {
                     if (new_pos >= t->wake_pos_ms.load(std::memory_order_seq_cst)) notify_track(*t);
                 }
             }
-            if (!paused_ && !eos_ && have_poll_pos) {
+            if (!paused_ && !buffering_paused_ && !eos_ && have_poll_pos) {
                 const double rate = std::max(1.0, playback_rate_.load(std::memory_order_relaxed));
                 const uint64_t max_expected =
                     std::max<uint64_t>(750, static_cast<uint64_t>(std::max<int64_t>(50, poll_dt_ms) * rate * 3.0));
@@ -1560,7 +1576,67 @@ void Player::control_loop() {
                 }
             }
             prev_poll_pos = pos;
-            have_poll_pos = !paused_ && !eos_;
+            have_poll_pos = !paused_ && !buffering_paused_ && !eos_;
+
+            // Pause ESPlayer cleanly when video starves so audio does not run ahead of a frozen frame
+            // and trigger a post-recovery catch-up burst; resume once 3 s of video has refilled.
+            if (cfg_.use_video && !paused_ && !eos_) {
+                const int64_t v_sub = video_.submitted_ms.load(std::memory_order_relaxed);
+                const int64_t v_q = video_.queued_ms.load(std::memory_order_relaxed);
+                bool v_done = false;
+                {
+                    std::lock_guard<std::mutex> vlock(video_.mutex);
+                    v_done = video_.demux_done;
+                }
+                const int64_t v_ahead = std::max<int64_t>(0, v_sub - new_pos) + v_q;
+                if (!buffering_paused_.load(std::memory_order_relaxed)) {
+                    if (!v_done && v_q == 0 && v_sub <= new_pos + 250 &&
+                        ms_since(started_at) >= stall_grace_until_ms_) {
+                        bool paused_now = false;
+                        {
+                            std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                            if (handle_ && running_ && !paused_ && !eos_ && !seek_pending_ &&
+                                !buffering_paused_.load(std::memory_order_relaxed)) {
+                                const int prc = api_->pause(handle_);
+                                if (prc == 0) {
+                                    buffering_paused_.store(true, std::memory_order_relaxed);
+                                    paused_now = true;
+                                }
+                            }
+                        }
+                        if (paused_now) {
+                            ++stalls_;
+                            in_stall = false;
+                            buffering_started = now;
+                            last_advance = now;
+                            OLOG("video starved -> pausing for rebuffer at %lld ms (v_sub=%lld a_sub=%lld vq=%lld aq=%lld)",
+                                 static_cast<long long>(new_pos), static_cast<long long>(v_sub),
+                                 static_cast<long long>(audio_.submitted_ms.load(std::memory_order_relaxed)),
+                                 static_cast<long long>(v_q),
+                                 static_cast<long long>(audio_.queued_ms.load(std::memory_order_relaxed)));
+                        }
+                    }
+                } else if (v_done || v_ahead >= 3000) {
+                    bool resumed_now = false;
+                    {
+                        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+                        if (handle_ && running_ && !paused_ && !eos_ &&
+                            buffering_paused_.load(std::memory_order_relaxed)) {
+                            const int rrc = api_->resume(handle_);
+                            buffering_paused_.store(false, std::memory_order_relaxed);
+                            resumed_now = (rrc == 0);
+                            if (rrc != 0) OLOG("video refilled -> esp resume failed (%d)", rrc);
+                        }
+                    }
+                    if (resumed_now) {
+                        last_pos = pos;
+                        last_advance = now;
+                        OLOG("video refilled -> resuming after %lld ms (v_ahead=%lld ms, done=%d)",
+                             static_cast<long long>(ms_since(buffering_started)),
+                             static_cast<long long>(v_ahead), v_done ? 1 : 0);
+                    }
+                }
+            }
         } else {
             have_poll_pos = false;
             if (!paused_ && !eos_) {
@@ -1585,7 +1661,7 @@ void Player::control_loop() {
                 seek_prev_pos = pos;
             }
         }
-        if (paused_ || eos_ || ms_since(started_at) < stall_grace_until_ms_) {
+        if (paused_ || buffering_paused_ || eos_ || ms_since(started_at) < stall_grace_until_ms_) {
             last_advance = Clock::now();
             continue;
         }
@@ -1615,10 +1691,15 @@ void Player::toggle_pause() {
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
         if (!handle_ || !prepared_) return;
         paused_by_focus_ = false;
-        paused_ = !paused_;
-        is_paused = paused_;
-        int rc = is_paused ? api_->pause(handle_) : api_->resume(handle_);
-        if (rc != 0) OLOG("esp %s -> %d", is_paused ? "pause" : "resume", rc);
+        if (buffering_paused_.exchange(false, std::memory_order_relaxed)) {
+            paused_ = true;
+            is_paused = true;
+        } else {
+            paused_ = !paused_;
+            is_paused = paused_;
+            int rc = is_paused ? api_->pause(handle_) : api_->resume(handle_);
+            if (rc != 0) OLOG("esp %s -> %d", is_paused ? "pause" : "resume", rc);
+        }
     }
     esp::set_display_wake_lock(!is_paused);
 }
@@ -1643,7 +1724,8 @@ PlayerStats Player::stats() {
     s.errors = errors_;
     s.eos = eos_ ? 1 : 0;
     s.duration_ms = duration_ms_;
-    s.reconnecting = (video_.reconnecting || audio_.reconnecting) ? 1 : 0;
+    const bool buf_paused = buffering_paused_.load(std::memory_order_relaxed);
+    s.reconnecting = (video_.reconnecting || audio_.reconnecting || buf_paused) ? 1 : 0;
     s.dropped_frames = dropped_frames_;
     s.dsp_bits = dsp_bits_.load(std::memory_order_relaxed);
     s.dsp_hf = dsp_hf_.load(std::memory_order_relaxed);
@@ -1656,7 +1738,7 @@ PlayerStats Player::stats() {
     std::unique_lock<std::mutex> lock(ctrl_mutex_, std::try_to_lock);
     if (lock.owns_lock() && handle_) {
         last_state_ = static_cast<esp::State>(api_->get_state(handle_));
-        s.state = last_state_;
+        s.state = (buf_paused && last_state_ == esp::STATE_PAUSED) ? esp::STATE_PLAYING : last_state_;
         if (prepared_ && s.state >= esp::STATE_READY && api_->get_adaptive_info) {
             uint64_t adaptive_drops = 0;
             if (api_->get_adaptive_info(handle_, &adaptive_drops, esp::ADAPT_DROPPED_FRAMES) == 0) {
@@ -1672,7 +1754,7 @@ PlayerStats Player::stats() {
             }
         }
     } else {
-        s.state = last_state_;
+        s.state = (buf_paused && last_state_ == esp::STATE_PAUSED) ? esp::STATE_PLAYING : last_state_;
     }
     return s;
 }
@@ -1815,7 +1897,8 @@ void Player::on_sound_focus_changed(void*, int focus_mask, int focus_state,
             if (!p->paused_) {
                 p->paused_ = true;
                 p->paused_by_focus_ = true;
-                const int rc = p->api_->pause(p->handle_);
+                const bool was_buf_paused = p->buffering_paused_.exchange(false, std::memory_order_relaxed);
+                const int rc = was_buf_paused ? 0 : p->api_->pause(p->handle_);
                 OLOG("esp audio focus released (reason=%d) -> pause (%d)", reason, rc);
                 wake_action = 0;
             }

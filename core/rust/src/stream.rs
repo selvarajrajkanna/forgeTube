@@ -661,20 +661,27 @@ impl RangeReader {
             1500.min(self.hooks.refusal_budget_ms / 2)
         };
 
-        if !refusal && self.failures == 2 && !self.base_url.is_empty() && self.url != self.base_url
+        let mut switched_to_base = false;
+        let fallback_base_at = if slow_or_net_err { 1 } else { 2 };
+        if !refusal
+            && self.failures == fallback_base_at
+            && !self.base_url.is_empty()
+            && self.url != self.base_url
         {
             self.url.clone_from(&self.base_url);
             self.parsed_url = None;
+            switched_to_base = true;
         }
 
+        let refresh_at = if slow_or_net_err { 2 } else { 3 };
         let want_refresh = self.hooks.refresh_url.is_some()
             && ((refusal
                 && (!startup_wait_url
                     || (!self.startup_url_refreshed
                         && self.refusal_elapsed_ms >= refresh_after_ms)))
                 || (!refusal
-                    && self.failures >= 3
-                    && (self.failures == 3 || (self.failures % 6) == 0)));
+                    && self.failures >= refresh_at
+                    && (self.failures == refresh_at || (self.failures - refresh_at) % 6 == 0)));
 
         if want_refresh && let Some(ref refresh_fn) = self.hooks.refresh_url {
             if startup_wait_url {
@@ -700,7 +707,7 @@ impl RangeReader {
 
         let shift = self.failures.clamp(0, 5);
         let backoff = (250i32 << shift).min(if refusal { 2000 } else { 5000 });
-        let mut wait_ms = if fast_first_retry || got_new_url {
+        let mut wait_ms = if fast_first_retry || got_new_url || switched_to_base {
             0
         } else {
             backoff

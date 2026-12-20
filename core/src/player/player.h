@@ -43,8 +43,8 @@ struct PlayerConfig {
     int64_t audio_delay_ms = 0;     // initial A/V sync offset applied from Packet 0
     bool is_hdr = false;
     int hdr_mode = 0;               // 0 None, 1 HDR10, 2 HLG
-    int64_t max_queue_ms = 20000;   // demuxed read-ahead per stream (network side, >3x feed_ahead_ms)
-    size_t max_queue_bytes = 32u << 20;  // ...and its memory cap (~8-12 s of 4K60 VP9/AV1)
+    int64_t max_queue_ms = 60000;   // demuxed read-ahead per stream (~15 MiB at 1080p; capped by max_queue_bytes on 4K)
+    size_t max_queue_bytes = 48u << 20;  // ...and its memory cap (~12-18 s of 4K60, full 60 s of 1080p)
     int64_t feed_ahead_ms = 6000;   // how far ahead of the playback clock we submit to ESPlayer
     double playback_rate = 1.0;     // initial playback speed applied right after esplusplayer_start()
     int refusal_budget_ms = 1500;   // startup 403/410 retry budget before switching player client
@@ -172,7 +172,7 @@ private:
     std::atomic<double> playback_rate_{1.0};
     std::atomic<int32_t> dsp_bits_{0}, dsp_hf_{0};
     std::atomic<bool> prepared_{false}, prepare_failed_{false}, start_failed_{false}, paused_{false}, eos_{false},
-                      dsp_confirmed_{false}, paused_by_focus_{false};
+                      dsp_confirmed_{false}, paused_by_focus_{false}, buffering_paused_{false};
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
     std::atomic<uint32_t> errors_{0}, stalls_{0}, dropped_frames_{0}, video_bitrate_kbps_{0};
