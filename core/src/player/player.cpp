@@ -125,6 +125,7 @@ void Player::teardown_esp() {
     if (ssi && api_ && api_->destroy_sound_stream_info) {
         api_->destroy_sound_stream_info(ssi);
     }
+    esp::set_display_wake_lock(false);
 }
 
 void Player::abort_track_source(Track& t) {
@@ -518,7 +519,11 @@ bool Player::start() {
 
         if (cfg_.use_audio) {
             if (api_->create_sound_stream_info && api_->set_sound_stream_info) {
-                int s_rc = api_->create_sound_stream_info(0 /* SOUND_STREAM_TYPE_MEDIA */, nullptr, nullptr, &sound_stream_info_);
+                int s_rc = api_->create_sound_stream_info(
+                    0 /* SOUND_STREAM_TYPE_MEDIA */,
+                    reinterpret_cast<void*>(&Player::on_sound_focus_changed),
+                    this,
+                    &sound_stream_info_);
                 if (s_rc == 0 && sound_stream_info_) {
                     rc = api_->set_sound_stream_info(handle_, sound_stream_info_);
                     if (rc != 0) OLOG("esp set_sound_stream_info(media) -> %d", rc);
@@ -1496,6 +1501,7 @@ void Player::control_loop() {
             if (rate_rc != 0) OLOG("esp initial set_playback_rate(%.2f) -> %d", init_rate, rate_rc);
         }
     }
+    if (rc == 0) esp::set_display_wake_lock(true);
     const auto started_at = Clock::now();
     started_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(started_at.time_since_epoch()).count();
     if (rc != 0) {
@@ -1604,11 +1610,17 @@ void Player::control_loop() {
 }
 
 void Player::toggle_pause() {
-    std::lock_guard<std::mutex> lock(ctrl_mutex_);
-    if (!handle_ || !prepared_) return;
-    paused_ = !paused_;
-    int rc = paused_ ? api_->pause(handle_) : api_->resume(handle_);
-    if (rc != 0) OLOG("esp %s -> %d", paused_ ? "pause" : "resume", rc);
+    bool is_paused = false;
+    {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        if (!handle_ || !prepared_) return;
+        paused_by_focus_ = false;
+        paused_ = !paused_;
+        is_paused = paused_;
+        int rc = is_paused ? api_->pause(handle_) : api_->resume(handle_);
+        if (rc != 0) OLOG("esp %s -> %d", is_paused ? "pause" : "resume", rc);
+    }
+    esp::set_display_wake_lock(!is_paused);
 }
 
 bool Player::set_rate(double rate) {
@@ -1645,11 +1657,18 @@ PlayerStats Player::stats() {
     if (lock.owns_lock() && handle_) {
         last_state_ = static_cast<esp::State>(api_->get_state(handle_));
         s.state = last_state_;
-        if (prepared_ && s.state >= esp::STATE_READY) {
+        if (prepared_ && s.state >= esp::STATE_READY && api_->get_adaptive_info) {
             uint64_t adaptive_drops = 0;
-            if (api_->get_adaptive_info &&
-                api_->get_adaptive_info(handle_, &adaptive_drops, esp::ADAPT_DROPPED_FRAMES) == 0) {
+            if (api_->get_adaptive_info(handle_, &adaptive_drops, esp::ADAPT_DROPPED_FRAMES) == 0) {
                 s.dropped_frames = static_cast<uint32_t>(std::min<uint64_t>(adaptive_drops, UINT32_MAX));
+            }
+            uint64_t cu_video = 0;
+            if (api_->get_adaptive_info(handle_, &cu_video, esp::ADAPT_DROPPED_VIDEO_FOR_CATCHUP) == 0) {
+                s.dropped_video_catchup = static_cast<uint32_t>(std::min<uint64_t>(cu_video, UINT32_MAX));
+            }
+            uint64_t cu_audio = 0;
+            if (api_->get_adaptive_info(handle_, &cu_audio, esp::ADAPT_DROPPED_AUDIO_FOR_CATCHUP) == 0) {
+                s.dropped_audio_catchup = static_cast<uint32_t>(std::min<uint64_t>(cu_audio, UINT32_MAX));
             }
         }
     } else {
@@ -1777,6 +1796,40 @@ void Player::on_video_frame_dropped(uint64_t count, void* self) {
         OLOG("video frames dropped: total=%u at pos=%lld ms", cur,
              static_cast<long long>(p->position_ms_.load(std::memory_order_relaxed)));
     }
+}
+
+void Player::on_sound_focus_changed(void*, int focus_mask, int focus_state,
+                                    int reason, int, const char*, void* self) {
+    auto* p = static_cast<Player*>(self);
+    if (!p || p->shutting_down_esp_.load(std::memory_order_acquire)) return;
+    if (!p->prepared_.load(std::memory_order_acquire) || (focus_mask & 1 /* SOUND_STREAM_FOCUS_FOR_PLAYBACK */) == 0) {
+        return;
+    }
+    int wake_action = -1;
+    {
+        std::lock_guard<std::mutex> lock(p->ctrl_mutex_);
+        if (!p->handle_ || !p->running_.load(std::memory_order_relaxed) || p->stopped_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (focus_state == 0 /* SOUND_STREAM_FOCUS_STATE_RELEASED */) {
+            if (!p->paused_) {
+                p->paused_ = true;
+                p->paused_by_focus_ = true;
+                const int rc = p->api_->pause(p->handle_);
+                OLOG("esp audio focus released (reason=%d) -> pause (%d)", reason, rc);
+                wake_action = 0;
+            }
+        } else if (focus_state == 1 /* SOUND_STREAM_FOCUS_STATE_ACQUIRED */) {
+            if (p->paused_by_focus_ && p->paused_) {
+                p->paused_ = false;
+                p->paused_by_focus_ = false;
+                const int rc = p->api_->resume(p->handle_);
+                OLOG("esp audio focus acquired (reason=%d) -> resume (%d)", reason, rc);
+                wake_action = 1;
+            }
+        }
+    }
+    if (wake_action >= 0) esp::set_display_wake_lock(wake_action == 1);
 }
 
 }  // namespace omega

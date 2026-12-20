@@ -2264,13 +2264,16 @@ namespace ForgeTube.Ui
                     : "";
                 string tlsTag = NativeCore.TlsInfo();
                 runtimeStatsTag ??= $"Tizen {BugReport.TizenVersion} · .NET {Environment.Version}";
+                string catchupTag = (stats.DroppedVideoCatchup > 0 || stats.DroppedAudioCatchup > 0)
+                    ? $" (cu v{stats.DroppedVideoCatchup}/a{stats.DroppedAudioCatchup})"
+                    : "";
                 statsLabel.Text =
                     "  " + (info.Current != null ? QualityLabel(info.Current) : $"{maxHeight}p") + vRate +
                     (info.AudioCodec.Length > 0 ? $" | {AudioCodecLabel(info.AudioCodec)}{aRate}{aDsp}" : "") +
                     (sessionSpeed != 1.0 ? $" · {sessionSpeed:0.##}x" : "") +
                     (info.AudioTrack.Length > 0 ? $" | {info.AudioTrack}" : "") + delayTag + "\n" +
                     $"  {PipelineTag(info)} | v{BugReport.AppVersion} | {runtimeStatsTag}" + (tlsTag.Length > 0 ? $" | {tlsTag}" : "") + "\n" +
-                    $"  buf v{stats.VideoQueuedMs / 1000.0:F1}s a{stats.AudioQueuedMs / 1000.0:F1}s | drop {stats.DroppedFrames} | stalls {stats.Stalls} | err {stats.Errors}" +
+                    $"  buf v{stats.VideoQueuedMs / 1000.0:F1}s a{stats.AudioQueuedMs / 1000.0:F1}s | drop {stats.DroppedFrames}{catchupTag} | stalls {stats.Stalls} | err {stats.Errors}" +
                     (sysLine.Length > 0 ? "\n" + sysLine : "");
             }
             if (toast != null && toast.Visibility && now > toastUntil)

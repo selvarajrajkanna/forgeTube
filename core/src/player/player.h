@@ -68,6 +68,8 @@ struct PlayerStats {
     int32_t dsp_hf;              // 0 off/bypass, 1 16 kHz->20 kHz, 2 12 kHz SWB->20 kHz
     uint32_t video_bitrate_kbps; // rolling 1-second encoded video bitrate (kb/s)
     int32_t seeking;             // 1 while a seek is pending completion
+    uint32_t dropped_video_catchup; // video frames dropped by ESPlayer for A/V catch-up
+    uint32_t dropped_audio_catchup; // audio frames dropped by ESPlayer for A/V catch-up
 };
 
 // Plays one DASH video track + one audio track (fragmented MP4 or WebM over HTTP) with ESPlayer.
@@ -147,6 +149,8 @@ private:
     static void on_ready_to_seek(esp::StreamType type, uint64_t time_ms, void* self);
     static void on_seek_done(void* self);
     static void on_video_frame_dropped(uint64_t count, void* self);
+    static void on_sound_focus_changed(void* stream_info, int focus_mask, int focus_state,
+                                       int reason, int sound_behavior, const char* extra_info, void* self);
 
     PlayerConfig cfg_;
     const esp::Api* api_ = nullptr;
@@ -168,7 +172,7 @@ private:
     std::atomic<double> playback_rate_{1.0};
     std::atomic<int32_t> dsp_bits_{0}, dsp_hf_{0};
     std::atomic<bool> prepared_{false}, prepare_failed_{false}, start_failed_{false}, paused_{false}, eos_{false},
-                      dsp_confirmed_{false};
+                      dsp_confirmed_{false}, paused_by_focus_{false};
     std::mutex state_mutex_;
     std::condition_variable state_cv_;
     std::atomic<uint32_t> errors_{0}, stalls_{0}, dropped_frames_{0}, video_bitrate_kbps_{0};

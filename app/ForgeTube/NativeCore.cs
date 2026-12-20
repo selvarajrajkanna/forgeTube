@@ -79,6 +79,8 @@ namespace ForgeTube
             public int DspHf;
             public uint VideoBitrateKbps;
             public int Seeking;
+            public uint DroppedVideoCatchup;
+            public uint DroppedAudioCatchup;
         }
 
         // --- Bound unmanaged function pointers (cdecl) -------------------------------------------------------

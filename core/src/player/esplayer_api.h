@@ -176,4 +176,8 @@ const Api* api();
 // Returns total estimated Bluetooth A2DP sink latency in ms, or 0 if unavailable.
 int query_bt_audio_delay_ms();
 
+// Optionally acquires/releases Tizen's POWER_LOCK_DISPLAY_NORMAL via libcapi-system-device.so.0
+// to suppress the TV screensaver during active playback. Safe no-op if unavailable or denied.
+void set_display_wake_lock(bool on);
+
 }  // namespace omega::esp

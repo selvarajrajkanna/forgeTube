@@ -54,6 +54,8 @@ typedef struct {
     int32_t dsp_hf;          // HF band extension: 0 off/bypass, 1 16kHz->20kHz, 2 12kHz SWB->20kHz
     uint32_t video_bitrate_kbps; // rolling 1-second encoded video bitrate (kb/s)
     int32_t seeking;             // 1 while a seek is pending completion
+    uint32_t dropped_video_catchup; // video frames dropped by ESPlayer for A/V catch-up
+    uint32_t dropped_audio_catchup; // audio frames dropped by ESPlayer for A/V catch-up
 } omega_player_stats;
 
 // Resolves a YouTube video id (InnerTube), picks the best video <= max_height + AAC, and starts playing.

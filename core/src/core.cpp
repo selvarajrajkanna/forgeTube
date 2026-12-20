@@ -859,6 +859,8 @@ void omega_player_get_stats(omega_player* p, omega_player_stats* out) {
     out->dsp_hf = s.dsp_hf;
     out->video_bitrate_kbps = s.video_bitrate_kbps;
     out->seeking = s.seeking;
+    out->dropped_video_catchup = s.dropped_video_catchup;
+    out->dropped_audio_catchup = s.dropped_audio_catchup;
 }
 
 void omega_player_stop(omega_player* p) {

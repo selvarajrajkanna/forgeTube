@@ -3,13 +3,9 @@
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <string>
-#include <string_view>
 
 #include "util/log.h"
 
@@ -85,16 +81,24 @@ using BusGetSyncFn = void* (*)(int bus_type, void* cancellable, void** error);
 using BusCallSyncFn = void* (*)(void* conn, const char* bus_name, const char* object_path, const char* interface_name,
                                 const char* method_name, void* parameters, const void* reply_type, int flags,
                                 int timeout_msec, void* cancellable, void** error);
-using VariantPrintFn = char* (*)(void* value, int type_annotate);
+using VariantNChildrenFn = size_t (*)(void* value);
+using VariantGetChildValueFn = void* (*)(void* value, size_t index);
+using VariantLookupValueFn = void* (*)(void* dictionary, const char* key, const void* expected_type);
+using VariantGetTypeStringFn = const char* (*)(void* value);
+using VariantGetStringFn = const char* (*)(void* value, size_t* length);
+using VariantGetUint16Fn = uint16_t (*)(void* value);
 using VariantUnrefFn = void (*)(void* value);
-using FreeFn = void (*)(void* mem);
 
 struct GioApi {
     BusGetSyncFn bus_get_sync = nullptr;
     BusCallSyncFn bus_call_sync = nullptr;
-    VariantPrintFn variant_print = nullptr;
+    VariantNChildrenFn variant_n_children = nullptr;
+    VariantGetChildValueFn variant_get_child_value = nullptr;
+    VariantLookupValueFn variant_lookup_value = nullptr;
+    VariantGetTypeStringFn variant_get_type_string = nullptr;
+    VariantGetStringFn variant_get_string = nullptr;
+    VariantGetUint16Fn variant_get_uint16 = nullptr;
     VariantUnrefFn variant_unref = nullptr;
-    FreeFn g_free_fn = nullptr;
     void* sys_bus = nullptr;
     bool ready = false;
 };
@@ -113,13 +117,42 @@ void load_gio() {
     if (!gio) return;
     bind_optional(gio, g_gio.bus_get_sync, "g_bus_get_sync");
     bind_optional(gio, g_gio.bus_call_sync, "g_dbus_connection_call_sync");
-    bind_optional(glib, g_gio.variant_print, "g_variant_print");
+    bind_optional(glib, g_gio.variant_n_children, "g_variant_n_children");
+    bind_optional(glib, g_gio.variant_get_child_value, "g_variant_get_child_value");
+    bind_optional(glib, g_gio.variant_lookup_value, "g_variant_lookup_value");
+    bind_optional(glib, g_gio.variant_get_type_string, "g_variant_get_type_string");
+    bind_optional(glib, g_gio.variant_get_string, "g_variant_get_string");
+    bind_optional(glib, g_gio.variant_get_uint16, "g_variant_get_uint16");
     bind_optional(glib, g_gio.variant_unref, "g_variant_unref");
-    bind_optional(glib, g_gio.g_free_fn, "g_free");
-    if (g_gio.bus_get_sync && g_gio.bus_call_sync && g_gio.variant_print && g_gio.variant_unref && g_gio.g_free_fn) {
+    if (g_gio.bus_get_sync && g_gio.bus_call_sync && g_gio.variant_n_children && g_gio.variant_get_child_value &&
+        g_gio.variant_lookup_value && g_gio.variant_get_type_string && g_gio.variant_get_string &&
+        g_gio.variant_get_uint16 && g_gio.variant_unref) {
         g_gio.sys_bus = g_gio.bus_get_sync(1 /* G_BUS_TYPE_SYSTEM */, nullptr, nullptr);
         g_gio.ready = (g_gio.sys_bus != nullptr);
     }
+}
+
+using PowerLockFn = int (*)(int type, int timeout_ms);
+using PowerUnlockFn = int (*)(int type);
+
+struct PowerApi {
+    PowerLockFn request_lock = nullptr;
+    PowerUnlockFn release_lock = nullptr;
+    bool loaded = false;
+};
+
+PowerApi g_power{};
+std::mutex g_power_mu;
+bool g_display_locked = false;
+bool g_display_lock_denied = false;
+
+void load_power() {
+    void* dev = dlopen("libcapi-system-device.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!dev) dev = dlopen("libcapi-system-device.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!dev) return;
+    bind_optional(dev, g_power.request_lock, "device_power_request_lock");
+    bind_optional(dev, g_power.release_lock, "device_power_release_lock");
+    g_power.loaded = (g_power.request_lock && g_power.release_lock);
 }
 
 }  // namespace
@@ -150,61 +183,63 @@ int query_bt_audio_delay_ms() {
         return -1;
     }
 
-    char* text = g_gio.variant_print(res, 1);
-    g_gio.variant_unref(res);
-    if (!text) {
-        g_last_bt_delay = -1;
-        return -1;
-    }
-
+    // Read (a{oa{sa{sv}}}) directly via GVariant without g_variant_print formatting/string scanning,
+    // aligning with Tizen 10's kdbus GVariantVector fast path.
     unsigned long best_raw = 0;
     bool found_active = false;
     bool picked_active = false;
-    const char* cursor = text;
-    const char* kIface = "org.bluez.MediaTransport1";
-    while ((cursor = std::strstr(cursor, kIface)) != nullptr) {
-        cursor += std::strlen(kIface);
-        const char* brace = std::strchr(cursor, '{');
-        if (!brace) break;
-        int depth = 0;
-        const char* end = brace;
-        for (; *end != '\0'; ++end) {
-            if (*end == '{') ++depth;
-            else if (*end == '}' && --depth == 0) {
-                ++end;
-                break;
-            }
-        }
-        std::string_view dict(brace, static_cast<size_t>(end - brace));
-        bool is_active = dict.find("'State': <'active'>") != std::string_view::npos;
-        bool is_pending = dict.find("'State': <'pending'>") != std::string_view::npos;
-        if (!is_active && !is_pending) {
-            cursor = end;
-            continue;
-        }
-        found_active = true;
-        size_t dpos = dict.find("'Delay': <");
-        if (dpos != std::string_view::npos) {
-            size_t vpos = dpos + 10;
-            size_t vend = dict.find('>', vpos);
-            if (vend != std::string_view::npos) {
-                std::string_view inner = dict.substr(vpos, vend - vpos);
-                while (!inner.empty() && inner.back() == ' ') inner.remove_suffix(1);
-                // g_variant_print(res, 1) formats as "<uint16 1800>" or "<@q 1800>": skip the type token.
-                size_t sp = inner.rfind(' ');
-                if (sp != std::string_view::npos) inner.remove_prefix(sp + 1);
-                if (!inner.empty() && std::isdigit(static_cast<unsigned char>(inner[0]))) {
-                    unsigned long raw = std::strtoul(inner.data(), nullptr, 10);
-                    if (raw > 0 && (is_active || !picked_active)) {
-                        best_raw = raw;
-                        if (is_active) picked_active = true;
+    if (g_gio.variant_n_children(res) >= 1) {
+        void* objects = g_gio.variant_get_child_value(res, 0);
+        if (objects) {
+            const size_t n = g_gio.variant_n_children(objects);
+            for (size_t i = 0; i < n; ++i) {
+                void* entry = g_gio.variant_get_child_value(objects, i);
+                if (!entry) continue;
+                if (g_gio.variant_n_children(entry) >= 2) {
+                    void* ifaces = g_gio.variant_get_child_value(entry, 1);
+                    if (ifaces) {
+                        void* props = g_gio.variant_lookup_value(ifaces, "org.bluez.MediaTransport1", nullptr);
+                        if (props) {
+                            bool is_active = false;
+                            bool is_pending = false;
+                            void* state_v = g_gio.variant_lookup_value(props, "State", nullptr);
+                            if (state_v) {
+                                const char* ts = g_gio.variant_get_type_string(state_v);
+                                if (ts && std::strcmp(ts, "s") == 0) {
+                                    const char* st = g_gio.variant_get_string(state_v, nullptr);
+                                    if (st) {
+                                        is_active = (std::strcmp(st, "active") == 0);
+                                        is_pending = (std::strcmp(st, "pending") == 0);
+                                    }
+                                }
+                                g_gio.variant_unref(state_v);
+                            }
+                            if (is_active || is_pending) {
+                                found_active = true;
+                                void* delay_v = g_gio.variant_lookup_value(props, "Delay", nullptr);
+                                if (delay_v) {
+                                    const char* ts = g_gio.variant_get_type_string(delay_v);
+                                    if (ts && std::strcmp(ts, "q") == 0) {
+                                        const uint16_t raw = g_gio.variant_get_uint16(delay_v);
+                                        if (raw > 0 && (is_active || !picked_active)) {
+                                            best_raw = raw;
+                                            if (is_active) picked_active = true;
+                                        }
+                                    }
+                                    g_gio.variant_unref(delay_v);
+                                }
+                            }
+                            g_gio.variant_unref(props);
+                        }
+                        g_gio.variant_unref(ifaces);
                     }
                 }
+                g_gio.variant_unref(entry);
             }
+            g_gio.variant_unref(objects);
         }
-        cursor = end;
     }
-    g_gio.g_free_fn(text);
+    g_gio.variant_unref(res);
 
     if (!found_active) {
         g_last_bt_delay = 0;
@@ -215,6 +250,27 @@ int query_bt_audio_delay_ms() {
     int delay_ms = (best_raw > 0) ? std::clamp(static_cast<int>((best_raw + 5) / 10) + 30, 40, 600) : 180;
     g_last_bt_delay = delay_ms;
     return delay_ms;
+}
+
+void set_display_wake_lock(bool on) {
+    static std::once_flag power_once;
+    std::call_once(power_once, load_power);
+    if (!g_power.loaded) return;
+    constexpr int kPowerLockDisplayNormal = 1;
+    std::lock_guard<std::mutex> lock(g_power_mu);
+    if (on) {
+        if (g_display_locked || g_display_lock_denied) return;
+        const int rc = g_power.request_lock(kPowerLockDisplayNormal, 0);
+        if (rc == 0) {
+            g_display_locked = true;
+        } else {
+            g_display_lock_denied = true;
+            OLOG("power: device_power_request_lock(DISPLAY_NORMAL) -> %d", rc);
+        }
+    } else if (g_display_locked) {
+        g_power.release_lock(kPowerLockDisplayNormal);
+        g_display_locked = false;
+    }
 }
 
 }  // namespace omega::esp
