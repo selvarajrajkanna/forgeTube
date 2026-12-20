@@ -138,6 +138,7 @@ where
 const DNS_FRESH_TTL: Duration = Duration::from_secs(20 * 60);
 const DNS_STALE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const DNS_MAX_ENTRIES: usize = 64;
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -145,7 +146,9 @@ const MEDIA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MEDIA_REUSE_HEADER_TIMEOUT: Duration = Duration::from_millis(2500);
 const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const MEDIA_IO_TIMEOUT: Duration = Duration::from_secs(6);
-const MEDIA_CONN_IDLE_TTL: Duration = Duration::from_secs(12);
+// Exceeds the ~16 s playback time of an eagerly drained 256 KiB Opus audio chunk so
+// MediaConn stays warm across audio range sleeps instead of re-handshaking every chunk.
+const MEDIA_CONN_IDLE_TTL: Duration = Duration::from_secs(30);
 
 struct DnsEntry {
     key: String,
@@ -205,8 +208,9 @@ fn dns_cache() -> &'static Mutex<DnsCache> {
 
 async fn resolve_raw(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let t0 = Instant::now();
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
+        .map_err(|_| format!("dns {host}: timeout"))?
         .map_err(|e| format!("dns {host}: {e}"))?
         .collect();
     prof_us(c"http.dns", elapsed_us(t0));

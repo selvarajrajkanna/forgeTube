@@ -34,7 +34,7 @@ namespace ForgeTube.Ui
         private string loadedThumbUrl;
         private string loadedChannelAvatarUrl;
 
-        private const int PreloadDwellMs = 1000;
+        private const int PreloadDwellMs = 2200;
         private const int MarqueeDwellMs = 450;
         private const long PreloadClientTtlMs = 40000;
         private const int MaxRecentPreloads = 8;
@@ -161,7 +161,7 @@ namespace ForgeTube.Ui
         {
             Card c = pendingPreloadCard;
             pendingPreloadCard = null;
-            if (c == null || !c.focused || !c.Shown || c.Item == null)
+            if (c == null || c.Disposed || !c.focused || !c.Shown || c.Item == null || UiWork.Moving)
             {
                 return false;
             }
@@ -229,10 +229,7 @@ namespace ForgeTube.Ui
                 Size = new Size(width, Theme.CardInfoHeight),
                 BackgroundColor = Theme.CardInfo,
             };
-            using (var bottomRound = new Vector4(0f, 0f, Theme.CardRadius, Theme.CardRadius))
-            {
-                info.CornerRadius = bottomRound;
-            }
+            Widgets.RoundBottom(info, Theme.CardRadius);
             Add(info);
 
             // On top of the info box's edge: the watched-fraction bar sits on the seam.
@@ -539,10 +536,7 @@ namespace ForgeTube.Ui
             ApplyFocusColors();
             float r = focused ? Theme.CardRadiusFocused : Theme.CardRadius;
             Widgets.Round(thumb, r);
-            using (var bottomRound = new Vector4(0f, 0f, r, r))
-            {
-                info.CornerRadius = bottomRound;
-            }
+            Widgets.RoundBottom(info, r);
             Widgets.SetVisible(focusBack, focused);
             Widgets.Round(focusBack, r + 2);
             if (zoom == null)

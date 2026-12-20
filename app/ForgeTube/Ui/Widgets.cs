@@ -53,14 +53,43 @@ namespace ForgeTube.Ui
             return label;
         }
 
+        private static readonly Dictionary<float, Vector4> UniformRadiusCache = new Dictionary<float, Vector4>(16);
+        private static readonly Dictionary<float, Vector4> BottomRadiusCache = new Dictionary<float, Vector4>(8);
+
+        private static Vector4 GetUniformRadius(float radius)
+        {
+            if (!UniformRadiusCache.TryGetValue(radius, out Vector4 v))
+            {
+                v = new Vector4(radius, radius, radius, radius);
+                UniformRadiusCache[radius] = v;
+            }
+            return v;
+        }
+
+        private static Vector4 GetBottomRadius(float radius)
+        {
+            if (!BottomRadiusCache.TryGetValue(radius, out Vector4 v))
+            {
+                v = new Vector4(0f, 0f, radius, radius);
+                BottomRadiusCache[radius] = v;
+            }
+            return v;
+        }
+
         public static T Round<T>(T view, float radius) where T : View
         {
             if (radius > 0f)
             {
-                using (var r = new Vector4(radius, radius, radius, radius))
-                {
-                    view.CornerRadius = r;
-                }
+                view.CornerRadius = GetUniformRadius(radius);
+            }
+            return view;
+        }
+
+        public static T RoundBottom<T>(T view, float radius) where T : View
+        {
+            if (radius > 0f)
+            {
+                view.CornerRadius = GetBottomRadius(radius);
             }
             return view;
         }
@@ -114,10 +143,7 @@ namespace ForgeTube.Ui
                 Size = new Size(width, Theme.CardInfoHeight),
                 BackgroundColor = Theme.CardInfo,
             };
-            using (var bottomRound = new Vector4(0f, 0f, Theme.CardRadius, Theme.CardRadius))
-            {
-                info.CornerRadius = bottomRound;
-            }
+            RoundBottom(info, Theme.CardRadius);
             root.Add(info);
 
             // Line 1: title bar

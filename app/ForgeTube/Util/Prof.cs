@@ -283,11 +283,20 @@ namespace ForgeTube.Util
                 }
                 Array.Sort(wall);
                 Array.Sort(dali);
+                double p50 = wall[n / 2];
+                // Adaptive frame budget: 60 Hz (~16.7 ms) -> 20 ms, 50 Hz (~20.0 ms, e.g. PAL regions) -> 25 ms,
+                // otherwise 1.25x median so a healthy 50 Hz panel does not falsely flag normal frames as drops.
+                double budgetMs = p50 <= 18.0 ? 20.0 : (p50 <= 22.0 ? 25.0 : p50 * 1.25);
+                int drops = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if (wall[i] > budgetMs) drops++;
+                }
                 double hz = sum > 0 ? (n * 1000.0 / sum) : 0.0;
                 res = string.Format(
                     CultureInfo.InvariantCulture,
-                    "frames={0} hz={1:F1} wall={2:F1}/{3:F1}/{4:F1}/{5:F1}ms dali_p50={6:F1}ms drop20={7}",
-                    n, hz, wall[0], wall[n / 2], wall[Math.Min(n - 1, (int)(n * 0.95))], wall[n - 1], dali[n / 2], over20);
+                    "frames={0} hz={1:F1} wall={2:F1}/{3:F1}/{4:F1}/{5:F1}ms dali_p50={6:F1}ms budget={7:F1}ms drop={8} drop20={9}",
+                    n, hz, wall[0], p50, wall[Math.Min(n - 1, (int)(n * 0.95))], wall[n - 1], dali[n / 2], budgetMs, drops, over20);
             }
             else
             {

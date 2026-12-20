@@ -160,6 +160,7 @@ namespace ForgeTube.Ui
 
         public override void OnHide()
         {
+            Card.CancelPendingPreload();
             if (openTimer != null)
             {
                 openTimer.Stop();
@@ -457,6 +458,7 @@ namespace ForgeTube.Ui
             }
             if (feedView != null)
             {
+                Card.CancelPendingPreload();
                 Feed.SetFocused(false);
                 Feed.UnloadAll();
                 feedView.Hide();
