@@ -208,11 +208,12 @@ fn dns_cache() -> &'static Mutex<DnsCache> {
 
 async fn resolve_raw(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let t0 = Instant::now();
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| format!("dns {host}: timeout"))?
-        .map_err(|e| format!("dns {host}: {e}"))?
-        .collect();
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| format!("dns {host}: timeout"))?
+            .map_err(|e| format!("dns {host}: {e}"))?
+            .collect();
     prof_us(c"http.dns", elapsed_us(t0));
     if addrs.is_empty() {
         return Err(format!("dns {host}: no addresses"));
