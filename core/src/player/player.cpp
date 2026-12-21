@@ -847,13 +847,21 @@ net::StreamSource::RefreshedUrl Player::fresh_url(Track& t) {
     if (tok && tok->is_aborted()) return {};
     if (!cfg_.refresh_urls) return {};
     const auto now = Clock::now();
-    if (t.last_refresh == Clock::time_point{} || now - t.last_refresh > std::chrono::seconds(15)) {
+    const bool never_refreshed = (t.last_refresh == Clock::time_point{});
+    const bool past_full_cooldown = (now - t.last_refresh > std::chrono::seconds(15));
+    // Once this track has already tried the refreshed URL and hit another refusal mid-stream, don't burn
+    // the full 15 s cooldown retrying a dead client — honor the client's retry_cooldown_ms (0 ms for direct
+    // clients like VISIONOS/ANDROID_VR, ~12 s for signed-in/deciphered clients with an ad-wait gate).
+    const bool quick_escalate = prepared_.load(std::memory_order_relaxed) && t.refresh_delivered &&
+                                (now - t.last_refresh >= std::chrono::milliseconds(refresh_cooldown_ms_));
+    if (never_refreshed || past_full_cooldown || quick_escalate) {
         std::string v, a;
         net::Headers headers;
+        int next_cooldown_ms = 15000;
         bool ok = false;
         {
             net::CancelScope cancel_scope(tok.get());
-            ok = cfg_.refresh_urls(v, a, headers);
+            ok = cfg_.refresh_urls(v, a, headers, next_cooldown_ms);
         }
         if (!running_.load(std::memory_order_relaxed) || !t.active.load(std::memory_order_relaxed)) return {};
         if (tok && tok->is_aborted()) return {};
@@ -861,6 +869,7 @@ net::StreamSource::RefreshedUrl Player::fresh_url(Track& t) {
             OLOG("refresh: stream URLs could not be re-resolved");
             return {};
         }
+        refresh_cooldown_ms_ = std::clamp(next_cooldown_ms, 0, 30000);
         const auto stamped = Clock::now();
         std::lock_guard<std::mutex> lv(video_.mutex), la(audio_.mutex);
         if (!v.empty()) {
@@ -868,15 +877,18 @@ net::StreamSource::RefreshedUrl Player::fresh_url(Track& t) {
             video_.base_url = video_.url;
             if (!headers.empty()) video_.stream_headers = headers;
             video_.last_refresh = stamped;
+            video_.refresh_delivered = false;
         }
         if (!a.empty()) {
             audio_.url = std::move(a);
             audio_.base_url = audio_.url;
             if (!headers.empty()) audio_.stream_headers = headers;
             audio_.last_refresh = stamped;
+            audio_.refresh_delivered = false;
         }
     }
     if (!running_.load(std::memory_order_relaxed) || !t.active.load(std::memory_order_relaxed)) return {};
+    t.refresh_delivered = true;
     std::lock_guard<std::mutex> lt(t.mutex);
     return {t.url, t.stream_headers};
 }

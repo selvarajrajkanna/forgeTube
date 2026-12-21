@@ -257,6 +257,9 @@ void set_display_wake_lock(bool on) {
     std::call_once(power_once, load_power);
     if (!g_power.loaded) return;
     constexpr int kPowerLockDisplayNormal = 1;
+    // TIZEN_ERROR_NOT_SUPPORTED (-(0x40000000 - 2)): expected on Tizen TV profiles (e.g. Tizen 10.0)
+    // where POWER_LOCK_DISPLAY is unsupported even with the display privilege declared.
+    constexpr int kTizenErrorNotSupported = -1073741822;
     std::lock_guard<std::mutex> lock(g_power_mu);
     if (on) {
         if (g_display_locked || g_display_lock_denied) return;
@@ -265,7 +268,9 @@ void set_display_wake_lock(bool on) {
             g_display_locked = true;
         } else {
             g_display_lock_denied = true;
-            OLOG("power: device_power_request_lock(DISPLAY_NORMAL) -> %d", rc);
+            if (rc != kTizenErrorNotSupported) {
+                OLOG("power: device_power_request_lock(DISPLAY_NORMAL) -> %d", rc);
+            }
         }
     } else if (g_display_locked) {
         g_power.release_lock(kPowerLockDisplayNormal);

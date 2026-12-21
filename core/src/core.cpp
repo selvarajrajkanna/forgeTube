@@ -67,7 +67,7 @@ RefusedClientsState& refused_clients_state() {
     static omega::NoDestroy<RefusedClientsState> s;
     return *s;
 }
-constexpr auto kRefusedClientTtl = std::chrono::minutes(5);
+constexpr auto kRefusedClientTtl = std::chrono::minutes(60);
 
 std::vector<std::string> recent_refused_clients() {
     RefusedClientsState& st = refused_clients_state();
@@ -230,7 +230,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
     };
     auto refresh_state = std::make_shared<RefreshState>(RefreshState{client_id, used_auth, skipped_clients, {}});
     cfg.refresh_urls = [id, video_itag, audio_itag, audio_track, refresh_state](
-                           std::string& v, std::string& a, omega::net::Headers& headers) {
+                           std::string& v, std::string& a, omega::net::Headers& headers, int& retry_cooldown_ms) {
         const auto now = std::chrono::steady_clock::now();
         // If another refresh is needed within 2 minutes of the previous one, the active client's
         // fresh URLs are still being refused mid-stream (e.g. IP bot-blocked on VISIONOS):
@@ -251,6 +251,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
         omega::yt::VideoInfo fresh;
         std::string err;
         bool ok = false;
+        bool last_resort = false;
         if (!refresh_state->active_client.empty() &&
             std::find(refresh_state->skipped.begin(), refresh_state->skipped.end(), refresh_state->active_client) ==
                 refresh_state->skipped.end()) {
@@ -262,6 +263,7 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
             refresh_state->skipped.clear();
             fresh_client.set_skipped_clients(refresh_state->skipped);
             ok = fresh_client.player(id, fresh, err, "", false);
+            last_resort = ok;
         }
         if (!ok) {
             OLOG("refresh %s: %s", id.c_str(), err.c_str());
@@ -270,6 +272,15 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
         refresh_state->active_client = fresh.client_id.empty() ? fresh.client : fresh.client_id;
         refresh_state->active_used_auth = fresh.used_auth;
         refresh_state->last_refresh_at = now;
+        if (last_resort) {
+            retry_cooldown_ms = 15000;
+        } else if (fresh.used_auth || fresh.deciphered || fresh.ad_wait_ms > 0) {
+            retry_cooldown_ms = std::clamp(std::max(12000, fresh.ad_wait_ms + 4500), 12000, 22000);
+        } else {
+            // Direct unauthenticated clients (e.g. VISIONOS, ANDROID_VR) have no ad-wait gate:
+            // if a freshly minted URL is immediately refused, escalate on the next retry.
+            retry_cooldown_ms = 0;
+        }
         for (const auto& f : fresh.formats) {
             if (v.empty() && f.itag == video_itag) v = f.url;
             if (a.empty() && f.itag == audio_itag && f.audio_track_id == audio_track) a = f.url;
@@ -557,9 +568,12 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
         auto it = std::find_if(st.entries.begin(), st.entries.end(),
                                [&](const PreloadedVideo& e) { return e.video_id == vid; });
         if (!is_cancelled() && it != st.entries.end()) {
-            info = std::move(it->info);
+            const std::string pre_client = it->info.client_id.empty() ? it->info.client : it->info.client_id;
+            if (std::find(skipped_clients.begin(), skipped_clients.end(), pre_client) == skipped_clients.end()) {
+                info = std::move(it->info);
+                used_preload = true;
+            }
             st.entries.erase(it);
-            used_preload = true;
         }
     }
     if (is_cancelled()) return return_cancelled();

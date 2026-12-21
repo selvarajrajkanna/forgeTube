@@ -31,8 +31,10 @@ struct PlayerConfig {
     // Live broadcast: the URLs are numbered-segment streams (net::LiveReader); no index, no seek.
     bool live = false;
     int live_behind_segments = 3;     // start this many segments (~5 s each) behind the live edge
-    // Re-resolves expired stream URLs (YouTube URLs live ~6 h) and their matching stream headers. Optional.
-    std::function<bool(std::string& video_url, std::string& audio_url, net::Headers& stream_headers)> refresh_urls;
+    // Re-resolves expired stream URLs (YouTube URLs live ~6 h) and their matching stream headers.
+    // retry_cooldown_ms sets how long Player::fresh_url() waits before re-refreshing if the new URL is also refused.
+    std::function<bool(std::string& video_url, std::string& audio_url, net::Headers& stream_headers,
+                       int& retry_cooldown_ms)> refresh_urls;
     std::string app_id, app_version;  // reported to the TV resource manager
     std::string app_type = "MSE";     // empty: skip esplusplayer_set_app_info
     std::string app_runtitle;         // optional runtitle passed via esplusplayer_set_app_info_ex
@@ -100,6 +102,7 @@ private:
         std::string base_url;
         net::Headers stream_headers;
         Clock::time_point last_refresh{};
+        bool refresh_delivered = false;  // guarded by refresh_mutex_; true once this track has received last_refresh
         media::TrackInfo info;
         std::mutex mutex;
         std::condition_variable cv;
@@ -186,6 +189,7 @@ private:
     std::atomic<bool> seek_pending_{false};
     std::atomic<int64_t> audio_delay_ms_{0};
     std::mutex refresh_mutex_;
+    int refresh_cooldown_ms_ = 15000;  // guarded by refresh_mutex_
     std::atomic<int64_t> started_at_ms_{0};
     std::atomic<int64_t> prepare_started_us_{0};
     std::atomic<int64_t> seek_started_us_{0};
