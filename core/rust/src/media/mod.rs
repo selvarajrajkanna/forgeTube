@@ -442,6 +442,7 @@ impl BufferedSource {
     }
 
     pub fn skip_bytes(&mut self, mut n: u64) -> bool {
+        const DISCARD_LEN: usize = 8192;
         let avail = (self.la_len - self.la_pos) as u64;
         if n <= avail {
             #[allow(clippy::cast_possible_truncation)]
@@ -462,7 +463,6 @@ impl BufferedSource {
             self.offset += got as u64;
             return got == want;
         }
-        const DISCARD_LEN: usize = 8192;
         let mut discard = [0u8; DISCARD_LEN];
         while n > 0 {
             #[allow(clippy::cast_possible_truncation)]

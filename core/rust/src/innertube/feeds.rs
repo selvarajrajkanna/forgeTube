@@ -268,11 +268,7 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
     parse_lockup_with_seen(l, out, None);
 }
 
-fn parse_lockup_with_seen(
-    l: &Value,
-    out: &mut Feed,
-    seen: Option<&mut HashSet<(String, String)>>,
-) {
+fn parse_lockup_with_seen(l: &Value, out: &mut Feed, seen: Option<&mut HashSet<(String, String)>>) {
     if !l.is_object() {
         return;
     }
