@@ -245,7 +245,10 @@ namespace ForgeTube.Ui
         private readonly VideoItem item;
         private readonly View chrome;          // everything at the bottom; slides up for suggestions
         private readonly View captionLayer;    // z-order slot below chrome for lazily created captionLabel
-        private readonly TextLabel titleLabel, metaLabel, timeLabel, durationLabel, clockLabel, stateLabel;
+        private readonly TextLabel stateLabel;
+        private TextLabel titleLabel, metaLabel, timeLabel, durationLabel, clockLabel;
+        private bool chromeBuilt;
+        private Func<bool> chromePump;
         private TextLabel statsLabel, toast, tooltip;
         private string lastTooltipText, lastTimeText, lastDurationText;
         private readonly View backdrop;        // opaque while loading: the TV picture must not show through
@@ -253,7 +256,7 @@ namespace ForgeTube.Ui
         private readonly View barA, barB;      // black bars where the video does not cover the screen (4:3, 21:9)
         private readonly View spinner;
         private Animation spin;
-        private readonly View track, progressFill, playhead, chipsHost;
+        private View track, progressFill, playhead, chipsHost;
         private View chapterHighlight, chapterInfoPill;
         private TextLabel chapterInfoLabel;
         private readonly List<View> markViews = new List<View>();
@@ -261,7 +264,7 @@ namespace ForgeTube.Ui
         private readonly List<Button> buttons = new List<Button>();
         private readonly List<Button> rightButtons = new List<Button>();  // laid out from the right edge
         private readonly List<int> visibleOrder = new List<int>();        // button indices sorted by X
-        private readonly Button playButton, chaptersButton;
+        private Button playButton, chaptersButton;
         private Button skipButton;
         private ListPanel panel;
         private TextLabel captionLabel;
@@ -534,7 +537,28 @@ namespace ForgeTube.Ui
 
             int extraRowsHeight = InList ? Theme.RowHeight : 0;
             chrome = new View { Size = new Size(1920, 1080 + ChromeLift + extraRowsHeight) };
+            chrome.Hide();
             Root.Add(chrome);
+            signedIn = YouTube.SignedIn();
+
+            if (app.Config.Player.ShowStats)
+            {
+                EnsureStatsLabel();
+                statsLabel.Show();
+            }
+        }
+
+        // Builds the OSD chrome lazily on the first UiWork tick (while PlayerCreateYouTube runs on a
+        // background thread) or on demand if a key arrives first, keeping PlayerScreen.ctor under ~5 ms.
+        private void EnsureChrome()
+        {
+            if (chromeBuilt)
+            {
+                return;
+            }
+            chromeBuilt = true;
+            using var _prof = Util.Prof.Scope("ui.PlayerScreen.BuildChrome");
+            int extraRowsHeight = InList ? Theme.RowHeight : 0;
             // Light gradients (top for the clock, bottom for the controls) instead of opaque bands; below the
             // screen, under the suggestions row, the bottom one's darkest shade continues.
             chrome.Add(new ImageView { ResourceUrl = Theme.Image("scrim_top"), Size = new Size(1920, 120) });
@@ -556,7 +580,6 @@ namespace ForgeTube.Ui
             metaLabel.Position = new Position(ProgressX, MetaY);
             SetMeta(MetaLine());
             chrome.Add(metaLabel);
-            signedIn = YouTube.SignedIn();
             chipsHost = new View { Size = new Size(1920, 1080) };
             chrome.Add(chipsHost);
             AddChip(Social.Channel, null, string.IsNullOrEmpty(item.Channel) ? T("Channel") : item.Channel);
@@ -603,12 +626,6 @@ namespace ForgeTube.Ui
             AddRightButton(Action.Captions, "subtitles").Available = false;     // until the video has some
             AddRightButton(Action.Autoplay, null);
             LayoutRightButtons();
-
-            if (app.Config.Player.ShowStats)
-            {
-                EnsureStatsLabel();
-                statsLabel.Show();
-            }
         }
 
         private void EnsureCaptionLabel()
@@ -1190,7 +1207,26 @@ namespace ForgeTube.Ui
             ended = false;
             fatalError = false;
             Window.Default.BackgroundColor = Color.Transparent;
-            ShowChrome(Focus.Hidden);
+            if (chromeBuilt)
+            {
+                ShowChrome(Focus.Hidden);
+            }
+            else
+            {
+                chromePump ??= () =>
+                {
+                    if (!closing)
+                    {
+                        EnsureChrome();
+                        if (!fatalError)
+                        {
+                            ShowChrome(Focus.Hidden);
+                        }
+                    }
+                    return false;
+                };
+                UiWork.Request(chromePump);
+            }
             SetTickInterval(80);
             if (captionTick != null)
             {
@@ -1260,6 +1296,7 @@ namespace ForgeTube.Ui
                 return;
             }
             playerHandle = new PlayerHandle(created);
+            EnsureChrome();
             activeAudioRoute = initRoute;
             appliedAudioDelayMs = initDelay;
             lastBtCheck = DateTime.Now;
@@ -1641,6 +1678,7 @@ namespace ForgeTube.Ui
             {
                 return;
             }
+            EnsureChrome();
             details = d;
             RefreshChapters();
             if (d.ChannelId.Length == 0)
@@ -1972,6 +2010,10 @@ namespace ForgeTube.Ui
                 return;
             }
             closing = true;
+            if (chromePump != null)
+            {
+                UiWork.Cancel(chromePump);
+            }
             lock (seekLock)
             {
                 queuedSeekMs = -1;
@@ -2236,14 +2278,20 @@ namespace ForgeTube.Ui
                 ClearStoryboardCache();
             }
             CheckSegments(now);
-            DrawMarks();
-            DrawChapterMarks();
+            if (chromeBuilt)
+            {
+                DrawMarks();
+                DrawChapterMarks();
+            }
             // Controls hide on their own while playing (not while paused, nor in a panel / the suggestions / chapter seek mode).
             if ((focus == Focus.Hidden || focus == Focus.Actions || focus == Focus.Timeline || focus == Focus.Buttons) && chrome.Visibility && stats.State == 3 && now > chromeUntil && pendingSeekMs < 0 && !chapterSeekMode)
             {
                 HideChrome();
             }
-            UpdateChrome(now);
+            if (chromeBuilt)
+            {
+                UpdateChrome(now);
+            }
             if (statsLabel != null && statsLabel.Visibility && hasPlayer &&
                 (lastStatsUiAt == default || (now - lastStatsUiAt).TotalMilliseconds >= 1000))
             {
@@ -3251,6 +3299,7 @@ namespace ForgeTube.Ui
 
         private void ShowChrome(Focus target)
         {
+            EnsureChrome();
             HideActionHud();
             bool wasHidden = !chrome.Visibility;
             if (wasHidden)
@@ -3322,6 +3371,11 @@ namespace ForgeTube.Ui
 
         private void HideChrome()
         {
+            if (!chromeBuilt)
+            {
+                chrome.Hide();
+                return;
+            }
             ExitChapterSeekMode();
             focus = Focus.Hidden;
             if (pendingSeekMs < 0)
@@ -3468,6 +3522,7 @@ namespace ForgeTube.Ui
             {
                 return !back;
             }
+            EnsureChrome();
             if (key.StartsWith("XF86AudioRaise") || key.StartsWith("XF86AudioLower") || key.StartsWith("XF86AudioMute"))
             {
                 return true;   // volume: the TV handles it, the controls stay as they are

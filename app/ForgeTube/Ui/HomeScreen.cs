@@ -62,10 +62,16 @@ namespace ForgeTube.Ui
         private bool avatarFocused;  // focus is on the top-left profile avatar (above the rail entries)
         private bool dirty = true;
         private bool initialFeedNotified;
+        private readonly List<IFeedView> pendingUnloads = new List<IFeedView>();
+        private View pendingWakeView;
+        private string pendingRefreshKey;
+        private bool pendingRefreshStale;
+        private readonly Func<bool> sectionWorkPump;
         public event Action InitialFeedLoaded;
 
         public HomeScreen(App app) : base(app)
         {
+            sectionWorkPump = PumpSectionWork;
             Root.BackgroundColor = Theme.Background;
             header = Widgets.Label("", Theme.TitleSize + 2, Theme.Text, 1200);
             header.Position = new Position(ContentX + Theme.FocusMargin, 44);
@@ -161,6 +167,11 @@ namespace ForgeTube.Ui
         public override void OnHide()
         {
             Card.CancelPendingPreload();
+            UiWork.Cancel(sectionWorkPump);
+            pendingUnloads.Clear();
+            pendingWakeView = null;
+            pendingRefreshKey = null;
+            pendingRefreshStale = false;
             if (openTimer != null)
             {
                 openTimer.Stop();
@@ -210,6 +221,9 @@ namespace ForgeTube.Ui
 
         public override void OnDestroy()
         {
+            UiWork.Cancel(sectionWorkPump);
+            pendingUnloads.Clear();
+            pendingWakeView = null;
             if (sectionAnim != null)
             {
                 sectionAnim.Stop();
@@ -441,12 +455,18 @@ namespace ForgeTube.Ui
             }
             if (built)
             {
-                Feed.RefreshProgress();
-                if (s.RefreshOnOpen || !loadedAt.TryGetValue(s.Key, out DateTime at) || DateTime.Now - at > StaleAfter)
+                pendingRefreshKey = s.Key;
+                pendingRefreshStale = s.RefreshOnOpen || !loadedAt.TryGetValue(s.Key, out DateTime at) || DateTime.Now - at > StaleAfter;
+                if (pendingWakeView == null)
                 {
-                    loadedAt[s.Key] = DateTime.Now;
-                    Feed.Refresh();
+                    pendingWakeView = v;
+                    UiWork.Request(sectionWorkPump);
                 }
+            }
+            else
+            {
+                pendingRefreshKey = null;
+                pendingRefreshStale = false;
             }
         }
 
@@ -460,15 +480,73 @@ namespace ForgeTube.Ui
             {
                 Card.CancelPendingPreload();
                 Feed.SetFocused(false);
-                Feed.UnloadAll();
+                if (Feed is IFeedView prev && !pendingUnloads.Contains(prev))
+                {
+                    pendingUnloads.Add(prev);
+                }
                 feedView.Hide();
             }
             feedView = v;
             if (v != null)
             {
+                if (v is IFeedView next)
+                {
+                    pendingUnloads.Remove(next);
+                }
                 v.Show();
-                Feed.Wake();
+                pendingWakeView = v;
+                UiWork.Request(sectionWorkPump);
             }
+            else
+            {
+                pendingWakeView = null;
+                pendingRefreshKey = null;
+                pendingRefreshStale = false;
+                if (pendingUnloads.Count > 0)
+                {
+                    UiWork.Request(sectionWorkPump);
+                }
+            }
+        }
+
+        // Runs deferred section switch work across frames: wake/refresh the visible feed first,
+        // then unload one hidden feed per tick so tab transitions never stall the UI thread.
+        private bool PumpSectionWork()
+        {
+            if (pendingWakeView != null)
+            {
+                View v = pendingWakeView;
+                string key = pendingRefreshKey;
+                bool stale = pendingRefreshStale;
+                pendingWakeView = null;
+                pendingRefreshKey = null;
+                pendingRefreshStale = false;
+                if (v == feedView && v is IFeedView fv)
+                {
+                    fv.Wake();
+                    if (key != null)
+                    {
+                        fv.RefreshProgress();
+                        if (stale)
+                        {
+                            loadedAt[key] = DateTime.Now;
+                            fv.Refresh();
+                        }
+                    }
+                }
+                return pendingUnloads.Count > 0;
+            }
+            if (pendingUnloads.Count > 0)
+            {
+                IFeedView old = pendingUnloads[0];
+                pendingUnloads.RemoveAt(0);
+                if (!ReferenceEquals(old, feedView))
+                {
+                    old.UnloadAll();
+                }
+                return pendingUnloads.Count > 0;
+            }
+            return false;
         }
 
         private void TouchFeedLru(string key)
@@ -494,6 +572,14 @@ namespace ForgeTube.Ui
                 View old = feeds[evict];
                 feeds.Remove(evict);
                 loadedAt.Remove(evict);
+                if (old is IFeedView oldFeed)
+                {
+                    pendingUnloads.Remove(oldFeed);
+                }
+                if (pendingWakeView == old)
+                {
+                    pendingWakeView = null;
+                }
                 feedHost.Remove(old);
                 old.Dispose();
             }
