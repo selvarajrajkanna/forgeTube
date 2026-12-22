@@ -440,6 +440,8 @@ namespace ForgeTube.Ui
         private int sysSampleInFlight;
         private TimeSpan lastProcCpu;
         private long lastSysTotalCpu, lastSysIdleCpu;
+        private long[] lastCoreTotalCpu = Array.Empty<long>();
+        private long[] lastCoreIdleCpu = Array.Empty<long>();
         private string sysStatsLine = "";
         private string runtimeStatsTag;
         private NativeCore.PlayerStats stats;
@@ -2497,13 +2499,23 @@ namespace ForgeTube.Ui
                 lastProcCpu = cpuTime;
 
                 double sysCpu = -1;
+                string perCoreText = "";
                 try
                 {
                     using var sr = new StreamReader("/proc/stat");
-                    string line = sr.ReadLine();
-                    if (line != null && line.StartsWith("cpu "))
+                    var corePcts = new List<string>(8);
+                    string line;
+                    while ((line = sr.ReadLine()) != null)
                     {
+                        if (!line.StartsWith("cpu"))
+                        {
+                            break;
+                        }
                         string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length < 5)
+                        {
+                            continue;
+                        }
                         long total = 0, idle = 0;
                         for (int i = 1; i < parts.Length; i++)
                         {
@@ -2513,14 +2525,39 @@ namespace ForgeTube.Ui
                                 if (i == 4 || i == 5) idle += v;
                             }
                         }
-                        if (lastSysSampleAt != default && total > lastSysTotalCpu)
+                        if (parts[0] == "cpu")
                         {
-                            long dTotal = total - lastSysTotalCpu;
-                            long dIdle = idle - lastSysIdleCpu;
-                            sysCpu = Math.Clamp((double)(dTotal - dIdle) / dTotal * 100.0, 0.0, 100.0);
+                            if (lastSysSampleAt != default && total > lastSysTotalCpu)
+                            {
+                                long dTotal = total - lastSysTotalCpu;
+                                long dIdle = idle - lastSysIdleCpu;
+                                sysCpu = Math.Clamp((double)(dTotal - dIdle) / dTotal * 100.0, 0.0, 100.0);
+                            }
+                            lastSysTotalCpu = total;
+                            lastSysIdleCpu = idle;
                         }
-                        lastSysTotalCpu = total;
-                        lastSysIdleCpu = idle;
+                        else if (int.TryParse(parts[0].AsSpan(3), out int coreIdx) && coreIdx >= 0 && coreIdx < 64)
+                        {
+                            if (coreIdx >= lastCoreTotalCpu.Length)
+                            {
+                                int newLen = coreIdx + 1;
+                                Array.Resize(ref lastCoreTotalCpu, newLen);
+                                Array.Resize(ref lastCoreIdleCpu, newLen);
+                            }
+                            if (lastSysSampleAt != default && lastCoreTotalCpu[coreIdx] > 0 && total > lastCoreTotalCpu[coreIdx])
+                            {
+                                long dTotal = total - lastCoreTotalCpu[coreIdx];
+                                long dIdle = idle - lastCoreIdleCpu[coreIdx];
+                                double pct = Math.Clamp((double)(dTotal - dIdle) / dTotal * 100.0, 0.0, 100.0);
+                                corePcts.Add($"{pct:F0}");
+                            }
+                            lastCoreTotalCpu[coreIdx] = total;
+                            lastCoreIdleCpu[coreIdx] = idle;
+                        }
+                    }
+                    if (corePcts.Count > 0)
+                    {
+                        perCoreText = " [" + string.Join("/", corePcts) + "%]";
                     }
                 }
                 catch (Exception)
@@ -2558,7 +2595,7 @@ namespace ForgeTube.Ui
                 string cpuFreqText = (cpuFreqPath != null && TryReadLeadingLong(cpuFreqPath, out long cpuKhz) && cpuKhz > 0)
                     ? $" @{cpuKhz / 1_000_000.0:F2}GHz"
                     : "";
-                string cpuText = (sysCpu >= 0 ? $"cpu{cpuCoreTag}  app {appCpu:F1}%  sys {sysCpu:F1}%" : $"cpu{cpuCoreTag}  app {appCpu:F1}%") + cpuFreqText;
+                string cpuText = (sysCpu >= 0 ? $"cpu{cpuCoreTag}  app {appCpu:F1}%  sys {sysCpu:F1}%{perCoreText}" : $"cpu{cpuCoreTag}  app {appCpu:F1}%") + cpuFreqText;
                 string memText = sysTotalMb > 0
                     ? $"mem  {sysUsedMb:F0}/{sysTotalMb:F0} MB (app {appMb:F0} MB, gc {gcMb:F0} MB)"
                     : $"mem  app {appMb:F0} MB (gc {gcMb:F0} MB)";
