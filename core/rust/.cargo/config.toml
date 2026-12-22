@@ -25,7 +25,7 @@ rustflags = [
 [env]
 CC_armv7_unknown_linux_gnueabi = "arm-linux-gnueabi-gcc"
 AR_armv7_unknown_linux_gnueabi = "arm-linux-gnueabi-ar"
-CFLAGS_armv7_unknown_linux_gnueabi = "-march=armv8-a+crc -mtune=cortex-a72 -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -mthumb"
+CFLAGS_armv7_unknown_linux_gnueabi = "-march=armv8-a+crc -mtune=cortex-a72 -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp -mthumb -fno-semantic-interposition -fno-plt -ffunction-sections -fdata-sections"
 CC_i686_unknown_linux_gnu = "i686-linux-gnu-gcc"
 AR_i686_unknown_linux_gnu = "i686-linux-gnu-ar"
 AWS_LC_SYS_CMAKE_BUILDER = "0"

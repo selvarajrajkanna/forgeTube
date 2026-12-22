@@ -148,7 +148,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(omegacore PRIVATE omega_rust omega_quickjs omega_yyjson opus faad Threads::Threads m ${CMAKE_DL_LIBS})
 
 # The TV ships its own libstdc++; link ours statically so we never depend on its version.
-target_link_libraries(omegacore PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--gc-sections)
+target_link_libraries(omegacore PRIVATE -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed -Wl,-Bsymbolic-functions)
 foreach(_gc omegacore omega_quickjs omega_yyjson opus faad)
     if(TARGET ${_gc})
         target_compile_options(${_gc} PRIVATE -ffunction-sections -fdata-sections)
