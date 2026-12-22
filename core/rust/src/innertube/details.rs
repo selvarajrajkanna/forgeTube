@@ -134,6 +134,9 @@ fn collect_chapters_from_markers_map(bar: &Value, out: &mut Vec<Chapter>) {
 }
 
 fn walk_chapter_entities(node: &Value, best_rank: &mut i32, best: &mut Vec<Chapter>) {
+    if *best_rank >= 3 {
+        return;
+    }
     match node {
         Value::Object(map) => {
             if let Some(ent) = yobj(node, "macroMarkersListEntity")
@@ -164,8 +167,14 @@ fn walk_chapter_entities(node: &Value, best_rank: &mut i32, best: &mut Vec<Chapt
                     }
                 }
             }
-            for v in map.values() {
+            for (k, v) in map {
+                if is_ignored_branch(k) {
+                    continue;
+                }
                 walk_chapter_entities(v, best_rank, best);
+                if *best_rank >= 3 {
+                    return;
+                }
             }
         }
         Value::Array(arr) => {
@@ -224,7 +233,10 @@ fn walk_macro_markers_renderers(node: &Value, out: &mut Vec<Chapter>) {
                     return;
                 }
             }
-            for v in map.values() {
+            for (k, v) in map {
+                if is_ignored_branch(k) {
+                    continue;
+                }
                 walk_macro_markers_renderers(v, out);
                 if !out.is_empty() {
                     return;
@@ -599,6 +611,9 @@ fn find_subscription_entity(
     expected_channel_id: &str,
     best: &mut Option<(u8, bool)>,
 ) {
+    if best.is_some_and(|(b, _)| b >= 3) {
+        return;
+    }
     match node {
         Value::Object(map) => {
             if let Some(sse) = yobj(node, "subscriptionStateEntity")

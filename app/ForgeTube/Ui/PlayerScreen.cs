@@ -251,6 +251,8 @@ namespace ForgeTube.Ui
         private Func<bool> chromePump;
         private TextLabel statsLabel, toast, tooltip;
         private string lastTooltipText, lastTimeText, lastDurationText;
+        private float lastTooltipTargetX = float.NaN;
+        private float lastCaptionY = float.NaN;
         private readonly View backdrop;        // opaque while loading: the TV picture must not show through
         private ImageView poster;
         private readonly View barA, barB;      // black bars where the video does not cover the screen (4:3, 21:9)
@@ -444,6 +446,7 @@ namespace ForgeTube.Ui
         private long[] lastCoreIdleCpu = Array.Empty<long>();
         private string sysStatsLine = "";
         private string runtimeStatsTag;
+        private string tlsStatsTag;
         private NativeCore.PlayerStats stats;
         private List<SkipSegment> segments = new List<SkipSegment>();
         private List<VideoChapter> chapters = new List<VideoChapter>();
@@ -1573,7 +1576,7 @@ namespace ForgeTube.Ui
                     c.Label.AutoScrollStopMode = AutoScrollStopMode.Immediate;
                     c.Label.Ellipsis = false;
                     c.Label.AutoScrollSpeed = 55;
-                    c.Label.AutoScrollLoopCount = 0;
+                    c.Label.AutoScrollLoopCount = 2;
                     c.Label.AutoScrollGap = 48;
                     c.Label.EnableAutoScroll = chrome.Visibility;
                 }
@@ -2021,6 +2024,7 @@ namespace ForgeTube.Ui
                 queuedSeekMs = -1;
             }
             runtimeStatsTag = null;
+            tlsStatsTag = null;
             System.Threading.Volatile.Write(ref closingFlag, 1);
             System.Threading.Interlocked.Increment(ref startGen);
             CancelScope();
@@ -2312,7 +2316,8 @@ namespace ForgeTube.Ui
                 string delayTag = appliedAudioDelayMs != 0
                     ? $" | {(activeAudioRoute.Length > 0 ? activeAudioRoute : "sync")} {(appliedAudioDelayMs > 0 ? "+" : "")}{appliedAudioDelayMs}ms"
                     : "";
-                string tlsTag = NativeCore.TlsInfo();
+                tlsStatsTag ??= NativeCore.TlsInfo();
+                string tlsTag = tlsStatsTag;
                 runtimeStatsTag ??= $"Tizen {BugReport.TizenVersion} · .NET {Environment.Version}";
                 string catchupTag = (stats.DroppedVideoCatchup > 0 || stats.DroppedAudioCatchup > 0)
                     ? $" (cu v{stats.DroppedVideoCatchup}/a{stats.DroppedAudioCatchup})"
@@ -2895,8 +2900,13 @@ namespace ForgeTube.Ui
             }
             if (captionLabel != null)
             {
-                captionLabel.PositionY = chrome.Visibility && focus != Focus.Hidden && focus != Focus.Playlist && focus != Focus.Suggestions
+                float targetY = chrome.Visibility && focus != Focus.Hidden && focus != Focus.Playlist && focus != Focus.Suggestions
                     ? CaptionBottomChrome : CaptionBottomFree;
+                if (lastCaptionY != targetY)
+                {
+                    lastCaptionY = targetY;
+                    captionLabel.PositionY = targetY;
+                }
             }
         }
 
@@ -3515,15 +3525,22 @@ namespace ForgeTube.Ui
             float center = b.View.PositionX + b.View.SizeWidth / 2;
             float half = Math.Min(400, text.Length * 6.0f + 26);
             float targetX = Math.Max(ProgressX + half, Math.Min(ProgressX + ProgressWidth - half, center));
-            tooltip.PositionY = ButtonsY + ButtonSize + 10;
+            float targetY = ButtonsY + ButtonSize + 10;
             if (tooltip.Visibility)
             {
-                tooltipAnim = Widgets.SlideX(tooltip, targetX, tooltipAnim, 160, Widgets.ExpressiveSpring);
+                if (float.IsNaN(lastTooltipTargetX) || Math.Abs(targetX - lastTooltipTargetX) >= 0.5f)
+                {
+                    lastTooltipTargetX = targetX;
+                    tooltip.PositionY = targetY;
+                    tooltipAnim = Widgets.SlideX(tooltip, targetX, tooltipAnim, 160, Widgets.ExpressiveSpring);
+                }
             }
             else
             {
                 tooltipAnim?.Stop();
                 tooltip.PositionX = targetX;
+                tooltip.PositionY = targetY;
+                lastTooltipTargetX = targetX;
                 tooltip.Show();
             }
         }
@@ -3966,6 +3983,7 @@ namespace ForgeTube.Ui
                     if (!showStats)
                     {
                         runtimeStatsTag = null;
+                        tlsStatsTag = null;
                         statsLabel.Text = "";
                     }
                     lastStatsUiAt = default;

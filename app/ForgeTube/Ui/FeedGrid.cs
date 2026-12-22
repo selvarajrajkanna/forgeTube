@@ -148,6 +148,7 @@ namespace ForgeTube.Ui
 
         public void Wake()
         {
+            placeholderPulse?.Play();
             if (!fresh && !loading && loader != null)
             {
                 UiGuard.Fire("FeedGrid.Load", Load);
@@ -157,6 +158,7 @@ namespace ForgeTube.Ui
 
         public void UnloadAll()
         {
+            placeholderPulse?.Stop();
             UiWork.Cancel(pump);
             foreach (Card c in activeCards.Values)
             {
@@ -351,7 +353,6 @@ namespace ForgeTube.Ui
             {
                 Card recycled = cardPool.Pop();
                 recycled.SetFocused(false);
-                recycled.Unload(force: true);
                 recycled.Rebind(item);
                 return recycled;
             }
@@ -364,14 +365,15 @@ namespace ForgeTube.Ui
         private void ReturnToPool(Card card)
         {
             card.SetFocused(false);
-            card.Unload(force: true);
             card.SetShown(false);
             if (cardPool.Count < MaxPoolSize)
             {
+                card.Unload(force: true, keepLabels: true);
                 cardPool.Push(card);
             }
             else
             {
+                card.Unload(force: true);
                 content.Remove(card);
                 card.Dispose();
             }
@@ -434,6 +436,10 @@ namespace ForgeTube.Ui
             }
             if (gen != generation || Disposed || page.Error == "cancelled")
             {
+                if (!Disposed && gen == generation && page.Error == "cancelled")
+                {
+                    ClearPlaceholders();
+                }
                 return;  // the grid switched to another feed meanwhile
             }
             if (!initialLoadNotified)

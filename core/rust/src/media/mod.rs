@@ -455,10 +455,19 @@ impl BufferedSource {
         self.offset += avail;
         self.la_pos = 0;
         self.la_len = 0;
+        if n <= self.lookahead.0.len() as u64 {
+            #[allow(clippy::cast_possible_truncation)]
+            let want = n as usize;
+            let got = self.src.read_raw(&mut self.lookahead.0[..want]);
+            self.offset += got as u64;
+            return got == want;
+        }
+        const DISCARD_LEN: usize = 8192;
+        let mut discard = [0u8; DISCARD_LEN];
         while n > 0 {
             #[allow(clippy::cast_possible_truncation)]
-            let want = n.min(self.lookahead.0.len() as u64) as usize;
-            let got = self.src.read_raw(&mut self.lookahead.0[..want]);
+            let want = n.min(DISCARD_LEN as u64) as usize;
+            let got = self.src.read_raw(&mut discard[..want]);
             self.offset += got as u64;
             if got != want {
                 return false;

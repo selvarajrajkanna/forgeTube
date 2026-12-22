@@ -129,6 +129,7 @@ namespace ForgeTube.Ui
 
         public void Wake()
         {
+            placeholderPulse?.Play();
             if (!fresh && !loading && loader != null)
             {
                 UiGuard.Fire("ShelfList.Load", Load);
@@ -138,6 +139,7 @@ namespace ForgeTube.Ui
 
         public void UnloadAll()
         {
+            placeholderPulse?.Stop();
             UiWork.Cancel(pump);
             foreach (FeedRow r in rows)
             {
@@ -268,6 +270,7 @@ namespace ForgeTube.Ui
             loading = false;
             if (page.Error == "cancelled")
             {
+                ClearPlaceholders();
                 return;
             }
             if (!initialLoadNotified)

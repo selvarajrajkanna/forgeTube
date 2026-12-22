@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -15,7 +16,10 @@ use super::{
     ysv, ytext, ythumb, ywatched,
 };
 
-fn already_listed(out: &Feed, item: &FeedItem) -> bool {
+fn already_listed(out: &Feed, item: &FeedItem, seen: Option<&HashSet<(String, String)>>) -> bool {
+    if let Some(set) = seen {
+        return set.contains(&(item.video_id.clone(), item.playlist_id.clone()));
+    }
     out.items
         .iter()
         .any(|e| e.video_id == item.video_id && e.playlist_id == item.playlist_id)
@@ -176,7 +180,12 @@ fn parse_playlist_video(v: &Value, out: &mut Feed) {
     out.items.push(item);
 }
 
+#[cfg(test)]
 fn parse_tile(t: &Value, out: &mut Feed) {
+    parse_tile_with_seen(t, out, None);
+}
+
+fn parse_tile_with_seen(t: &Value, out: &mut Feed, seen: Option<&mut HashSet<(String, String)>>) {
     let Some(watch) = yobj(t, "onSelectCommand").and_then(|c| yobj(c, "watchEndpoint")) else {
         return;
     };
@@ -193,7 +202,7 @@ fn parse_tile(t: &Value, out: &mut Feed) {
         }
         item.kind = playlist_kind(&item.playlist_id);
     }
-    if already_listed(out, &item) {
+    if already_listed(out, &item, seen.as_deref()) {
         return;
     }
     let meta = yobj(t, "metadata").and_then(|m| yobj(m, "tileMetadataRenderer"));
@@ -248,10 +257,22 @@ fn parse_tile(t: &Value, out: &mut Feed) {
         }
     }
     item.watched_percent = ywatched(overlays_val);
+    if let Some(set) = seen {
+        set.insert((item.video_id.clone(), item.playlist_id.clone()));
+    }
     out.items.push(item);
 }
 
+#[cfg(test)]
 fn parse_lockup(l: &Value, out: &mut Feed) {
+    parse_lockup_with_seen(l, out, None);
+}
+
+fn parse_lockup_with_seen(
+    l: &Value,
+    out: &mut Feed,
+    seen: Option<&mut HashSet<(String, String)>>,
+) {
     if !l.is_object() {
         return;
     }
@@ -273,7 +294,7 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
         }
         _ => return,
     }
-    if item.video_id.len() != 11 || already_listed(out, &item) {
+    if item.video_id.len() != 11 || already_listed(out, &item, seen.as_deref()) {
         return;
     }
     let meta = yobj(l, "metadata").and_then(|m| yobj(m, "lockupMetadataViewModel"));
@@ -335,10 +356,27 @@ fn parse_lockup(l: &Value, out: &mut Feed) {
         item.views.clear();
     }
     item.watched_percent = ywatched(content_image);
+    if let Some(set) = seen {
+        set.insert((item.video_id.clone(), item.playlist_id.clone()));
+    }
     out.items.push(item);
 }
 
-pub(crate) fn collect(node: &Value, out: &mut Feed, mut highlights: Option<&mut Feed>) {
+pub(crate) fn collect(node: &Value, out: &mut Feed, highlights: Option<&mut Feed>) {
+    let mut seen: HashSet<(String, String)> = out
+        .items
+        .iter()
+        .map(|e| (e.video_id.clone(), e.playlist_id.clone()))
+        .collect();
+    collect_inner(node, out, &mut seen, highlights);
+}
+
+fn collect_inner(
+    node: &Value,
+    out: &mut Feed,
+    seen: &mut HashSet<(String, String)>,
+    mut highlights: Option<&mut Feed>,
+) {
     match node {
         Value::Object(map) => {
             for (key, val) in map {
@@ -360,13 +398,25 @@ pub(crate) fn collect(node: &Value, out: &mut Feed, mut highlights: Option<&mut 
                         {
                             collect(val, hl, None);
                         } else {
-                            collect(val, out, highlights.as_deref_mut());
+                            collect_inner(val, out, seen, highlights.as_deref_mut());
                         }
                     }
-                    "videoRenderer" | "compactVideoRenderer" => parse_video_renderer(val, out),
-                    "lockupViewModel" => parse_lockup(val, out),
-                    "playlistVideoRenderer" => parse_playlist_video(val, out),
-                    "tileRenderer" => parse_tile(val, out),
+                    "videoRenderer" | "compactVideoRenderer" => {
+                        let prev = out.items.len();
+                        parse_video_renderer(val, out);
+                        for item in &out.items[prev..] {
+                            seen.insert((item.video_id.clone(), item.playlist_id.clone()));
+                        }
+                    }
+                    "lockupViewModel" => parse_lockup_with_seen(val, out, Some(seen)),
+                    "playlistVideoRenderer" => {
+                        let prev = out.items.len();
+                        parse_playlist_video(val, out);
+                        for item in &out.items[prev..] {
+                            seen.insert((item.video_id.clone(), item.playlist_id.clone()));
+                        }
+                    }
+                    "tileRenderer" => parse_tile_with_seen(val, out, Some(seen)),
                     "nextContinuationData" if out.continuation.is_empty() => {
                         out.continuation = ystr(val, "continuation");
                     }
@@ -377,13 +427,13 @@ pub(crate) fn collect(node: &Value, out: &mut Feed, mut highlights: Option<&mut 
                     {
                         out.continuation = ystr(val, "token");
                     }
-                    _ => collect(val, out, highlights.as_deref_mut()),
+                    _ => collect_inner(val, out, seen, highlights.as_deref_mut()),
                 }
             }
         }
         Value::Array(arr) => {
             for e in arr {
-                collect(e, out, highlights.as_deref_mut());
+                collect_inner(e, out, seen, highlights.as_deref_mut());
             }
         }
         _ => {}
