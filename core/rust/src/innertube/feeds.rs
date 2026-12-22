@@ -180,12 +180,7 @@ fn parse_playlist_video(v: &Value, out: &mut Feed) {
     out.items.push(item);
 }
 
-#[cfg(test)]
-fn parse_tile(t: &Value, out: &mut Feed) {
-    parse_tile_with_seen(t, out, None);
-}
-
-fn parse_tile_with_seen(t: &Value, out: &mut Feed, seen: Option<&mut HashSet<(String, String)>>) {
+fn parse_tile(t: &Value, out: &mut Feed, seen: &mut HashSet<(String, String)>) {
     let Some(watch) = yobj(t, "onSelectCommand").and_then(|c| yobj(c, "watchEndpoint")) else {
         return;
     };
@@ -202,7 +197,7 @@ fn parse_tile_with_seen(t: &Value, out: &mut Feed, seen: Option<&mut HashSet<(St
         }
         item.kind = playlist_kind(&item.playlist_id);
     }
-    if already_listed(out, &item, seen.as_deref()) {
+    if already_listed(out, &item, Some(seen)) {
         return;
     }
     let meta = yobj(t, "metadata").and_then(|m| yobj(m, "tileMetadataRenderer"));
@@ -257,9 +252,7 @@ fn parse_tile_with_seen(t: &Value, out: &mut Feed, seen: Option<&mut HashSet<(St
         }
     }
     item.watched_percent = ywatched(overlays_val);
-    if let Some(set) = seen {
-        set.insert((item.video_id.clone(), item.playlist_id.clone()));
-    }
+    seen.insert((item.video_id.clone(), item.playlist_id.clone()));
     out.items.push(item);
 }
 
@@ -412,7 +405,7 @@ fn collect_inner(
                             seen.insert((item.video_id.clone(), item.playlist_id.clone()));
                         }
                     }
-                    "tileRenderer" => parse_tile_with_seen(val, out, Some(seen)),
+                    "tileRenderer" => parse_tile(val, out, seen),
                     "nextContinuationData" if out.continuation.is_empty() => {
                         out.continuation = ystr(val, "continuation");
                     }
