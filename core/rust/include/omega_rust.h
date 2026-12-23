@@ -565,6 +565,33 @@ bool omega_rust_yt_suggest(const char* query, size_t query_len, const OmegaRustC
                            OmegaRustStrSinkFn str_sink, void* ctx,
                            OmegaRustStrSinkFn err_sink, void* err_ctx);
 
+// Direct binary-encoded InnerTube responses (malloc-allocated buffer, caller frees with free()).
+uint8_t* omega_rust_yt_search_bin(const OmegaRustYtClient* client, const char* query, size_t query_len,
+                                  const char* continuation, size_t continuation_len,
+                                  const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_browse_bin(const OmegaRustYtClient* client, const char* browse_id, size_t browse_id_len,
+                                  const char* continuation, size_t continuation_len, const char* access_token,
+                                  size_t access_token_len, const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_playlist_bin(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                                    const char* playlist_id, size_t playlist_id_len,
+                                    const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_playlist_page_bin(const OmegaRustYtClient* client, const char* playlist_id,
+                                         size_t playlist_id_len, const char* continuation,
+                                         size_t continuation_len, const OmegaRustCancel* cancel,
+                                         uint32_t* out_len);
+uint8_t* omega_rust_yt_related_bin(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                                   const char* continuation, size_t continuation_len, const char* access_token,
+                                   size_t access_token_len, const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_channel_bin(const OmegaRustYtClient* client, const char* channel_id,
+                                   size_t channel_id_len, const char* continuation, size_t continuation_len,
+                                   const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_comments_bin(const OmegaRustYtClient* client, const char* video_id, size_t video_id_len,
+                                    const char* continuation, size_t continuation_len, const char* access_token,
+                                    size_t access_token_len, const OmegaRustCancel* cancel, uint32_t* out_len);
+uint8_t* omega_rust_yt_fetch_captions_bin(const char* url, size_t url_len, const char* translate_to,
+                                          size_t translate_to_len, const OmegaRustCancel* cancel,
+                                          uint32_t* out_len);
+
 // Media demuxers (fMP4 + WebM).
 typedef struct OmegaRustTrackInfo {
     int32_t container;

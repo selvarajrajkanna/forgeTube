@@ -57,8 +57,11 @@ namespace ForgeTube
 
         private async System.Threading.Tasks.Task StartAppAsync(Window window, string resDir, string dataDir)
         {
+            YouTube.AsyncScope prefetchedScope = null;
             try
             {
+                string prefetchedKey = null;
+                System.Threading.Tasks.Task<FeedPage> prefetchedFeed = null;
                 using (Util.Prof.Scope("app.StartAsync.coreInit"))
                 {
                     await System.Threading.Tasks.Task.Run(() =>
@@ -72,6 +75,27 @@ namespace ForgeTube
                         BugReport.CoreLoaded = true;
                         LocalStore.Init(dataDir);
                         NativeCore.SetLocale(Config.Language, Config.Region);
+
+                        // Overlap the first feed network RTT with HomeScreen/Rail/skeleton construction on the UI thread.
+                        if (YouTube.SignedIn())
+                        {
+                            prefetchedScope = new YouTube.AsyncScope();
+                            prefetchedKey = "home";
+                            prefetchedFeed = YouTube.Browse("FEwhat_to_watch", "", prefetchedScope);
+                        }
+                        else
+                        {
+                            foreach (HomeRow row in Config.HomeRows)
+                            {
+                                if (row.Visible)
+                                {
+                                    prefetchedScope = new YouTube.AsyncScope();
+                                    prefetchedKey = "search:" + row.Query;
+                                    prefetchedFeed = YouTube.Search(row.Query, "", prefetchedScope);
+                                    break;
+                                }
+                            }
+                        }
                     });
                 }
                 EcoreWindow = GetEcoreWindow(window);
@@ -80,12 +104,18 @@ namespace ForgeTube
                 {
                     Home = new HomeScreen(this);
                 }
+                if (prefetchedFeed != null)
+                {
+                    Home.SetInitialPrefetch(prefetchedKey, prefetchedFeed, prefetchedScope);
+                    prefetchedScope = null; // owned by HomeScreen now
+                }
                 Home.InitialFeedLoaded += () => UiGuard.Fire("remote config", RefreshRemote);
                 Push(Home);
                 splash?.RaiseToTop();
             }
             catch (Exception e)
             {
+                prefetchedScope?.Dispose();
                 // Typically libomegacore.so failing to load on a TV we never tested: say so instead of
                 // dropping back to the TV's menu.
                 Tizen.Log.Error("forgetube", "startup: " + e);

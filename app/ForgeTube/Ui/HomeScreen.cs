@@ -67,6 +67,9 @@ namespace ForgeTube.Ui
         private string pendingRefreshKey;
         private bool pendingRefreshStale;
         private readonly Func<bool> sectionWorkPump;
+        private string prefetchedKey;
+        private Task<FeedPage> prefetchedFeed;
+        private YouTube.AsyncScope prefetchedScope;
         public event Action InitialFeedLoaded;
 
         public HomeScreen(App app) : base(app)
@@ -219,8 +222,47 @@ namespace ForgeTube.Ui
             shown?.OnPause();
         }
 
+        // Registers a feed fetch started during app bootstrap so the first section load awaits it directly.
+        public void SetInitialPrefetch(string key, Task<FeedPage> task, YouTube.AsyncScope scope)
+        {
+            prefetchedKey = key;
+            prefetchedFeed = task;
+            prefetchedScope = scope;
+        }
+
+        private void ClearPrefetch()
+        {
+            prefetchedKey = null;
+            prefetchedFeed = null;
+            if (prefetchedScope != null)
+            {
+                prefetchedScope.Dispose();
+                prefetchedScope = null;
+            }
+        }
+
+        private Func<string, Task<FeedPage>> WrapPrefetch(string key, Func<string, Task<FeedPage>> loader)
+        {
+            if (loader == null || prefetchedFeed == null || prefetchedKey != key)
+            {
+                return loader;
+            }
+            return c =>
+            {
+                if (string.IsNullOrEmpty(c) && prefetchedFeed != null && prefetchedKey == key)
+                {
+                    Task<FeedPage> t = prefetchedFeed;
+                    prefetchedFeed = null;
+                    prefetchedKey = null;
+                    return t;
+                }
+                return loader(c);
+            };
+        }
+
         public override void OnDestroy()
         {
+            ClearPrefetch();
             UiWork.Cancel(sectionWorkPump);
             pendingUnloads.Clear();
             pendingWakeView = null;
@@ -244,6 +286,10 @@ namespace ForgeTube.Ui
             if (reloadFeed)
             {
                 ResetScope();
+                if (prefetchedFeed == null && prefetchedScope != null)
+                {
+                    ClearPrefetch();
+                }
             }
             if (!Rebuild() && reloadFeed)
             {
@@ -265,7 +311,7 @@ namespace ForgeTube.Ui
                 new Section
                 {
                     Key = "home", Title = T("Home"), Icon = "home", Shelves = true, RefreshOnOpen = true,
-                    Loader = signedIn ? (Func<string, Task<FeedPage>>)(c => YouTube.Browse("FEwhat_to_watch", c, Scope)) : null,
+                    Loader = signedIn ? WrapPrefetch("home", c => YouTube.Browse("FEwhat_to_watch", c, Scope)) : null,
                     EmptyText = T("Sign in to your account (Account menu) to see your recommendations, or use Search and the menu sections."),
                 },
                 new Section { Key = "search", Title = T("Search"), Icon = "search", Embed = () => new SearchScreen(App) },
@@ -290,10 +336,11 @@ namespace ForgeTube.Ui
                     continue;
                 }
                 string query = row.Query;
+                string key = "search:" + query;
                 list.Add(new Section
                 {
-                    Key = "search:" + query, Title = row.Title, Icon = row.Icon,
-                    Loader = c => YouTube.Search(query, c, Scope),
+                    Key = key, Title = row.Title, Icon = row.Icon,
+                    Loader = WrapPrefetch(key, c => YouTube.Search(query, c, Scope)),
                 });
             }
             list.Add(new Section { Key = "account", Title = T("Account"), Icon = "set_account", Embed = () => new AccountScreen(App) });
@@ -368,6 +415,11 @@ namespace ForgeTube.Ui
                 inRail = !signedIn;
             }
             ShowSection(index);
+            if (prefetchedFeed != null)
+            {
+                // Initial section did not consume the bootstrap prefetch: cancel and release it.
+                ClearPrefetch();
+            }
             if (!initialFeedNotified)
             {
                 if (Feed != null && sections[index].Loader != null)

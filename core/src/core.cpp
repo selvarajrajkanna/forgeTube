@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "net/http.h"
+#include "omega_rust.h"
 #include "player/player.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
@@ -915,155 +916,34 @@ char* omega_player_formats(omega_player* p) {
 
 namespace {
 
-// Single-allocation little-endian binary writer backed directly by malloc/realloc so
-// release() hands ownership to the caller (released via omega_free) with zero extra copies.
-class BinWriter {
-public:
-    BinWriter() = default;
-    ~BinWriter() { std::free(buf_); }
-    BinWriter(const BinWriter&) = delete;
-    BinWriter& operator=(const BinWriter&) = delete;
-
-    bool reserve(size_t extra) {
-        if (failed_) return false;
-        if (extra > std::numeric_limits<size_t>::max() - len_) {
-            failed_ = true;
-            return false;
-        }
-        size_t need = len_ + extra;
-        if (need <= cap_) return true;
-        size_t next = cap_ ? cap_ : 256;
-        while (next < need) {
-            if (next > std::numeric_limits<size_t>::max() / 2) {
-                next = need;
-                break;
-            }
-            next *= 2;
-        }
-        auto* p = static_cast<uint8_t*>(std::realloc(buf_, next));
-        if (!p) {
-            failed_ = true;
-            return false;
-        }
-        buf_ = p;
-        cap_ = next;
-        return true;
-    }
-
-    void u8(uint8_t v) {
-        if (!reserve(1)) return;
-        buf_[len_++] = v;
-    }
-
-    void u32(uint32_t v) {
-        if (!reserve(4)) return;
-        buf_[len_++] = static_cast<uint8_t>(v & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-    }
-
-    void i32(int32_t v) { u32(static_cast<uint32_t>(v)); }
-
-    void i64(int64_t v) {
-        uint64_t u = static_cast<uint64_t>(v);
-        if (!reserve(8)) return;
-        for (int i = 0; i < 8; ++i) buf_[len_++] = static_cast<uint8_t>((u >> (i * 8)) & 0xFFu);
-    }
-
-    void str(std::string_view s) {
-        uint32_t n = static_cast<uint32_t>(s.size());
-        if (!reserve(4 + static_cast<size_t>(n))) return;
-        buf_[len_++] = static_cast<uint8_t>(n & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((n >> 8) & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((n >> 16) & 0xFFu);
-        buf_[len_++] = static_cast<uint8_t>((n >> 24) & 0xFFu);
-        if (n > 0) {
-            std::memcpy(buf_ + len_, s.data(), n);
-            len_ += n;
-        }
-    }
-
-    uint8_t* release(uint32_t* out_len) {
-        if (failed_) {
-            std::free(buf_);
-            buf_ = nullptr;
-            len_ = cap_ = 0;
-            if (out_len) *out_len = 0;
-            return nullptr;
-        }
-        if (out_len) *out_len = static_cast<uint32_t>(len_);
-        uint8_t* out = buf_;
-        buf_ = nullptr;
-        len_ = cap_ = 0;
-        return out;
-    }
-
-private:
-    uint8_t* buf_ = nullptr;
-    size_t len_ = 0;
-    size_t cap_ = 0;
-    bool failed_ = false;
-};
+const OmegaRustCancel* current_cancel() {
+    return omega::net::CancelScope::current() ? omega::net::CancelScope::current()->raw() : nullptr;
+}
 
 uint8_t* bin_error(std::string_view msg, uint32_t* out_len) noexcept {
-    BinWriter w;
-    w.reserve(5 + msg.size());
-    w.u8(0);
-    w.str(msg);
-    return w.release(out_len);
-}
-
-void write_feed_items(BinWriter& w, const std::vector<omega::yt::FeedItem>& list) {
-    w.u32(static_cast<uint32_t>(list.size()));
-    for (const auto& it : list) {
-        w.str(it.video_id);
-        w.str(it.title);
-        w.str(it.channel);
-        w.str(it.channel_avatar);
-        w.str(it.duration);
-        w.str(it.views);
-        w.str(it.published);
-        w.str(it.thumbnail);
-        w.str(it.playlist_id);
-        w.str(it.kind);
-        w.u8(it.is_live ? 1 : 0);
-        w.i32(it.watched_percent);
-    }
-}
-
-uint8_t* feed_to_bin(const omega::yt::Feed& feed, std::string_view title, std::string_view avatar,
-                     std::string_view subscribers, std::string_view banner, uint32_t* out_len) {
-    size_t total_items = feed.items.size() + feed.highlights.size();
-    for (const auto& s : feed.shelves) total_items += s.items.size();
-    BinWriter w;
-    w.reserve(256 + total_items * 240 + feed.shelves.size() * 64);
-    w.u8(1);
-    w.str(feed.continuation);
-    w.str(title);
-    w.str(avatar);
-    w.str(subscribers);
-    w.str(banner);
-    write_feed_items(w, feed.items);
-    write_feed_items(w, feed.highlights);
-    w.u32(static_cast<uint32_t>(feed.shelves.size()));
-    for (const auto& s : feed.shelves) {
-        w.str(s.title);
-        w.str(s.continuation);
-        write_feed_items(w, s.items);
-    }
-    return w.release(out_len);
+    if (out_len) *out_len = 0;
+    const uint32_t n = static_cast<uint32_t>(msg.size());
+    const size_t total = 5 + static_cast<size_t>(n);
+    auto* buf = static_cast<uint8_t*>(std::malloc(total));
+    if (!buf) return nullptr;
+    buf[0] = 0;
+    buf[1] = static_cast<uint8_t>(n & 0xFFu);
+    buf[2] = static_cast<uint8_t>((n >> 8) & 0xFFu);
+    buf[3] = static_cast<uint8_t>((n >> 16) & 0xFFu);
+    buf[4] = static_cast<uint8_t>((n >> 24) & 0xFFu);
+    if (n > 0) std::memcpy(buf + 5, msg.data(), n);
+    if (out_len) *out_len = static_cast<uint32_t>(total);
+    return buf;
 }
 
 }  // namespace
 
 uint8_t* omega_yt_search(const char* query, const char* continuation, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::Feed feed;
-    std::string error;
-    if (!omega::yt::shared_client().search(query ? query : "", continuation ? continuation : "", feed, error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", "", out_len);
+    const std::string_view q = query ? query : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_search_bin(omega::yt::shared_client().raw(), q.data(), q.size(), cont.data(), cont.size(),
+                                    current_cancel(), out_len);
 }
 
 uint8_t* omega_yt_browse(const char* browse_id, const char* continuation, uint32_t* out_len) {
@@ -1071,42 +951,36 @@ uint8_t* omega_yt_browse(const char* browse_id, const char* continuation, uint32
     std::string error;
     std::string token = omega::yt::shared_auth().access_token(error);
     if (token.empty()) return bin_error(error.empty() ? "signed out" : error, out_len);
-    omega::yt::Feed feed;
-    if (!omega::yt::shared_client().browse(browse_id ? browse_id : "", continuation ? continuation : "", token, feed,
-                                           error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", "", out_len);
+    const std::string_view bid = browse_id ? browse_id : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_browse_bin(omega::yt::shared_client().raw(), bid.data(), bid.size(), cont.data(), cont.size(),
+                                    token.data(), token.size(), current_cancel(), out_len);
 }
 
 uint8_t* omega_yt_playlist(const char* video_id, const char* playlist_id, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::Feed feed;
-    std::string title, error;
-    if (!omega::yt::shared_client().playlist(video_id ? video_id : "", playlist_id ? playlist_id : "", feed, title,
-                                             error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, title, "", "", "", out_len);
+    const std::string_view vid = video_id ? video_id : "";
+    const std::string_view pid = playlist_id ? playlist_id : "";
+    return omega_rust_yt_playlist_bin(omega::yt::shared_client().raw(), vid.data(), vid.size(), pid.data(), pid.size(),
+                                      current_cancel(), out_len);
 }
 
 uint8_t* omega_yt_playlist_page(const char* playlist_id, const char* continuation, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::Feed feed;
-    std::string title, error;
-    if (!omega::yt::shared_client().playlist_page(playlist_id ? playlist_id : "", continuation ? continuation : "",
-                                                  feed, title, error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, title, "", "", "", out_len);
+    const std::string_view pid = playlist_id ? playlist_id : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_playlist_page_bin(omega::yt::shared_client().raw(), pid.data(), pid.size(), cont.data(),
+                                           cont.size(), current_cancel(), out_len);
 }
 
 uint8_t* omega_yt_related(const char* video_id, const char* continuation, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::Feed feed;
     std::string error;
     std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
-    error.clear();
-    if (!omega::yt::shared_client().related(video_id ? video_id : "", continuation ? continuation : "", token, feed, error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, "", "", "", "", out_len);
+    const std::string_view vid = video_id ? video_id : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_related_bin(omega::yt::shared_client().raw(), vid.data(), vid.size(), cont.data(), cont.size(),
+                                     token.data(), token.size(), current_cancel(), out_len);
 }
 
 char* omega_yt_details(const char* video_id) {
@@ -1167,13 +1041,10 @@ char* omega_yt_subscribe(const char* channel_id, int subscribe) {
 
 uint8_t* omega_yt_channel(const char* channel_id, const char* continuation, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::Feed feed;
-    omega::yt::ChannelInfo header;
-    std::string error;
-    if (!omega::yt::shared_client().channel(channel_id ? channel_id : "", continuation ? continuation : "", feed, header,
-                                            error))
-        return bin_error(error, out_len);
-    return feed_to_bin(feed, header.title, header.avatar, header.subscribers, header.banner, out_len);
+    const std::string_view cid = channel_id ? channel_id : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_channel_bin(omega::yt::shared_client().raw(), cid.data(), cid.size(), cont.data(), cont.size(),
+                                     current_cancel(), out_len);
 }
 
 char* omega_yt_channel_about(const char* channel_id) {
@@ -1213,36 +1084,12 @@ yyjson_mut_val* comment_json(omega::yjson::MutDoc& md, const omega::yt::Comment&
 
 uint8_t* omega_yt_comments(const char* video_id, const char* continuation, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    omega::yt::CommentPage page;
     std::string error;
     std::string token = omega::yt::shared_auth().signed_in() ? omega::yt::shared_auth().access_token(error) : "";
-    error.clear();  // no token: the comments still load, without the account's votes
-    if (!omega::yt::shared_client().comments(video_id ? video_id : "", continuation ? continuation : "", token, page, error))
-        return bin_error(error, out_len);
-    BinWriter w;
-    w.reserve(256 + page.items.size() * 256);
-    w.u8(1);
-    w.str(page.continuation);
-    w.str(page.count);
-    w.str(page.sort_top);
-    w.str(page.sort_newest);
-    w.str(page.create_params);
-    w.u8(page.disabled ? 1 : 0);
-    w.u32(static_cast<uint32_t>(page.items.size()));
-    for (const auto& c : page.items) {
-        w.str(c.id);
-        w.str(c.author);
-        w.str(c.avatar);
-        w.str(c.text);
-        w.str(c.published);
-        w.str(c.likes);
-        w.str(c.replies);
-        w.str(c.reply_token);
-        uint8_t flags = static_cast<uint8_t>((c.pinned ? 1u : 0u) | (c.creator ? 2u : 0u) |
-                                             (c.liked ? 4u : 0u) | (c.disliked ? 8u : 0u));
-        w.u8(flags);
-    }
-    return w.release(out_len);
+    const std::string_view vid = video_id ? video_id : "";
+    const std::string_view cont = continuation ? continuation : "";
+    return omega_rust_yt_comments_bin(omega::yt::shared_client().raw(), vid.data(), vid.size(), cont.data(), cont.size(),
+                                      token.data(), token.size(), current_cancel(), out_len);
 }
 
 char* omega_yt_post_comment(const char* create_params, const char* text) {
@@ -1292,20 +1139,9 @@ char* omega_yt_comment_action(const char* video_id, const char* comment_id, cons
 
 uint8_t* omega_yt_captions(const char* url, const char* translate_to, uint32_t* out_len) {
     if (out_len) *out_len = 0;
-    std::vector<omega::yt::CaptionCue> cues;
-    std::string error;
-    if (!omega::yt::fetch_captions(url ? url : "", translate_to ? translate_to : "", cues, error))
-        return bin_error(error, out_len);
-    BinWriter w;
-    w.reserve(16 + cues.size() * 48);
-    w.u8(1);
-    w.u32(static_cast<uint32_t>(cues.size()));
-    for (const auto& c : cues) {
-        w.i64(c.start_ms);
-        w.i64(c.end_ms);
-        w.str(c.text);
-    }
-    return w.release(out_len);
+    const std::string_view u = url ? url : "";
+    const std::string_view tr = translate_to ? translate_to : "";
+    return omega_rust_yt_fetch_captions_bin(u.data(), u.size(), tr.data(), tr.size(), current_cancel(), out_len);
 }
 
 char* omega_sb_segments(const char* video_id) {

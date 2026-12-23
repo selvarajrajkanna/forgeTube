@@ -1495,3 +1495,670 @@ pub unsafe extern "C" fn omega_rust_yt_suggest(
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Direct binary serialization (Rust -> malloc buffer -> C# Parse*Bin)
+// Eliminates intermediate C++ Feed / CommentPage / CaptionCue allocations.
+// -----------------------------------------------------------------------------
+
+struct MallocBinWriter {
+    ptr: *mut u8,
+    cap: usize,
+    pos: usize,
+}
+
+impl MallocBinWriter {
+    fn with_exact_capacity(cap: usize) -> Option<Self> {
+        if cap == 0 || u32::try_from(cap).is_err() {
+            return None;
+        }
+        // SAFETY: `cap > 0`; caller takes ownership via `finish` and frees with `free()`.
+        let ptr = unsafe { libc::malloc(cap).cast::<u8>() };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr, cap, pos: 0 })
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        debug_assert!(self.pos + bytes.len() <= self.cap);
+        if !bytes.is_empty() {
+            // SAFETY: Caller pre-computed exact capacity; `ptr` is valid for `cap` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.pos), bytes.len());
+            }
+            self.pos += bytes.len();
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.write_bytes(&[v]);
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+        self.u32(len);
+        self.write_bytes(&s.as_bytes()[..len as usize]);
+    }
+
+    fn finish(mut self, out_len: *mut u32) -> *mut u8 {
+        debug_assert_eq!(self.pos, self.cap);
+        let ptr = self.ptr;
+        let len = u32::try_from(self.pos).unwrap_or(0);
+        self.ptr = std::ptr::null_mut();
+        if !out_len.is_null() {
+            // SAFETY: Caller guarantees `out_len` is valid when non-null.
+            unsafe { *out_len = len };
+        }
+        ptr
+    }
+}
+
+impl Drop for MallocBinWriter {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` was allocated with `libc::malloc`.
+            unsafe { libc::free(self.ptr.cast()) };
+        }
+    }
+}
+
+#[inline]
+const fn bin_str_size(s: &str) -> usize {
+    4 + s.len()
+}
+
+fn feed_items_bin_size(list: &[FeedItem]) -> usize {
+    let mut n = 4usize;
+    for it in list {
+        n += bin_str_size(&it.video_id)
+            + bin_str_size(&it.title)
+            + bin_str_size(&it.channel)
+            + bin_str_size(&it.channel_avatar)
+            + bin_str_size(&it.duration)
+            + bin_str_size(&it.views)
+            + bin_str_size(&it.published)
+            + bin_str_size(&it.thumbnail)
+            + bin_str_size(&it.playlist_id)
+            + bin_str_size(&it.kind)
+            + 1
+            + 4;
+    }
+    n
+}
+
+fn write_feed_items_bin(w: &mut MallocBinWriter, list: &[FeedItem]) {
+    w.u32(u32::try_from(list.len()).unwrap_or(u32::MAX));
+    for it in list {
+        w.str(&it.video_id);
+        w.str(&it.title);
+        w.str(&it.channel);
+        w.str(&it.channel_avatar);
+        w.str(&it.duration);
+        w.str(&it.views);
+        w.str(&it.published);
+        w.str(&it.thumbnail);
+        w.str(&it.playlist_id);
+        w.str(&it.kind);
+        w.u8(u8::from(it.is_live));
+        w.i32(it.watched_percent);
+    }
+}
+
+fn encode_error_bin(msg: &str, out_len: *mut u32) -> *mut u8 {
+    if !out_len.is_null() {
+        // SAFETY: Caller guarantees `out_len` is valid when non-null.
+        unsafe { *out_len = 0 };
+    }
+    let Some(mut w) = MallocBinWriter::with_exact_capacity(1 + bin_str_size(msg)) else {
+        return std::ptr::null_mut();
+    };
+    w.u8(0);
+    w.str(msg);
+    w.finish(out_len)
+}
+
+fn encode_feed_bin(
+    feed: &Feed,
+    title: &str,
+    avatar: &str,
+    subscribers: &str,
+    banner: &str,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if !out_len.is_null() {
+        // SAFETY: Caller guarantees `out_len` is valid when non-null.
+        unsafe { *out_len = 0 };
+    }
+    let mut cap = 1
+        + bin_str_size(&feed.continuation)
+        + bin_str_size(title)
+        + bin_str_size(avatar)
+        + bin_str_size(subscribers)
+        + bin_str_size(banner)
+        + feed_items_bin_size(&feed.items)
+        + feed_items_bin_size(&feed.highlights)
+        + 4;
+    for s in &feed.shelves {
+        cap += bin_str_size(&s.title) + bin_str_size(&s.continuation) + feed_items_bin_size(&s.items);
+    }
+    let Some(mut w) = MallocBinWriter::with_exact_capacity(cap) else {
+        return std::ptr::null_mut();
+    };
+    w.u8(1);
+    w.str(&feed.continuation);
+    w.str(title);
+    w.str(avatar);
+    w.str(subscribers);
+    w.str(banner);
+    write_feed_items_bin(&mut w, &feed.items);
+    write_feed_items_bin(&mut w, &feed.highlights);
+    w.u32(u32::try_from(feed.shelves.len()).unwrap_or(u32::MAX));
+    for s in &feed.shelves {
+        w.str(&s.title);
+        w.str(&s.continuation);
+        write_feed_items_bin(&mut w, &s.items);
+    }
+    w.finish(out_len)
+}
+
+fn encode_comments_bin(page: &CommentPage, out_len: *mut u32) -> *mut u8 {
+    if !out_len.is_null() {
+        // SAFETY: Caller guarantees `out_len` is valid when non-null.
+        unsafe { *out_len = 0 };
+    }
+    let mut cap = 1
+        + bin_str_size(&page.continuation)
+        + bin_str_size(&page.count)
+        + bin_str_size(&page.sort_top)
+        + bin_str_size(&page.sort_newest)
+        + bin_str_size(&page.create_params)
+        + 1
+        + 4;
+    for c in &page.items {
+        cap += bin_str_size(&c.id)
+            + bin_str_size(&c.author)
+            + bin_str_size(&c.avatar)
+            + bin_str_size(&c.text)
+            + bin_str_size(&c.published)
+            + bin_str_size(&c.likes)
+            + bin_str_size(&c.replies)
+            + bin_str_size(&c.reply_token)
+            + 1;
+    }
+    let Some(mut w) = MallocBinWriter::with_exact_capacity(cap) else {
+        return std::ptr::null_mut();
+    };
+    w.u8(1);
+    w.str(&page.continuation);
+    w.str(&page.count);
+    w.str(&page.sort_top);
+    w.str(&page.sort_newest);
+    w.str(&page.create_params);
+    w.u8(u8::from(page.disabled));
+    w.u32(u32::try_from(page.items.len()).unwrap_or(u32::MAX));
+    for c in &page.items {
+        w.str(&c.id);
+        w.str(&c.author);
+        w.str(&c.avatar);
+        w.str(&c.text);
+        w.str(&c.published);
+        w.str(&c.likes);
+        w.str(&c.replies);
+        w.str(&c.reply_token);
+        let flags = u8::from(c.pinned)
+            | (u8::from(c.creator) << 1)
+            | (u8::from(c.liked) << 2)
+            | (u8::from(c.disliked) << 3);
+        w.u8(flags);
+    }
+    w.finish(out_len)
+}
+
+fn encode_captions_bin(cues: &[CaptionCue], out_len: *mut u32) -> *mut u8 {
+    if !out_len.is_null() {
+        // SAFETY: Caller guarantees `out_len` is valid when non-null.
+        unsafe { *out_len = 0 };
+    }
+    let mut cap = 1 + 4;
+    for c in cues {
+        cap += 8 + 8 + bin_str_size(&c.text);
+    }
+    let Some(mut w) = MallocBinWriter::with_exact_capacity(cap) else {
+        return std::ptr::null_mut();
+    };
+    w.u8(1);
+    w.u32(u32::try_from(cues.len()).unwrap_or(u32::MAX));
+    for c in cues {
+        w.i64(c.start_ms);
+        w.i64(c.end_ms);
+        w.str(&c.text);
+    }
+    w.finish(out_len)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_search_bin(
+    client: *const YtClient,
+    query: *const c_char,
+    query_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let q = unsafe { str_from_raw(query, query_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).search(&q, &cont, opt_cancel(cancel)) } {
+        Ok(feed) => encode_feed_bin(&feed, "", "", "", "", out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_browse_bin(
+    client: *const YtClient,
+    browse_id: *const c_char,
+    browse_id_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    access_token: *const c_char,
+    access_token_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let bid = unsafe { str_from_raw(browse_id, browse_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let tok = unsafe { str_from_raw(access_token, access_token_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).browse(&bid, &cont, &tok, opt_cancel(cancel)) } {
+        Ok(feed) => encode_feed_bin(&feed, "", "", "", "", out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_playlist_bin(
+    client: *const YtClient,
+    video_id: *const c_char,
+    video_id_len: usize,
+    playlist_id: *const c_char,
+    playlist_id_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let vid = unsafe { str_from_raw(video_id, video_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let pid = unsafe { str_from_raw(playlist_id, playlist_id_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).playlist(&vid, &pid, opt_cancel(cancel)) } {
+        Ok((feed, title)) => encode_feed_bin(&feed, &title, "", "", "", out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_playlist_page_bin(
+    client: *const YtClient,
+    playlist_id: *const c_char,
+    playlist_id_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let pid = unsafe { str_from_raw(playlist_id, playlist_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).playlist_page(&pid, &cont, opt_cancel(cancel)) } {
+        Ok((feed, title)) => encode_feed_bin(&feed, &title, "", "", "", out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_related_bin(
+    client: *const YtClient,
+    video_id: *const c_char,
+    video_id_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    access_token: *const c_char,
+    access_token_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let vid = unsafe { str_from_raw(video_id, video_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let tok = unsafe { str_from_raw(access_token, access_token_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).related(&vid, &cont, &tok, opt_cancel(cancel)) } {
+        Ok(feed) => encode_feed_bin(&feed, "", "", "", "", out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_channel_bin(
+    client: *const YtClient,
+    channel_id: *const c_char,
+    channel_id_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let cid = unsafe { str_from_raw(channel_id, channel_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).channel(&cid, &cont, opt_cancel(cancel)) } {
+        Ok((feed, header)) => encode_feed_bin(
+            &feed,
+            &header.title,
+            &header.avatar,
+            &header.subscribers,
+            &header.banner,
+            out_len,
+        ),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn omega_rust_yt_comments_bin(
+    client: *const YtClient,
+    video_id: *const c_char,
+    video_id_len: usize,
+    continuation: *const c_char,
+    continuation_len: usize,
+    access_token: *const c_char,
+    access_token_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if client.is_null() {
+        return encode_error_bin("null client", out_len);
+    }
+    // SAFETY: Guaranteed by caller contract.
+    let vid = unsafe { str_from_raw(video_id, video_id_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let cont = unsafe { str_from_raw(continuation, continuation_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let tok = unsafe { str_from_raw(access_token, access_token_len) };
+    // SAFETY: Valid client and cancel pointers.
+    match unsafe { (*client).comments(&vid, &cont, &tok, opt_cancel(cancel)) } {
+        Ok(page) => encode_comments_bin(&page, out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+/// # Safety
+/// All non-null pointers must be valid for the duration of the FFI call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_yt_fetch_captions_bin(
+    url: *const c_char,
+    url_len: usize,
+    translate_to: *const c_char,
+    translate_to_len: usize,
+    cancel: *const CancelHandle,
+    out_len: *mut u32,
+) -> *mut u8 {
+    // SAFETY: Guaranteed by caller contract.
+    let u = unsafe { str_from_raw(url, url_len) };
+    // SAFETY: Guaranteed by caller contract.
+    let tr = unsafe { str_from_raw(translate_to, translate_to_len) };
+    // SAFETY: Valid cancel pointer if non-null.
+    match details::fetch_captions(&u, &tr, unsafe { opt_cancel(cancel) }) {
+        Ok(cues) => encode_captions_bin(&cues, out_len),
+        Err(e) => encode_error_bin(&e, out_len),
+    }
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::*;
+    use crate::innertube::Shelf;
+
+    fn read_u8(b: &[u8], off: &mut usize) -> u8 {
+        let v = b[*off];
+        *off += 1;
+        v
+    }
+
+    fn read_u32(b: &[u8], off: &mut usize) -> u32 {
+        let v = u32::from_le_bytes(b[*off..*off + 4].try_into().unwrap());
+        *off += 4;
+        v
+    }
+
+    fn read_i32(b: &[u8], off: &mut usize) -> i32 {
+        let v = i32::from_le_bytes(b[*off..*off + 4].try_into().unwrap());
+        *off += 4;
+        v
+    }
+
+    fn read_i64(b: &[u8], off: &mut usize) -> i64 {
+        let v = i64::from_le_bytes(b[*off..*off + 8].try_into().unwrap());
+        *off += 8;
+        v
+    }
+
+    fn read_str<'a>(b: &'a [u8], off: &mut usize) -> &'a str {
+        let n = read_u32(b, off) as usize;
+        let s = std::str::from_utf8(&b[*off..*off + n]).unwrap();
+        *off += n;
+        s
+    }
+
+    fn take_malloc_vec(ptr: *mut u8, len: u32) -> Vec<u8> {
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` was returned by `encode_*_bin` with length `len`.
+        let v = unsafe { std::slice::from_raw_parts(ptr, len as usize).to_vec() };
+        // SAFETY: `ptr` was allocated with `libc::malloc`.
+        unsafe { libc::free(ptr.cast()) };
+        v
+    }
+
+    #[test]
+    fn error_bin_layout() {
+        let mut len = 0u32;
+        let ptr = encode_error_bin("network down", &raw mut len);
+        let buf = take_malloc_vec(ptr, len);
+        let mut off = 0;
+        assert_eq!(read_u8(&buf, &mut off), 0);
+        assert_eq!(read_str(&buf, &mut off), "network down");
+        assert_eq!(off, buf.len());
+    }
+
+    #[test]
+    fn feed_bin_layout() {
+        let item = FeedItem {
+            video_id: "vid1".to_owned(),
+            title: "Title".to_owned(),
+            channel: "Chan".to_owned(),
+            channel_avatar: "av".to_owned(),
+            duration: "10:00".to_owned(),
+            views: "1K".to_owned(),
+            published: "1d".to_owned(),
+            thumbnail: "th".to_owned(),
+            playlist_id: "pl".to_owned(),
+            kind: "video".to_owned(),
+            is_live: true,
+            watched_percent: 42,
+        };
+        let feed = Feed {
+            items: vec![item.clone()],
+            highlights: vec![],
+            shelves: vec![Shelf {
+                title: "Home".to_owned(),
+                items: vec![item],
+                continuation: "sc".to_owned(),
+            }],
+            continuation: "fc".to_owned(),
+        };
+        let mut len = 0u32;
+        let ptr = encode_feed_bin(&feed, "T", "A", "S", "B", &raw mut len);
+        let buf = take_malloc_vec(ptr, len);
+        let mut off = 0;
+        assert_eq!(read_u8(&buf, &mut off), 1);
+        assert_eq!(read_str(&buf, &mut off), "fc");
+        assert_eq!(read_str(&buf, &mut off), "T");
+        assert_eq!(read_str(&buf, &mut off), "A");
+        assert_eq!(read_str(&buf, &mut off), "S");
+        assert_eq!(read_str(&buf, &mut off), "B");
+        assert_eq!(read_u32(&buf, &mut off), 1);
+        assert_eq!(read_str(&buf, &mut off), "vid1");
+        assert_eq!(read_str(&buf, &mut off), "Title");
+        assert_eq!(read_str(&buf, &mut off), "Chan");
+        assert_eq!(read_str(&buf, &mut off), "av");
+        assert_eq!(read_str(&buf, &mut off), "10:00");
+        assert_eq!(read_str(&buf, &mut off), "1K");
+        assert_eq!(read_str(&buf, &mut off), "1d");
+        assert_eq!(read_str(&buf, &mut off), "th");
+        assert_eq!(read_str(&buf, &mut off), "pl");
+        assert_eq!(read_str(&buf, &mut off), "video");
+        assert_eq!(read_u8(&buf, &mut off), 1);
+        assert_eq!(read_i32(&buf, &mut off), 42);
+        assert_eq!(read_u32(&buf, &mut off), 0); // highlights
+        assert_eq!(read_u32(&buf, &mut off), 1); // shelves
+        assert_eq!(read_str(&buf, &mut off), "Home");
+        assert_eq!(read_str(&buf, &mut off), "sc");
+        assert_eq!(read_u32(&buf, &mut off), 1);
+        // skip shelf item fields and verify exact length
+        for _ in 0..10 {
+            let _ = read_str(&buf, &mut off);
+        }
+        assert_eq!(read_u8(&buf, &mut off), 1);
+        assert_eq!(read_i32(&buf, &mut off), 42);
+        assert_eq!(off, buf.len());
+    }
+
+    #[test]
+    fn comments_and_captions_bin_layout() {
+        let page = CommentPage {
+            items: vec![Comment {
+                id: "c1".to_owned(),
+                author: "@u".to_owned(),
+                avatar: "a".to_owned(),
+                text: "hi".to_owned(),
+                published: "now".to_owned(),
+                likes: "5".to_owned(),
+                replies: "1".to_owned(),
+                pinned: true,
+                creator: false,
+                reply_token: "rt".to_owned(),
+                liked: true,
+                disliked: false,
+            }],
+            continuation: "cc".to_owned(),
+            count: "10".to_owned(),
+            sort_top: "st".to_owned(),
+            sort_newest: "sn".to_owned(),
+            create_params: "cp".to_owned(),
+            disabled: false,
+        };
+        let mut len = 0u32;
+        let ptr = encode_comments_bin(&page, &raw mut len);
+        let buf = take_malloc_vec(ptr, len);
+        let mut off = 0;
+        assert_eq!(read_u8(&buf, &mut off), 1);
+        assert_eq!(read_str(&buf, &mut off), "cc");
+        assert_eq!(read_str(&buf, &mut off), "10");
+        assert_eq!(read_str(&buf, &mut off), "st");
+        assert_eq!(read_str(&buf, &mut off), "sn");
+        assert_eq!(read_str(&buf, &mut off), "cp");
+        assert_eq!(read_u8(&buf, &mut off), 0);
+        assert_eq!(read_u32(&buf, &mut off), 1);
+        for _ in 0..8 {
+            let _ = read_str(&buf, &mut off);
+        }
+        assert_eq!(read_u8(&buf, &mut off), 0b0101); // pinned + liked
+        assert_eq!(off, buf.len());
+
+        let cues = vec![CaptionCue {
+            start_ms: 1000,
+            end_ms: 2500,
+            text: "hello".to_owned(),
+        }];
+        let ptr2 = encode_captions_bin(&cues, &raw mut len);
+        let buf2 = take_malloc_vec(ptr2, len);
+        let mut off2 = 0;
+        assert_eq!(read_u8(&buf2, &mut off2), 1);
+        assert_eq!(read_u32(&buf2, &mut off2), 1);
+        assert_eq!(read_i64(&buf2, &mut off2), 1000);
+        assert_eq!(read_i64(&buf2, &mut off2), 2500);
+        assert_eq!(read_str(&buf2, &mut off2), "hello");
+        assert_eq!(off2, buf2.len());
+    }
+}

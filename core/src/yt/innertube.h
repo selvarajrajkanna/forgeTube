@@ -217,6 +217,7 @@ public:
     // Raw JSON of the last player/browse response (dev tooling: ytcheck --dump).
     std::string last_response() const;
     void set_capture_response(bool v);
+    const OmegaRustYtClient* raw() const { return raw_; }
 
 private:
     OmegaRustYtClient* raw_ = nullptr;
