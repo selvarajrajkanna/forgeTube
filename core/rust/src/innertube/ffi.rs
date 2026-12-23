@@ -1658,7 +1658,8 @@ fn encode_feed_bin(
         + feed_items_bin_size(&feed.highlights)
         + 4;
     for s in &feed.shelves {
-        cap += bin_str_size(&s.title) + bin_str_size(&s.continuation) + feed_items_bin_size(&s.items);
+        cap +=
+            bin_str_size(&s.title) + bin_str_size(&s.continuation) + feed_items_bin_size(&s.items);
     }
     let Some(mut w) = MallocBinWriter::with_exact_capacity(cap) else {
         return std::ptr::null_mut();
