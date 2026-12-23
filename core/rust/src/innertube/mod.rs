@@ -1355,10 +1355,20 @@ mod tests {
         assert!(player_val.get("trackingParams").is_none());
     }
 
+    // Serialize tests that exercise the process-wide 2-slot `watch_next_cache()` so parallel
+    // `cargo test` threads cannot evict each other's freshly completed entries mid-wakeup.
+    async fn watch_next_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
     #[tokio::test]
     async fn watch_next_cache_coalesces_concurrent_callers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _lock = watch_next_test_lock().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let key = "test_coalesce_unique_key";
         let mut handles = Vec::new();
@@ -1389,6 +1399,7 @@ mod tests {
     async fn watch_next_cache_drop_guard_recovers_after_cancelled_leader() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _lock = watch_next_test_lock().await;
         let key = "test_drop_guard_unique_key";
         let started = Arc::new(Notify::new());
         let started_leader = Arc::clone(&started);
@@ -1437,6 +1448,7 @@ mod tests {
     async fn watch_next_cache_evicts_failed_response_and_retries() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _lock = watch_next_test_lock().await;
         let key = "test_evict_fail_unique_key";
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -1471,6 +1483,7 @@ mod tests {
     async fn watch_next_fresh_coalesces_in_flight_and_replaces_stale_ready() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _lock = watch_next_test_lock().await;
         let key = "tv:test_fresh_coalesce:tok";
         let calls = Arc::new(AtomicUsize::new(0));
 
