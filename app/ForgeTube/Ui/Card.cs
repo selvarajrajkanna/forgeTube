@@ -34,9 +34,9 @@ namespace ForgeTube.Ui
         private string loadedThumbUrl;
         private string loadedChannelAvatarUrl;
 
-        private const int PreloadDwellMs = 2200;
+        private const int PreloadDwellMs = 3000;
         private const int MarqueeDwellMs = 450;
-        private const long PreloadClientTtlMs = 40000;
+        private const long PreloadClientTtlMs = 45000;
         private const int MaxRecentPreloads = 8;
         private static Tizen.NUI.Timer preloadTimer;
         private static Card pendingPreloadCard;

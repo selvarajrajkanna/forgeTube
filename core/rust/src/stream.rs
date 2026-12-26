@@ -589,6 +589,10 @@ impl RangeReader {
         false
     }
 
+    fn is_startup_wait_url(&self, refusal: bool, use_budget: bool) -> bool {
+        refusal && use_budget && self.chunks_opened == 0
+    }
+
     #[allow(clippy::too_many_lines)]
     fn recover(&mut self) -> bool {
         const MAX_FAILURES: i32 = 40;
@@ -654,7 +658,7 @@ impl RangeReader {
         self.active = None;
         self.conn = None;
         let mut got_new_url = false;
-        let startup_wait_url = refusal && use_budget && self.pos == 0;
+        let startup_wait_url = self.is_startup_wait_url(refusal, use_budget);
         let refresh_after_ms = if self.hooks.startup_no_refresh_ms > 0 {
             self.hooks.startup_no_refresh_ms
         } else {
@@ -720,9 +724,8 @@ impl RangeReader {
                 && self.hooks.startup_ad_wait_ms > 0
                 && self.refusal_elapsed_ms + 400 < self.hooks.startup_ad_wait_ms
             {
-                wait_ms = 1200
-                    .min(self.hooks.startup_ad_wait_ms - self.refusal_elapsed_ms - 150)
-                    .max(250);
+                wait_ms =
+                    startup_ad_poll_wait_ms(self.hooks.startup_ad_wait_ms, self.refusal_elapsed_ms);
             } else {
                 let near_ad_unlock = startup_wait_url
                     && self.hooks.startup_ad_wait_ms > 0
@@ -1737,6 +1740,45 @@ mod tests {
 /// Loom model check for `ActiveStream`'s bounded pump / cancel / `pending_err` / `must_drop_conn`
 /// state machine. Run with `cargo test --lib stream::loom_tests` when built with the `loom` crate
 /// and `RUSTFLAGS="--cfg loom"`.
+fn startup_ad_poll_wait_ms(startup_ad_wait_ms: i32, refusal_elapsed_ms: i32) -> i32 {
+    900.min(startup_ad_wait_ms - refusal_elapsed_ms - 150)
+        .max(250)
+}
+
+#[cfg(test)]
+mod stream_retry_tests {
+    use super::*;
+
+    #[test]
+    fn startup_ad_poll_clamps_to_900ms_and_floor_250ms() {
+        assert_eq!(startup_ad_poll_wait_ms(5000, 0), 900);
+        assert_eq!(startup_ad_poll_wait_ms(5000, 4200), 650);
+        assert_eq!(startup_ad_poll_wait_ms(5000, 4700), 250);
+    }
+
+    #[test]
+    fn startup_wait_applies_on_resume_before_first_chunk() {
+        let mut r = RangeReader::new(
+            "https://example.invalid/videoplayback".to_owned(),
+            Vec::new(),
+            4 * 1024 * 1024,
+            161_251_199,
+            true,
+            0,
+        );
+        r.set_hooks(StreamHooks {
+            refusal_budget_ms: 9500,
+            startup_no_refresh_ms: 4000,
+            startup_ad_wait_ms: 4000,
+            ..StreamHooks::default()
+        });
+        assert!(r.is_startup_wait_url(true, true));
+        assert!(!r.is_startup_wait_url(false, true));
+        r.chunks_opened = 1;
+        assert!(!r.is_startup_wait_url(true, true));
+    }
+}
+
 #[cfg(loom)]
 mod loom_tests {
     use loom::sync::atomic::{AtomicBool, Ordering};

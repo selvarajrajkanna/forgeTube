@@ -19,7 +19,8 @@ pub mod feeds;
 pub mod ffi;
 pub mod player;
 
-pub const WATCH_NEXT_TTL: Duration = Duration::from_secs(15);
+pub const WATCH_NEXT_TTL: Duration = Duration::from_secs(60);
+const WATCH_NEXT_MAX_ENTRIES: usize = 6;
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -709,7 +710,7 @@ where
                 }
             } else {
                 prof_count(c"yt.watch_next_miss", 1);
-                if entries.len() >= 2
+                if entries.len() >= WATCH_NEXT_MAX_ENTRIES
                     && let Some(pos) = entries.iter().position(|e| !e.in_flight)
                 {
                     entries.remove(pos);

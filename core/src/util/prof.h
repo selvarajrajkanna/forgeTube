@@ -219,13 +219,39 @@ private:
                    " csw=" + (vcs.empty() ? "?" : vcs) + "/" + (nvcs.empty() ? "?" : nvcs) + "\n";
         }
 
-        // Per-thread CPU time from /proc/self/task/*/stat (top 16 threads by CPU ms).
+        // Process-wide CPU (including exited playback threads) from /proc/self/stat,
+        // plus per-thread CPU for currently live threads from /proc/self/task/*/stat.
         const long hz = sysconf(_SC_CLK_TCK);
         if (hz > 0) {
+            auto parse_stat_cpu_ms = [hz](const char* stat_buf, std::string* comm_out) -> double {
+                const char* lp = strchr(stat_buf, '(');
+                const char* rp = strrchr(stat_buf, ')');
+                if (!lp || !rp || rp <= lp) return -1.0;
+                if (comm_out) comm_out->assign(lp + 1, static_cast<size_t>(rp - lp - 1));
+                // Fields after ") ": 3=state, 4..13=10 ints, 14=utime, 15=stime
+                const char* p = rp + 2;
+                int field = 3;
+                unsigned long long utime = 0, stime = 0;
+                while (*p && field <= 15) {
+                    while (*p == ' ') ++p;
+                    if (field == 14) utime = strtoull(p, nullptr, 10);
+                    else if (field == 15) stime = strtoull(p, nullptr, 10);
+                    while (*p && *p != ' ') ++p;
+                    ++field;
+                }
+                return (static_cast<double>(utime + stime) * 1000.0) / static_cast<double>(hz);
+            };
+
+            double proc_cpu_ms = -1.0;
+            if (FILE* pf = fopen("/proc/self/stat", "r")) {
+                char stat_buf[512]{};
+                size_t nread = fread(stat_buf, 1, sizeof(stat_buf) - 1, pf);
+                fclose(pf);
+                if (nread > 0) proc_cpu_ms = parse_stat_cpu_ms(stat_buf, nullptr);
+            }
+
             struct ThreadCpu {
                 std::string name;
-                double user_ms = 0.0;
-                double sys_ms = 0.0;
                 double total_ms = 0.0;
             };
             std::vector<ThreadCpu> threads;
@@ -239,45 +265,33 @@ private:
                     size_t nread = fread(stat_buf, 1, sizeof(stat_buf) - 1, tf);
                     fclose(tf);
                     if (nread == 0) continue;
-                    const char* lp = strchr(stat_buf, '(');
-                    const char* rp = strrchr(stat_buf, ')');
-                    if (!lp || !rp || rp <= lp) continue;
-                    std::string comm(lp + 1, static_cast<size_t>(rp - lp - 1));
-                    // Fields after ") ": 3=state, 4..13=10 ints, 14=utime, 15=stime
-                    const char* p = rp + 2;
-                    int field = 3;
-                    unsigned long long utime = 0, stime = 0;
-                    while (*p && field <= 15) {
-                        while (*p == ' ') ++p;
-                        if (field == 14) utime = strtoull(p, nullptr, 10);
-                        else if (field == 15) stime = strtoull(p, nullptr, 10);
-                        while (*p && *p != ' ') ++p;
-                        ++field;
-                    }
-                    double u_ms = (static_cast<double>(utime) * 1000.0) / static_cast<double>(hz);
-                    double s_ms = (static_cast<double>(stime) * 1000.0) / static_cast<double>(hz);
-                    double tot = u_ms + s_ms;
-                    if (tot >= 1.0) threads.push_back({std::move(comm), u_ms, s_ms, tot});
+                    std::string comm;
+                    double tot = parse_stat_cpu_ms(stat_buf, &comm);
+                    if (tot >= 1.0) threads.push_back({std::move(comm), tot});
                 }
                 closedir(dir);
             }
             std::sort(threads.begin(), threads.end(),
                       [](const ThreadCpu& a, const ThreadCpu& b) { return a.total_ms > b.total_ms; });
-            if (!threads.empty()) {
-                double sum_ms = 0.0;
-                for (const auto& t : threads) sum_ms += t.total_ms;
+            if (!threads.empty() || proc_cpu_ms >= 0.0) {
+                double live_ms = 0.0;
+                for (const auto& t : threads) live_ms += t.total_ms;
+                const double total_ms = proc_cpu_ms >= 0.0 ? proc_cpu_ms : live_ms;
                 const double denom = std::max(1.0, uptime_s * 1000.0);
-                snprintf(buf, sizeof(buf), "cpu_total=%.0fms (%.1f%% of 1 core)\n", sum_ms, (sum_ms * 100.0) / denom);
+                snprintf(buf, sizeof(buf), "cpu_total=%.0fms (%.1f%% of 1 core) live_threads=%.0fms\n",
+                         total_ms, (total_ms * 100.0) / denom, live_ms);
                 out += buf;
-                out += "threads_top:";
-                const size_t limit = std::min<size_t>(threads.size(), 14);
-                for (size_t i = 0; i < limit; ++i) {
-                    const auto& t = threads[i];
-                    snprintf(buf, sizeof(buf), " %s=%.0fms(%.1f%%)", t.name.c_str(), t.total_ms,
-                             (t.total_ms * 100.0) / denom);
-                    out += buf;
+                if (!threads.empty()) {
+                    out += "threads_top:";
+                    const size_t limit = std::min<size_t>(threads.size(), 14);
+                    for (size_t i = 0; i < limit; ++i) {
+                        const auto& t = threads[i];
+                        snprintf(buf, sizeof(buf), " %s=%.0fms(%.1f%%)", t.name.c_str(), t.total_ms,
+                                 (t.total_ms * 100.0) / denom);
+                        out += buf;
+                    }
+                    out += '\n';
                 }
-                out += '\n';
             }
         }
 #else

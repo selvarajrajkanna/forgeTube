@@ -34,6 +34,8 @@ namespace ForgeTube.Ui
         private readonly Queue<Shelf> pendingShelves = new Queue<Shelf>();
         private View placeholderView;
         private Animation placeholderPulse;
+        private int placeholderBuilt;
+        private int placeholderCols;
         private Func<string, Task<FeedPage>> loader;
         private string continuation = "";
         private bool fresh, loading, focused;
@@ -93,26 +95,17 @@ namespace ForgeTube.Ui
             ClearPlaceholders();
             placeholderView = new View { Size = new Size(width, 2 * Theme.RowHeight) };
             int step = Theme.CardWidth + Theme.CardGap;
-            int cols = Math.Max(1, (width - leftInset + Theme.CardGap) / step);
-            for (int r = 0; r < 2; r++)
-            {
-                int y = r * Theme.RowHeight;
-                var titleBar = Widgets.Rounded(Theme.Surface, 260, 26, 8);
-                titleBar.Position = new Position(leftInset, y + 12);
-                placeholderView.Add(titleBar);
-                for (int c = 0; c < cols; c++)
-                {
-                    View card = Widgets.SkeletonCard(Theme.CardWidth);
-                    card.Position = new Position(leftInset + c * step, y + 64);
-                    placeholderView.Add(card);
-                }
-            }
+            placeholderCols = Math.Max(1, (width - leftInset + Theme.CardGap) / step);
+            placeholderBuilt = 0;
             content.Add(placeholderView);
             placeholderPulse = Widgets.Pulse(placeholderView);
+            UiWork.Request(pump);
         }
 
         private void ClearPlaceholders()
         {
+            placeholderBuilt = 0;
+            placeholderCols = 0;
             if (placeholderPulse != null)
             {
                 placeholderPulse.Stop();
@@ -446,6 +439,24 @@ namespace ForgeTube.Ui
             if (Disposed || !Visibility)
             {
                 return false;   // a hidden feed (other menu entry): Wake() when shown again
+            }
+            if (placeholderView != null && placeholderCols > 0 && placeholderBuilt < 2 * placeholderCols)
+            {
+                int r = placeholderBuilt / placeholderCols;
+                int c = placeholderBuilt % placeholderCols;
+                int y = r * Theme.RowHeight;
+                int step = Theme.CardWidth + Theme.CardGap;
+                if (c == 0)
+                {
+                    var titleBar = Widgets.Rounded(Theme.Surface, 260, 26, 8);
+                    titleBar.Position = new Position(leftInset, y + 12);
+                    placeholderView.Add(titleBar);
+                }
+                View card = Widgets.SkeletonCard(Theme.CardWidth);
+                card.Position = new Position(leftInset + c * step, y + 64);
+                placeholderView.Add(card);
+                placeholderBuilt++;
+                return placeholderBuilt < 2 * placeholderCols;
             }
             // Prioritize filling visible rows first (0, 1) before materializing off-screen shelves.
             for (int f = 0; f < 2; f++)

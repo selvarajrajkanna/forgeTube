@@ -57,18 +57,27 @@ PendingCreatesState& pending_creates() {
     return *s;
 }
 
-// Player clients whose streams googlevideo refused (403 with fresh URLs) are skipped for a while: the next
-// video would otherwise burn the same refusal wait again before falling back.
+// Player clients whose streams googlevideo refused (403 with fresh URLs) are skipped with exponential
+// backoff on consecutive refusals: on a bot-flagged IP, re-probing every hour causes repeated mid-stream stalls.
+struct RefusedClientEntry {
+    std::string name;
+    std::chrono::steady_clock::time_point last_refused{};
+    std::chrono::steady_clock::time_point expires_at{};
+    int strikes = 0;
+};
+
 struct RefusedClientsState {
     std::mutex mutex;
-    std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> entries;
+    std::vector<RefusedClientEntry> entries;
 };
 
 RefusedClientsState& refused_clients_state() {
     static omega::NoDestroy<RefusedClientsState> s;
     return *s;
 }
-constexpr auto kRefusedClientTtl = std::chrono::minutes(60);
+constexpr auto kRefusedClientBaseTtl = std::chrono::minutes(60);
+constexpr auto kRefusedClientMaxTtl = std::chrono::minutes(360);
+constexpr auto kRefusedClientStrikeDecay = std::chrono::hours(12);
 
 std::vector<std::string> recent_refused_clients() {
     RefusedClientsState& st = refused_clients_state();
@@ -76,10 +85,12 @@ std::vector<std::string> recent_refused_clients() {
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::string> active;
     for (auto it = st.entries.begin(); it != st.entries.end();) {
-        if (now - it->second >= kRefusedClientTtl) {
+        if (now < it->expires_at) {
+            active.push_back(it->name);
+            ++it;
+        } else if (now - it->last_refused >= kRefusedClientStrikeDecay) {
             it = st.entries.erase(it);
         } else {
-            active.push_back(it->first);
             ++it;
         }
     }
@@ -92,12 +103,19 @@ void remember_refused_client(const std::string& name) {
     std::lock_guard<std::mutex> lock(st.mutex);
     const auto now = std::chrono::steady_clock::now();
     for (auto& e : st.entries) {
-        if (e.first == name) {
-            e.second = now;
+        if (e.name == name) {
+            // Only escalate strikes once the previous cooldown has elapsed (or after >2 min since last strike)
+            // so synchronized video+audio refusals on the same playback count as one strike.
+            if (now >= e.expires_at || now - e.last_refused >= std::chrono::minutes(2)) {
+                e.strikes = (now - e.last_refused >= kRefusedClientStrikeDecay) ? 1 : std::min(e.strikes + 1, 4);
+            }
+            const auto ttl = std::min(kRefusedClientBaseTtl * (1 << std::max(0, e.strikes - 1)), kRefusedClientMaxTtl);
+            e.last_refused = now;
+            e.expires_at = now + ttl;
             return;
         }
     }
-    st.entries.emplace_back(name, now);
+    st.entries.push_back(RefusedClientEntry{name, now, now + kRefusedClientBaseTtl, 1});
 }
 }
 
@@ -253,13 +271,17 @@ omega_player* start_youtube(void* window, int width, int height, omega::yt::Clie
         std::string err;
         bool ok = false;
         bool last_resort = false;
+        const auto is_cancelled = [&] {
+            auto* ct = omega::net::CancelScope::current();
+            return (ct && ct->is_aborted()) || err == "cancelled";
+        };
         if (!refresh_state->active_client.empty() &&
             std::find(refresh_state->skipped.begin(), refresh_state->skipped.end(), refresh_state->active_client) ==
                 refresh_state->skipped.end()) {
             ok = fresh_client.player(id, fresh, err, refresh_state->active_client, refresh_state->active_used_auth);
         }
-        if (!ok) ok = fresh_client.player(id, fresh, err, "", refresh_state->active_used_auth);
-        if (!ok && !refresh_state->skipped.empty()) {
+        if (!ok && !is_cancelled()) ok = fresh_client.player(id, fresh, err, "", refresh_state->active_used_auth);
+        if (!ok && !is_cancelled() && !refresh_state->skipped.empty()) {
             // Last resort if every non-skipped client failed: clear skip list and try the full roster.
             refresh_state->skipped.clear();
             fresh_client.set_skipped_clients(refresh_state->skipped);
@@ -858,6 +880,12 @@ int omega_bt_audio_delay_ms(void) { return omega::esp::query_bt_audio_delay_ms()
 void omega_player_get_stats(omega_player* p, omega_player_stats* out) {
     if (!p || !out) return;
     omega::PlayerStats s = p->impl.stats();
+    if (s.state < 0) {
+        const std::string& perr = p->impl.error();
+        if (!perr.empty()) {
+            set_play_error("player", "", perr, perr);
+        }
+    }
     out->state = s.state;
     out->eos = s.eos;
     out->position_ms = s.position_ms;

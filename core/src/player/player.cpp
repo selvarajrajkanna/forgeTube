@@ -998,7 +998,6 @@ bool Player::seek(int64_t ms) {
     }
     feed_from_ms_ = target;
     eos_ = false;
-    seek_pending_ = true;
     position_ms_ = target;
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
     const int64_t started_ms = started_at_ms_.load();
@@ -1014,6 +1013,7 @@ bool Player::seek(int64_t ms) {
         if (buffering_paused_.exchange(false, std::memory_order_relaxed) && !paused_) {
             resume_after_seek = true;
         }
+        seek_pending_ = true;
         seek_started_us_.store(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),
             std::memory_order_relaxed);
@@ -1651,26 +1651,40 @@ void Player::control_loop() {
             }
         } else {
             have_poll_pos = false;
-            if (!paused_ && !eos_) {
+            if (!eos_) {
                 const int64_t target = position_ms_.load(std::memory_order_relaxed);
-                if (seek_prev_pos > 0 && pos > seek_prev_pos &&
-                    std::abs(static_cast<int64_t>(pos) - target) < 10000) {
-                    if (++seek_advances >= 2) {
-                        OLOG("control_loop: clearing stuck seek_pending at %llu ms", static_cast<unsigned long long>(pos));
-                        seek_pending_ = false;
+                bool clear_stuck = false;
+                if (!paused_) {
+                    if (seek_prev_pos > 0 && pos > seek_prev_pos &&
+                        std::abs(static_cast<int64_t>(pos) - target) < 10000) {
+                        clear_stuck = (++seek_advances >= 2);
+                    } else if (pos != seek_prev_pos) {
                         seek_advances = 0;
-                        for (Track* t : {&video_, &audio_}) {
-                            {
-                                std::lock_guard<std::mutex> lock(t->mutex);
-                                ++t->buffer_wake_seq;
-                            }
-                            t->cv.notify_all();
-                        }
                     }
-                } else if (pos != seek_prev_pos) {
-                    seek_advances = 0;
+                    seek_prev_pos = pos;
+                } else {
+                    const int64_t t0 = seek_started_us_.load(std::memory_order_relaxed);
+                    const int64_t now_us =
+                        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+                    if (t0 > 0 && now_us - t0 >= 5000000 &&
+                        std::abs(static_cast<int64_t>(pos) - target) < 2000) {
+                        clear_stuck = true;
+                    }
                 }
-                seek_prev_pos = pos;
+                if (clear_stuck) {
+                    OLOG("control_loop: clearing stuck seek_pending at %llu ms", static_cast<unsigned long long>(pos));
+                    seek_started_us_.store(0, std::memory_order_relaxed);
+                    seek_pending_ = false;
+                    seek_advances = 0;
+                    for (Track* t : {&video_, &audio_}) {
+                        {
+                            std::lock_guard<std::mutex> lock(t->mutex);
+                            t->ready_to_feed = true;
+                            ++t->buffer_wake_seq;
+                        }
+                        t->cv.notify_all();
+                    }
+                }
             }
         }
         if (paused_ || buffering_paused_ || eos_ || ms_since(started_at) < stall_grace_until_ms_) {
@@ -1743,7 +1757,7 @@ PlayerStats Player::stats() {
     s.dsp_hf = dsp_hf_.load(std::memory_order_relaxed);
     s.video_bitrate_kbps = video_bitrate_kbps_.load(std::memory_order_relaxed);
     s.seeking = seek_pending_.load(std::memory_order_relaxed) ? 1 : 0;
-    if (start_failed_.load(std::memory_order_relaxed)) {
+    if (start_failed_.load(std::memory_order_relaxed) || runtime_failed_.load(std::memory_order_acquire)) {
         s.state = -1;
         return s;
     }
@@ -1878,6 +1892,22 @@ void Player::on_resource_conflicted(void* self) {
             p->prepare_failed_ = true;
         }
         p->state_cv_.notify_all();
+    } else if (!p->runtime_failed_.load(std::memory_order_relaxed)) {
+        // Post-prepare resource conflict means the TV revoked the HW decoder: stop feeding into a dead
+        // pipeline and surface state=-1 so PlayerScreen shows the error/retry overlay instead of freezing.
+        {
+            std::lock_guard<std::mutex> lock(p->state_mutex_);
+            if (p->error_.empty()) p->error_ = "TV media resource conflicted";
+        }
+        p->runtime_failed_.store(true, std::memory_order_release);
+        p->running_.store(false, std::memory_order_release);
+        for (Track* t : {&p->video_, &p->audio_}) {
+            {
+                std::lock_guard<std::mutex> lt(t->mutex);
+                t->active = false;
+            }
+            t->cv.notify_all();
+        }
     }
 }
 

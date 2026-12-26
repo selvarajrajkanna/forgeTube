@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <fstream>
 #include <string_view>
 
@@ -430,63 +431,65 @@ void Decipher::set_cache_dir(const std::string& dir) {
     cache_dir_ = dir;
 }
 
-bool Decipher::ensure(std::string& error) {
-    OMEGA_PROF("decipher.ensure");
-    net::CancelToken* caller_ct = net::CancelScope::current();
-    std::string cache_dir;
-    std::string known_id;
-    bool had_solver = false;
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (loading_) {
-            if (caller_ct && caller_ct->is_aborted()) {
-                error = "cancelled";
-                return false;
-            }
-            cv_.wait_for(lock, std::chrono::milliseconds(100));
-        }
-        if (solver_ && Clock::now() - checked_ < std::chrono::hours(1)) return true;
-        if (caller_ct && caller_ct->is_aborted()) {
-            error = "cancelled";
-            return false;
-        }
+void Decipher::start_refresh_locked(bool background) {
+    if (background) {
+        if (bg_refreshing_ || loading_) return;
+        bg_refreshing_ = true;
+    } else {
+        if (loading_) return;
         loading_ = true;
-        cache_dir = cache_dir_;
-        known_id = player_id_;
-        had_solver = (solver_ != nullptr);
     }
+    last_error_.clear();
+    std::string cache_dir = cache_dir_;
+    std::string known_id = player_id_;
+    bool had_solver = (solver_ != nullptr);
+    // Decipher lives in omega::NoDestroy (shared_decipher), so detaching a shared refresh worker is
+    // lifetime-safe and keeps caller cancellation responsive without aborting a shared JS build.
+    std::thread([this, background, cache_dir = std::move(cache_dir), known_id = std::move(known_id),
+                 had_solver]() mutable {
+        run_refresh(background, std::move(cache_dir), std::move(known_id), had_solver);
+    }).detach();
+}
 
+void Decipher::run_refresh(bool background, std::string cache_dir, std::string known_id, bool had_solver) {
     struct LoadingGuard {
         std::mutex& mu;
         std::condition_variable& cv;
         bool& flag;
+        std::string& last_err;
+        std::chrono::steady_clock::time_point& checked;
+        bool bg;
+        std::string err;
         ~LoadingGuard() {
             {
                 std::lock_guard<std::mutex> lk(mu);
                 flag = false;
+                if (!err.empty()) {
+                    last_err = std::move(err);
+                    // Back off failed background revalidations for 5 minutes so brief network blips
+                    // do not spawn a new refresh on every resolve.
+                    if (bg) checked = Clock::now() - std::chrono::minutes(55);
+                }
             }
             cv.notify_all();
         }
-    } guard{mutex_, cv_, loading_};
+    } guard{mutex_, cv_, background ? bg_refreshing_ : loading_, last_error_, checked_, background, {}};
 
     // Shared across callers/prewarm: cancelling one player open must not kill a shared decipher build.
     net::CancelScope shared_scope(nullptr);
-    std::string id, url;
-    if (!find_player(id, url, error)) return had_solver && !(caller_ct && caller_ct->is_aborted());
+    std::string id, url, error;
+    if (!find_player(id, url, error)) {
+        guard.err = std::move(error);
+        return;
+    }
     if (sts_v8_) {
         url = "https://www.youtube.com/s/player/" + id + "/tv-player-ias-tcl.vflset/tv-player-ias-tcl.js";
     }
     const auto now = Clock::now();
     if (had_solver && id == known_id) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            checked_ = now;
-        }
-        if (caller_ct && caller_ct->is_aborted()) {
-            error = "cancelled";
-            return false;
-        }
-        return true;
+        std::lock_guard<std::mutex> lock(mutex_);
+        checked_ = now;
+        return;
     }
 
     const std::string base_tag(kCacheTag);
@@ -519,11 +522,12 @@ bool Decipher::ensure(std::string& error) {
         req.headers = {{"User-Agent", kTvUserAgent}};
         net::Response js = net::fetch(req);
         if (!js.ok()) {
-            error = "player js: " + (js.error.empty() ? "http " + std::to_string(js.status) : js.error);
-            return had_solver && !(caller_ct && caller_ct->is_aborted());
+            guard.err = "player js: " + (js.error.empty() ? "http " + std::to_string(js.status) : js.error);
+            return;
         }
-        // Release the previous QuickJS runtime before allocating a new preprocess/load heap on player rotation.
-        if (had_solver) {
+        // Only release the previous QuickJS runtime ahead of compile on foreground reloads; background
+        // stale-while-revalidate keeps the existing solver live for concurrent stream_url() callers.
+        if (had_solver && !background) {
             std::lock_guard<std::mutex> lock(mutex_);
             solver_.reset();
             player_id_.clear();
@@ -531,9 +535,15 @@ bool Decipher::ensure(std::string& error) {
         }
         sts = parse_sts(js.body);
         std::string preprocessed;
-        if (!JsSolver::preprocess(std::move(js.body), preprocessed, error)) return false;
+        if (!JsSolver::preprocess(std::move(js.body), preprocessed, error)) {
+            guard.err = std::move(error);
+            return;
+        }
         std::string bytecode;
-        if (!solver->load(std::move(preprocessed), error, bc_path.empty() ? nullptr : &bytecode)) return false;
+        if (!solver->load(std::move(preprocessed), error, bc_path.empty() ? nullptr : &bytecode)) {
+            guard.err = std::move(error);
+            return;
+        }
         if (!bc_path.empty() && !bytecode.empty() && sts > 0) {
             if (!write_file(bc_path, bytecode) || !write_file(sts_path, std::to_string(sts))) {
                 OLOG("decipher: could not cache %s", bc_path.c_str());
@@ -564,11 +574,41 @@ bool Decipher::ensure(std::string& error) {
         sts_ = sts;
         n_cache_.clear();
     }
+}
+
+bool Decipher::ensure(std::string& error) {
+    OMEGA_PROF("decipher.ensure");
+    net::CancelToken* caller_ct = net::CancelScope::current();
     if (caller_ct && caller_ct->is_aborted()) {
         error = "cancelled";
         return false;
     }
-    return true;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (solver_) {
+        if (Clock::now() - checked_ >= std::chrono::hours(1)) {
+            // Stale-while-revalidate: keep playback/refresh responsive with the working solver
+            // while checking for player JS rotation off the critical path.
+            start_refresh_locked(/*background=*/true);
+        }
+        return true;
+    }
+    if (!loading_) {
+        start_refresh_locked(/*background=*/false);
+    }
+    while (loading_) {
+        if (caller_ct && caller_ct->is_aborted()) {
+            error = "cancelled";
+            return false;
+        }
+        cv_.wait_for(lock, std::chrono::milliseconds(100));
+    }
+    if (caller_ct && caller_ct->is_aborted()) {
+        error = "cancelled";
+        return false;
+    }
+    if (solver_) return true;
+    error = last_error_.empty() ? "decipher not ready" : last_error_;
+    return false;
 }
 
 int Decipher::signature_timestamp() {

@@ -15,38 +15,80 @@ use super::{
     ysv, ytext,
 };
 
-const UNAUTH_BOT_COOLDOWN: Duration = Duration::from_secs(600);
+const UNAUTH_BOT_BACKOFF_SECS: [u64; 4] = [600, 1800, 7200, 21_600];
+const UNAUTH_BOT_STRIKE_DECAY: Duration = Duration::from_secs(12 * 3600);
 
-fn unauth_bot_cooldown() -> &'static Mutex<Option<Instant>> {
-    static COOLDOWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    COOLDOWN.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct UnauthBotCooldownState {
+    until: Option<Instant>,
+    last_hit: Option<Instant>,
+    strikes: u32,
+}
+
+impl UnauthBotCooldownState {
+    fn is_cooled_down(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.until {
+            if now < until {
+                return true;
+            }
+            self.until = None;
+        }
+        false
+    }
+
+    fn mark(&mut self, now: Instant) -> Duration {
+        if let Some(last) = self.last_hit
+            && now.saturating_duration_since(last) >= UNAUTH_BOT_STRIKE_DECAY
+        {
+            self.strikes = 0;
+        }
+        let should_escalate = self.until.is_none_or(|until| now >= until)
+            || self
+                .last_hit
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(120));
+        if should_escalate {
+            self.strikes = self.strikes.saturating_add(1).min(4);
+        }
+        let idx = usize::try_from(self.strikes.saturating_sub(1))
+            .unwrap_or(0)
+            .min(UNAUTH_BOT_BACKOFF_SECS.len() - 1);
+        let ttl = Duration::from_secs(UNAUTH_BOT_BACKOFF_SECS[idx]);
+        self.last_hit = Some(now);
+        self.until = Some(now + ttl);
+        ttl
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+        self.last_hit = None;
+        self.strikes = 0;
+    }
+}
+
+fn unauth_bot_cooldown() -> &'static Mutex<UnauthBotCooldownState> {
+    static COOLDOWN: OnceLock<Mutex<UnauthBotCooldownState>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(UnauthBotCooldownState::default()))
 }
 
 fn unauth_bot_cooled_down() -> bool {
     let mut g = unauth_bot_cooldown()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(until) = *g {
-        if Instant::now() < until {
-            return true;
-        }
-        *g = None;
-    }
-    false
+    g.is_cooled_down(Instant::now())
 }
 
 fn mark_unauth_bot_cooldown() {
     let mut g = unauth_bot_cooldown()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *g = Some(Instant::now() + UNAUTH_BOT_COOLDOWN);
+    g.mark(Instant::now());
 }
 
 fn clear_unauth_bot_cooldown() {
     let mut g = unauth_bot_cooldown()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *g = None;
+    g.clear();
 }
 
 pub trait DecipherOps {
@@ -864,11 +906,17 @@ impl YtClient {
             Err(e) => e,
         };
         let refusal = self.refusal();
+        let bot_login_refusal = is_bot_login_refusal(&refusal.status, &refusal.reason);
         let account_may_help =
             refusal.status == "LOGIN_REQUIRED" || refusal.status.starts_with("AGE_");
         if c.auth == "retry" && account_may_help && !token.is_empty() {
             match self.player_with(c, video_id, visitor, &token, decipher_ops, cancel) {
                 Ok((info, _)) if !info.formats.is_empty() => {
+                    if bot_login_refusal {
+                        // Remember that unauthenticated calls are currently bot-gated even when
+                        // auth=="never" clients were already skipped by googlevideo refusal TTL.
+                        mark_unauth_bot_cooldown();
+                    }
                     log_msg(&format!("yt: {video_id} resolved as the signed-in account"));
                     return Ok(info);
                 }
@@ -885,6 +933,7 @@ impl YtClient {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn player(
         &self,
         video_id: &str,
@@ -951,7 +1000,9 @@ impl YtClient {
                 Ok(mut info) => {
                     info.client.clone_from(&c.client_name);
                     cid.clone_into(&mut info.client_id);
-                    if saw_bot_login_on_unauth && info.used_auth {
+                    if c.auth == "never" {
+                        clear_unauth_bot_cooldown();
+                    } else if saw_bot_login_on_unauth && info.used_auth {
                         mark_unauth_bot_cooldown();
                     }
                     if i > 0 {
@@ -1110,5 +1161,29 @@ mod tests {
             "LOGIN_REQUIRED",
             "Connectez-vous pour confirmer votre âge"
         ));
+    }
+
+    #[test]
+    fn unauth_bot_cooldown_backs_off_and_resets() {
+        let mut st = UnauthBotCooldownState::default();
+        let t0 = Instant::now();
+        assert!(!st.is_cooled_down(t0));
+
+        assert_eq!(st.mark(t0), Duration::from_secs(600));
+        assert!(st.is_cooled_down(t0 + Duration::from_secs(599)));
+        assert!(!st.is_cooled_down(t0 + Duration::from_secs(600)));
+
+        let t1 = t0 + Duration::from_secs(601);
+        assert_eq!(st.mark(t1), Duration::from_secs(1800));
+        let t2 = t1 + Duration::from_secs(1801);
+        assert_eq!(st.mark(t2), Duration::from_secs(7200));
+        let t3 = t2 + Duration::from_secs(7201);
+        assert_eq!(st.mark(t3), Duration::from_secs(21_600));
+        let t4 = t3 + Duration::from_secs(21_601);
+        assert_eq!(st.mark(t4), Duration::from_secs(21_600));
+
+        st.clear();
+        assert!(!st.is_cooled_down(t4));
+        assert_eq!(st.mark(t4), Duration::from_secs(600));
     }
 }

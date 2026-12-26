@@ -58,6 +58,7 @@ namespace ForgeTube.Ui
         private TextLabel emptyMessage;
         private View placeholderView;
         private Animation placeholderPulse;
+        private int placeholderBuilt;
         private readonly int width;
 
         public FeedGrid(int width, int height)
@@ -117,21 +118,15 @@ namespace ForgeTube.Ui
         {
             ClearPlaceholders();
             placeholderView = new View { Size = new Size(width, 2 * rowStep) };
-            for (int r = 0; r < 2; r++)
-            {
-                for (int c = 0; c < Columns; c++)
-                {
-                    View card = Widgets.SkeletonCard(cardW);
-                    card.Position = new Position(Pad + c * (cardW + GapX), r * rowStep);
-                    placeholderView.Add(card);
-                }
-            }
+            placeholderBuilt = 0;
             content.Add(placeholderView);
             placeholderPulse = Widgets.Pulse(placeholderView);
+            UiWork.Request(pump);
         }
 
         private void ClearPlaceholders()
         {
+            placeholderBuilt = 0;
             if (placeholderPulse != null)
             {
                 placeholderPulse.Stop();
@@ -727,6 +722,16 @@ namespace ForgeTube.Ui
             if (Disposed || !Visibility)
             {
                 return false;   // a hidden feed (other menu entry): Wake() when shown again
+            }
+            if (placeholderView != null && placeholderBuilt < 2 * Columns)
+            {
+                int r = placeholderBuilt / Columns;
+                int c = placeholderBuilt % Columns;
+                View card = Widgets.SkeletonCard(cardW);
+                card.Position = new Position(Pad + c * (cardW + GapX), r * rowStep);
+                placeholderView.Add(card);
+                placeholderBuilt++;
+                return placeholderBuilt < 2 * Columns;
             }
             int first = Math.Max(0, hlFocus - (Columns - 1));
             if (inHighlights && FillHighlights(first))

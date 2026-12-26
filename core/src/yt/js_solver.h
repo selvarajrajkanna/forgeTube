@@ -53,11 +53,15 @@ public:
 
 private:
     bool solve_cached(const char* type, const std::string& challenge, std::string& out, std::string& error);
+    void start_refresh_locked(bool background);
+    void run_refresh(bool background, std::string cache_dir, std::string known_id, bool had_solver);
 
     bool sts_v8_ = false;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool loading_ = false;
+    bool bg_refreshing_ = false;
+    std::string last_error_;
     std::string cache_dir_;
     std::string player_id_;
     int sts_ = 0;
