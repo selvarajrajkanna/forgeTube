@@ -268,9 +268,9 @@ pub async fn resolve_cached(
         .map(|(addrs, _)| addrs)
 }
 
-/// Non-blocking DNS + TLS 1.3 session-ticket pre-warm for an upcoming media URL (e.g. Up Next).
-/// Deduplicated per `host_key` with a 30 s cooldown; closes the probe socket immediately after
-/// the handshake so it never poisons the connection pool.
+/// Non-blocking DNS + TLS 1.3 + HTTP/2 pre-warm for an upcoming media URL (e.g. Up Next).
+/// Completes the HTTP/2 `SETTINGS` exchange so `rustls` receives post-handshake TLS 1.3
+/// `NewSessionTicket`s, and parks the ready `MediaConn` in the bounded idle media pool.
 pub fn prewarm_url(raw_url: &str) {
     const COOLDOWN: Duration = Duration::from_secs(30);
     const MAX_ENTRIES: usize = 32;
@@ -280,7 +280,12 @@ pub fn prewarm_url(raw_url: &str) {
     let Ok(parsed) = ParsedUrl::parse(raw_url) else {
         return;
     };
-    let key = parsed.host_key();
+    let large_rcvbuf = parsed.path.contains("mime=video");
+    let key = format!(
+        "{}:{}",
+        if large_rcvbuf { "v" } else { "a" },
+        parsed.host_key()
+    );
     let should_warm = {
         let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let Ok(mut g) = map.lock() else {
@@ -305,31 +310,26 @@ pub fn prewarm_url(raw_url: &str) {
     }
 
     runtime().spawn(async move {
-        let Ok(tcp) = connect_tcp(&parsed.host, parsed.port, false, None).await else {
+        let Ok((is_h2, h2_opt, h1_opt)) =
+            connect_hyper(&parsed, large_rcvbuf, PREWARM_TIMEOUT, None).await
+        else {
             return;
         };
-        if !parsed.tls {
-            return;
-        }
-        let Ok(cfg) = tls::client_config_h2() else {
-            return;
+        let sender = if is_h2 {
+            let Some(s) = h2_opt else { return };
+            MediaSender::H2(s)
+        } else {
+            let Some(s) = h1_opt else { return };
+            MediaSender::H1(s)
         };
-        let Ok(server_name) = ServerName::try_from(parsed.host.clone()) else {
-            return;
-        };
-        let connector = TlsConnector::from(cfg);
-        if let Ok(Ok(tls_stream)) =
-            tokio::time::timeout(PREWARM_TIMEOUT, connector.connect(server_name, tcp)).await
-        {
-            let (_, conn) = tls_stream.get_ref();
-            let h2 = conn.alpn_protocol() == Some(b"h2");
-            if let Some(suite) = conn.negotiated_cipher_suite() {
-                tls::record_status(
-                    &parsed.host,
-                    tls::format_cipher(suite, if h2 { "H2" } else { "H1" }),
-                );
-            }
-        }
+        park_idle_media_conn(
+            MediaConn {
+                host_key: parsed.host_key(),
+                sender,
+                last_activity: Instant::now(),
+            },
+            large_rcvbuf,
+        );
     });
 }
 
@@ -922,6 +922,53 @@ enum MediaSender {
     H1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
 }
 
+const IDLE_MEDIA_CONNS_MAX: usize = 4;
+
+struct IdleMediaEntry {
+    large_rcvbuf: bool,
+    conn: MediaConn,
+}
+
+fn idle_media_pool() -> &'static Mutex<Vec<IdleMediaEntry>> {
+    static POOL: OnceLock<Mutex<Vec<IdleMediaEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(IDLE_MEDIA_CONNS_MAX)))
+}
+
+/// Parks a cleanly drained, idle `MediaConn` for reuse across seeks or after `prewarm_url`.
+pub fn park_idle_media_conn(conn: MediaConn, large_rcvbuf: bool) {
+    if conn.is_closed() || conn.last_activity.elapsed() >= MEDIA_CONN_IDLE_TTL {
+        return;
+    }
+    let Ok(mut pool) = idle_media_pool().lock() else {
+        return;
+    };
+    pool.retain(|e| !e.conn.is_closed() && e.conn.last_activity.elapsed() < MEDIA_CONN_IDLE_TTL);
+    if let Some(pos) = pool
+        .iter()
+        .position(|e| e.conn.host_key == conn.host_key && e.large_rcvbuf == large_rcvbuf)
+    {
+        pool.swap_remove(pos);
+    } else if pool.len() >= IDLE_MEDIA_CONNS_MAX
+        && let Some(oldest_idx) = pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.conn.last_activity)
+            .map(|(i, _)| i)
+    {
+        pool.swap_remove(oldest_idx);
+    }
+    pool.push(IdleMediaEntry { large_rcvbuf, conn });
+}
+
+fn take_idle_media_conn(host_key: &str, large_rcvbuf: bool) -> Option<MediaConn> {
+    let mut pool = idle_media_pool().lock().ok()?;
+    pool.retain(|e| !e.conn.is_closed() && e.conn.last_activity.elapsed() < MEDIA_CONN_IDLE_TTL);
+    let pos = pool
+        .iter()
+        .position(|e| e.conn.host_key == host_key && e.large_rcvbuf == large_rcvbuf)?;
+    Some(pool.swap_remove(pos).conn)
+}
+
 /// Dedicated per-reader connection owned by a single `RangeReader` or `LiveReader`.
 /// Keeps media streaming isolated from API traffic and other tracks so abandoning
 /// a mid-body stream on seek never poisons a shared HTTP/2 connection.
@@ -1022,6 +1069,21 @@ impl MediaConn {
             }
         } else {
             *slot = None;
+        }
+
+        if let Some(mut parked) = take_idle_media_conn(&host_key, large_rcvbuf) {
+            match parked
+                .send_on(url, headers, MEDIA_REUSE_HEADER_TIMEOUT, cancel)
+                .await
+            {
+                Ok(resp) => {
+                    parked.touch();
+                    *slot = Some(parked);
+                    return Ok(resp);
+                }
+                Err(e) if e == "aborted" => return Err(e),
+                Err(_) => {}
+            }
         }
 
         let (is_h2, h2_opt, h1_opt) =

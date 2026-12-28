@@ -34,7 +34,8 @@ namespace ForgeTube.Ui
         private const int EmbedX = Theme.RailWidth;
         private const float EmbedScale = (1920f - EmbedX) / 1920f;
         private static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(5);
-        private const int PrewarmIdleMs = 600;    // remote untouched that long: build one entry ahead
+        private static readonly TimeSpan RefreshCooldown = TimeSpan.FromSeconds(45);
+        private const int PrewarmIdleMs = 2500;   // remote untouched that long: build one entry ahead
         private const int MaxCachedFeeds = 4;     // LRU cap on retained feed views
 
         private readonly List<Section> sections = new List<Section>();
@@ -508,7 +509,8 @@ namespace ForgeTube.Ui
             if (built)
             {
                 pendingRefreshKey = s.Key;
-                pendingRefreshStale = s.RefreshOnOpen || !loadedAt.TryGetValue(s.Key, out DateTime at) || DateTime.Now - at > StaleAfter;
+                TimeSpan maxAge = s.RefreshOnOpen ? RefreshCooldown : StaleAfter;
+                pendingRefreshStale = !loadedAt.TryGetValue(s.Key, out DateTime at) || DateTime.Now - at > maxAge;
                 if (pendingWakeView == null)
                 {
                     pendingWakeView = v;

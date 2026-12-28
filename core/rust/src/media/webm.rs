@@ -123,6 +123,7 @@ pub struct WebmReader {
     timecode_scale: u64,
     cluster_time: i64,
     last_delta_ms: i64,
+    first_sample_flushed: bool,
     has_pending: bool,
     pending_id: u32,
     frag_buf: Vec<u8>,
@@ -144,6 +145,7 @@ impl WebmReader {
             timecode_scale: 1_000_000,
             cluster_time: 0,
             last_delta_ms: 20,
+            first_sample_flushed: false,
             has_pending: false,
             pending_id: 0,
             frag_buf: Vec::new(),
@@ -519,6 +521,9 @@ impl WebmReader {
     }
 
     fn finish_cluster(&mut self, pending_pts: &[i64], sink: &mut dyn SampleSink) {
+        if !pending_pts.is_empty() {
+            self.first_sample_flushed = true;
+        }
         for i in 0..pending_pts.len() {
             let dur = if i + 1 < pending_pts.len() && pending_pts[i + 1] > pending_pts[i] {
                 let d = pending_pts[i + 1] - pending_pts[i];
@@ -537,14 +542,22 @@ impl WebmReader {
         streamed_any: &mut bool,
         sink: &mut dyn SampleSink,
     ) -> bool {
-        let batch_limit = if self.track.codec.is_video() {
-            STREAM_BATCH
+        let is_video = self.track.codec.is_video();
+        let batch_limit = if self.first_sample_flushed {
+            if is_video {
+                STREAM_BATCH
+            } else {
+                STREAM_BATCH_AUDIO
+            }
+        } else if is_video {
+            1
         } else {
-            STREAM_BATCH_AUDIO
+            2
         };
         if !sink.has_batch_cb() || pending_pts.len() <= batch_limit {
             return true;
         }
+        self.first_sample_flushed = true;
         let ready = pending_pts.len() - 1;
         for i in 0..ready {
             let dur = if pending_pts[i + 1] > pending_pts[i] {

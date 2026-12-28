@@ -305,7 +305,8 @@ namespace ForgeTube.Ui
         private string sbLastTime;
         private bool sbShown;
         private DateTime sbIdleAt;
-        private Timer holdSeekTimer;
+        private Timer holdSeekTimer, tapSeekTimer;
+        private const int TapSeekCommitMs = 400;
         private int heldSeekDir;
         private long seekOriginMs = -1;
         private bool longPressSeeking;
@@ -1336,6 +1337,11 @@ namespace ForgeTube.Ui
                 captionsAutoPicked = true;
                 AutoPickCaptions();
             }
+            if (loadingShown)
+            {
+                SetTickInterval(25);
+            }
+            OnTick();
             // Defer suggestions and details until the player is created so ~3 MB of /next JSON never
             // competes with video startup over TV Wi-Fi.
             if (!initialized)
@@ -1846,7 +1852,7 @@ namespace ForgeTube.Ui
             if (opaque)
             {
                 backdrop.Show();
-                SetTickInterval(80);
+                SetTickInterval(playerHandle != null ? 25u : 80u);
             }
         }
 
@@ -2085,6 +2091,7 @@ namespace ForgeTube.Ui
                 tooltipAnim = null;
             }
             StopHoldSeek();
+            StopTapSeekTimer();
             SavePosition();
             PlayerHandle old = playerHandle;
             playerHandle = null;
@@ -2187,6 +2194,7 @@ namespace ForgeTube.Ui
             Release(old);
             resumeMs = pos;
             ended = false;
+            StopTapSeekTimer();
             pendingSeekMs = -1;
             seekingTargetMs = -1;
             lock (seekLock)
@@ -2271,7 +2279,7 @@ namespace ForgeTube.Ui
                     SyncBluetoothAudioDelay(now);
                 }
             }
-            if (pendingSeekMs >= 0 && !longPressSeeking && heldSeekDir == 0 && (now - pendingSeekAt).TotalMilliseconds > 500)
+            if (pendingSeekMs >= 0 && !longPressSeeking && heldSeekDir == 0 && (now - pendingSeekAt).TotalMilliseconds > TapSeekCommitMs)
             {
                 CommitSeek();
             }
@@ -4322,14 +4330,57 @@ namespace ForgeTube.Ui
             }
             bool wasLongPress = longPressSeeking;
             StopHoldSeek();
-            if (wasLongPress && pendingSeekMs >= 0)
+            if (pendingSeekMs >= 0)
             {
-                CommitSeek();
+                if (wasLongPress)
+                {
+                    CommitSeek();
+                }
+                else
+                {
+                    ScheduleTapSeekCommit();
+                }
+            }
+        }
+
+        private void ScheduleTapSeekCommit()
+        {
+            StopTapSeekTimer();
+            if (closing || IsDisposed || pendingSeekMs < 0)
+            {
+                return;
+            }
+            double elapsedMs = (DateTime.Now - pendingSeekAt).TotalMilliseconds;
+            uint delayMs = (uint)Math.Max(40, (int)Math.Round(TapSeekCommitMs - elapsedMs));
+            tapSeekTimer = new Timer(delayMs);
+            tapSeekTimer.Tick += (s, e) =>
+            {
+                UiGuard.Run("PlayerScreen.TapSeekCommit", () =>
+                {
+                    StopTapSeekTimer();
+                    if (!closing && !IsDisposed && pendingSeekMs >= 0 && !longPressSeeking && heldSeekDir == 0)
+                    {
+                        CommitSeek();
+                    }
+                });
+                return false;
+            };
+            tapSeekTimer.Start();
+        }
+
+        private void StopTapSeekTimer()
+        {
+            if (tapSeekTimer != null)
+            {
+                tapSeekTimer.Stop();
+                tapSeekTimer.Dispose();
+                tapSeekTimer = null;
             }
         }
 
         private void BeginSeekKey(int direction)
         {
+            StopTapSeekTimer();
             if (live || ended || stats.DurationMs <= 0)
             {
                 SeekBy(direction);
@@ -4450,6 +4501,7 @@ namespace ForgeTube.Ui
         private void CommitSeek()
         {
             StopHoldSeek();
+            StopTapSeekTimer();
             long target = pendingSeekMs;
             pendingSeekMs = -1;
             seekDirection = 0;

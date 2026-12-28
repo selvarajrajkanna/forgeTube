@@ -384,7 +384,7 @@ namespace ForgeTube.Ui
             UiWork.Cancel(pump);
             foreach (Card c in activeCards.Values)
             {
-                c.Unload(force: true);
+                c.Unload(force: true, keepLabels: true);
             }
         }
 

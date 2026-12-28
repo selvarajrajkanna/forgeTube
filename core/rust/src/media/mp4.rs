@@ -231,6 +231,7 @@ pub struct Fmp4Reader {
     next_dts: u64,
     runs: Vec<Run>,
     active_runs: usize,
+    first_sample_flushed: bool,
     has_pending: bool,
     pending_type: u32,
     pending_start: u64,
@@ -253,6 +254,7 @@ impl Fmp4Reader {
             next_dts: 0,
             runs: Vec::new(),
             active_runs: 0,
+            first_sample_flushed: false,
             has_pending: false,
             pending_type: 0,
             pending_start: 0,
@@ -927,11 +929,12 @@ impl Fmp4Reader {
         let mut streamed_any = false;
         let mut batch_count = 0usize;
         let has_batch = sink.has_batch_cb();
-        let batch_limit = if self.track.codec.is_video() {
+        let steady_limit = if self.track.codec.is_video() {
             STREAM_BATCH
         } else {
             STREAM_BATCH_AUDIO
         };
+        let first_limit = if self.track.codec.is_video() { 1 } else { 2 };
         for run_idx in 0..self.active_runs {
             let data_start = self.runs[run_idx].data_start;
             if data_start > self.src.offset()
@@ -970,7 +973,13 @@ impl Fmp4Reader {
                 }
                 self.next_dts = self.next_dts.wrapping_add(u64::from(rs.duration));
                 batch_count += 1;
+                let batch_limit = if self.first_sample_flushed {
+                    steady_limit
+                } else {
+                    first_limit
+                };
                 if has_batch && batch_count >= batch_limit {
+                    self.first_sample_flushed = true;
                     streamed_any = true;
                     if !sink.flush_batch(batch_count) {
                         self.active_runs = 0;
@@ -988,6 +997,9 @@ impl Fmp4Reader {
             self.active_runs = 0;
             "truncated box".clone_into(&mut self.error);
             return false;
+        }
+        if batch_count > 0 {
+            self.first_sample_flushed = true;
         }
         self.active_runs = 0;
         true
@@ -1045,6 +1057,7 @@ impl Fmp4Reader {
                 at += sz;
             }
         }
+        self.first_sample_flushed = true;
         self.active_runs = 0;
         if self.frag_buf.capacity() > 256 * 1024 {
             self.frag_buf = Vec::new();

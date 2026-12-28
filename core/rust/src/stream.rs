@@ -7,8 +7,8 @@ use http::StatusCode;
 
 use crate::http_parse;
 use crate::net_core::{
-    CancelHandle, MediaConn, ParsedUrl, ResponseBody, elapsed_us, log_msg, prof_count, prof_us,
-    runtime,
+    CancelHandle, MediaConn, ParsedUrl, ResponseBody, elapsed_us, log_msg, park_idle_media_conn,
+    prof_count, prof_us, runtime,
 };
 
 #[derive(Default)]
@@ -875,6 +875,19 @@ impl RangeReader {
             self.conn = None;
         }
         self.pos = offset;
+    }
+}
+
+impl Drop for RangeReader {
+    fn drop(&mut self) {
+        if !self.sequential
+            && !self.refused
+            && self.error.is_empty()
+            && self.active.as_ref().is_none_or(|a| !a.must_drop_conn())
+            && let Some(conn) = self.conn.take()
+        {
+            park_idle_media_conn(conn, self.large_rcvbuf);
+        }
     }
 }
 

@@ -157,11 +157,11 @@ namespace ForgeTube.Ui
             UiWork.Cancel(pump);
             foreach (Card c in activeCards.Values)
             {
-                c.Unload(force: true);
+                c.Unload(force: true, keepLabels: true);
             }
             foreach (Card c in highlights)
             {
-                c?.Unload(force: true);
+                c?.Unload(force: true, keepLabels: true);
             }
         }
 
@@ -706,7 +706,7 @@ namespace ForgeTube.Ui
                 {
                     if (highlights[i] != null && (focusRow > RowsBefore + 1 || i < first - 2 || i > first + Columns + 2))
                     {
-                        highlights[i].Unload();
+                        highlights[i].Unload(keepLabels: true);
                     }
                 }
             }
