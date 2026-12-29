@@ -82,6 +82,7 @@ OmegaRustStreamHooks make_ffi_hooks(StreamSource::Hooks& hooks) {
     ffi.refusal_budget_ms = hooks.refusal_budget_ms;
     ffi.startup_no_refresh_ms = hooks.startup_no_refresh_ms;
     ffi.startup_ad_wait_ms = hooks.startup_ad_wait_ms;
+    ffi.track_kind = hooks.track_kind;
     return ffi;
 }
 

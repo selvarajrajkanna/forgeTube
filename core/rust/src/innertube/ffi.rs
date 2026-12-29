@@ -753,6 +753,16 @@ pub unsafe extern "C" fn omega_rust_yt_client_set_capture(client: *const YtClien
 }
 
 /// # Safety
+/// `client` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_yt_client_set_quiet(client: *const YtClient, v: bool) {
+    if !client.is_null() {
+        // SAFETY: Valid client pointer.
+        unsafe { (*client).set_quiet(v) };
+    }
+}
+
+/// # Safety
 /// `client` must be valid; `sink`/`ctx` valid if `sink` is non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn omega_rust_yt_client_last_response(

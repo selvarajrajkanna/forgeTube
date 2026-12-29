@@ -261,6 +261,8 @@ public:
     void set_sample_pool(std::shared_ptr<SamplePool> pool) { pool_ = std::move(pool); }
     // Appends the samples of the next fragment. Returns false on EOF or error.
     virtual bool read_fragment(std::deque<Sample>& out) = 0;
+    // Microseconds spent blocked inside the underlying byte-source read callback during the last read_fragment().
+    virtual int64_t last_io_wait_us() const { return 0; }
 
     const TrackInfo& track() const { return track_; }
     const std::string& error() const { return error_; }

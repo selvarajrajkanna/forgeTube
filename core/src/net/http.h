@@ -84,6 +84,7 @@ public:
         int refusal_budget_ms = 0;
         int startup_no_refresh_ms = 0;  // minimum byte-0 403 wait before refresh_url() (avoids resetting pre-roll ad timer)
         int startup_ad_wait_ms = 0;     // known remaining pre-roll ad lock window for paced probing
+        int track_kind = 0;             // 0 = generic, 1 = video, 2 = audio (for log attribution)
         std::function<bool()> fast_fail_refusal;  // when set, refusal_budget_ms applies only while this returns true
     };
     virtual ~StreamSource() = default;

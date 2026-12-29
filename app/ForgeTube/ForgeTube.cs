@@ -100,6 +100,7 @@ namespace ForgeTube
                 }
                 EcoreWindow = GetEcoreWindow(window);
                 Util.Prof.AttachWindow(window);
+                Card.NoteNavigation();
                 using (Util.Prof.Scope("ui.HomeScreen.ctor"))
                 {
                     Home = new HomeScreen(this);
@@ -568,7 +569,7 @@ namespace ForgeTube
             long t0 = Util.Prof.Now();
             string screenName = stack[stack.Count - 1].GetType().Name;
             UiWork.KeyPressed();   // deferred card filling yields to navigation
-            if (key == "Up" || key == "Down" || key == "Left" || key == "Right")
+            if (key == "Up" || key == "Down" || key == "Left" || key == "Right" || key == "Return")
             {
                 Card.NoteNavigation();
             }

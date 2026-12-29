@@ -26,6 +26,7 @@ pub struct StreamHooks {
     pub refusal_budget_ms: i32,
     pub startup_no_refresh_ms: i32,
     pub startup_ad_wait_ms: i32,
+    pub track_kind: i32,
 }
 
 impl StreamHooks {
@@ -41,6 +42,22 @@ impl StreamHooks {
 
     fn is_fast_fail_refusal(&self) -> bool {
         self.fast_fail_refusal.as_ref().is_none_or(|f| f())
+    }
+
+    fn range_prefix(&self) -> &'static str {
+        match self.track_kind {
+            1 => "range(video)",
+            2 => "range(audio)",
+            _ => "range",
+        }
+    }
+
+    fn live_prefix(&self) -> &'static str {
+        match self.track_kind {
+            1 => "live(video)",
+            2 => "live(audio)",
+            _ => "live",
+        }
     }
 }
 
@@ -347,6 +364,9 @@ pub struct RangeReader {
     failures: i32,
     refusals: i32,
     refusal_elapsed_ms: i32,
+    ad_wait_polls: i32,
+    logged_retries: i32,
+    retry_started_at: Option<Instant>,
     startup_url_refreshed: bool,
     refusal_started_at: Option<Instant>,
     refused: bool,
@@ -388,6 +408,9 @@ impl RangeReader {
             failures: 0,
             refusals: 0,
             refusal_elapsed_ms: 0,
+            ad_wait_polls: 0,
+            logged_retries: 0,
+            retry_started_at: None,
             startup_url_refreshed: false,
             refusal_started_at: None,
             refused: false,
@@ -574,7 +597,13 @@ impl RangeReader {
                 self.sequential = true;
                 self.total = cl.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
             } else {
-                self.conn = None;
+                // Keep a healthy multiplexed HTTP/2 socket alive across 403/410 pre-roll polls
+                // so startup ad-wait polling does not repeat TCP + TLS 1.3 handshakes every poll.
+                if !((status == StatusCode::FORBIDDEN || status == StatusCode::GONE)
+                    && self.conn.as_ref().is_some_and(MediaConn::is_h2))
+                {
+                    self.conn = None;
+                }
                 self.error = format!("http {}", self.last_status);
                 return false;
             }
@@ -600,6 +629,11 @@ impl RangeReader {
             return false;
         }
         self.failures += 1;
+        if self.failures == 1 {
+            self.retry_started_at = Some(Instant::now());
+            self.ad_wait_polls = 0;
+            self.logged_retries = 0;
+        }
         if self.failures > MAX_FAILURES {
             return false;
         }
@@ -629,7 +663,8 @@ impl RangeReader {
             && self.refusal_elapsed_ms >= self.hooks.refusal_budget_ms
         {
             log_msg(&format!(
-                "range: stream still refused (http {}) after {} retries ({} ms), giving up",
+                "{}: stream still refused (http {}) after {} retries ({} ms), giving up",
+                self.hooks.range_prefix(),
                 self.last_status,
                 self.refusals - 1,
                 self.refusal_elapsed_ms
@@ -647,16 +682,8 @@ impl RangeReader {
             || self.error.starts_with("dns ");
         let transport_err = self.last_status == 0 || (200..300).contains(&self.last_status);
         let fast_first_retry = !refusal && self.failures == 1 && transport_err && !slow_or_net_err;
-        if !fast_first_retry {
-            self.hooks.notify_recovering(true);
-            log_msg(&format!(
-                "range: {} at byte {} (http {}), retry {}",
-                self.error, self.pos, self.last_status, self.failures
-            ));
-        }
 
         self.active = None;
-        self.conn = None;
         let mut got_new_url = false;
         let startup_wait_url = self.is_startup_wait_url(refusal, use_budget);
         let refresh_after_ms = if self.hooks.startup_no_refresh_ms > 0 {
@@ -687,6 +714,27 @@ impl RangeReader {
                     && self.failures >= refresh_at
                     && (self.failures == refresh_at || (self.failures - refresh_at) % 6 == 0)));
 
+        let expected_ad_poll = startup_wait_url
+            && self.hooks.startup_ad_wait_ms > 0
+            && !want_refresh
+            && self.refusal_elapsed_ms <= self.hooks.startup_ad_wait_ms + 1000;
+        if expected_ad_poll {
+            self.ad_wait_polls += 1;
+            prof_count(c"range.ad_wait_polls", 1);
+            self.hooks.notify_recovering(true);
+        } else if !fast_first_retry {
+            self.logged_retries += 1;
+            self.hooks.notify_recovering(true);
+            log_msg(&format!(
+                "{}: {} at byte {} (http {}), retry {}",
+                self.hooks.range_prefix(),
+                self.error,
+                self.pos,
+                self.last_status,
+                self.failures
+            ));
+        }
+
         if want_refresh && let Some(ref refresh_fn) = self.hooks.refresh_url {
             if startup_wait_url {
                 self.startup_url_refreshed = true;
@@ -707,6 +755,14 @@ impl RangeReader {
                 }
                 got_new_url = true;
             }
+        }
+
+        if !(refusal
+            && !got_new_url
+            && !switched_to_base
+            && self.conn.as_ref().is_some_and(MediaConn::is_h2))
+        {
+            self.conn = None;
         }
 
         let shift = self.failures.clamp(0, 5);
@@ -800,9 +856,25 @@ impl RangeReader {
                 }
                 Ok(got) => {
                     if self.failures > 0 {
+                        let elapsed_us_val = self.retry_started_at.map_or(0, elapsed_us);
+                        if self.ad_wait_polls > 0 && self.logged_retries == 0 {
+                            prof_us(c"range.ad_wait", elapsed_us_val);
+                        } else if self.logged_retries > 0 {
+                            prof_count(c"range.recovered", 1);
+                            log_msg(&format!(
+                                "{}: recovered at byte {} after {} retries ({} ms)",
+                                self.hooks.range_prefix(),
+                                self.pos,
+                                self.failures,
+                                elapsed_us_val / 1000
+                            ));
+                        }
                         self.failures = 0;
                         self.refusals = 0;
                         self.refusal_elapsed_ms = 0;
+                        self.ad_wait_polls = 0;
+                        self.logged_retries = 0;
+                        self.retry_started_at = None;
                         self.startup_url_refreshed = false;
                         self.hooks.notify_recovering(false);
                     }
@@ -837,6 +909,9 @@ impl RangeReader {
         self.failures = 0;
         self.refusals = 0;
         self.refusal_elapsed_ms = 0;
+        self.ad_wait_polls = 0;
+        self.logged_retries = 0;
+        self.retry_started_at = None;
         self.startup_url_refreshed = false;
         if offset == self.pos {
             return;
@@ -1088,7 +1163,12 @@ impl LiveReader {
             self.hooks.notify_recovering(true);
         }
         if self.last_status != 404 || self.failures > 2 {
-            log_msg(&format!("live: {}, retry {}", self.error, self.failures));
+            log_msg(&format!(
+                "{}: {}, retry {}",
+                self.hooks.live_prefix(),
+                self.error,
+                self.failures
+            ));
         }
         self.active = None;
         self.conn = None;
@@ -1134,10 +1214,15 @@ impl LiveReader {
             if self.active.is_none() && !self.open_segment() {
                 let max_fail = if self.last_status == 404 { 7 } else { 40 };
                 if !self.retry(max_fail) {
-                    if self.last_status != 404 {
+                    if self.last_status != 404
+                        && !self.cancel.is_aborted()
+                        && !self.hooks.is_aborted()
+                    {
                         log_msg(&format!(
-                            "live: stream aborted at segment {} ({})",
-                            self.seq, self.error
+                            "{}: stream aborted at segment {} ({})",
+                            self.hooks.live_prefix(),
+                            self.seq,
+                            self.error
                         ));
                     }
                     self.eof = true;
@@ -1754,8 +1839,12 @@ mod tests {
 /// state machine. Run with `cargo test --lib stream::loom_tests` when built with the `loom` crate
 /// and `RUSTFLAGS="--cfg loom"`.
 fn startup_ad_poll_wait_ms(startup_ad_wait_ms: i32, refusal_elapsed_ms: i32) -> i32 {
-    900.min(startup_ad_wait_ms - refusal_elapsed_ms - 150)
-        .max(250)
+    let rem = startup_ad_wait_ms - refusal_elapsed_ms;
+    if rem <= 1200 {
+        (rem - 100).clamp(200, 350)
+    } else {
+        500.min(rem - 150).max(250)
+    }
 }
 
 #[cfg(test)]
@@ -1763,10 +1852,11 @@ mod stream_retry_tests {
     use super::*;
 
     #[test]
-    fn startup_ad_poll_clamps_to_900ms_and_floor_250ms() {
-        assert_eq!(startup_ad_poll_wait_ms(5000, 0), 900);
-        assert_eq!(startup_ad_poll_wait_ms(5000, 4200), 650);
-        assert_eq!(startup_ad_poll_wait_ms(5000, 4700), 250);
+    fn startup_ad_poll_tapers_near_unlock_window() {
+        assert_eq!(startup_ad_poll_wait_ms(5000, 0), 500);
+        assert_eq!(startup_ad_poll_wait_ms(5000, 3500), 500);
+        assert_eq!(startup_ad_poll_wait_ms(5000, 4000), 350);
+        assert_eq!(startup_ad_poll_wait_ms(5000, 4700), 200);
     }
 
     #[test]
@@ -1789,6 +1879,46 @@ mod stream_retry_tests {
         assert!(!r.is_startup_wait_url(false, true));
         r.chunks_opened = 1;
         assert!(!r.is_startup_wait_url(true, true));
+    }
+
+    #[test]
+    fn track_prefixes_and_expected_ad_poll_suppress_spam() {
+        let h_generic = StreamHooks::default();
+        assert_eq!(h_generic.range_prefix(), "range");
+        assert_eq!(h_generic.live_prefix(), "live");
+
+        let h_vid = StreamHooks {
+            track_kind: 1,
+            refusal_budget_ms: 9500,
+            startup_no_refresh_ms: 5500,
+            startup_ad_wait_ms: 1500,
+            ..StreamHooks::default()
+        };
+        assert_eq!(h_vid.range_prefix(), "range(video)");
+        assert_eq!(h_vid.live_prefix(), "live(video)");
+
+        let h_aud = StreamHooks {
+            track_kind: 2,
+            ..StreamHooks::default()
+        };
+        assert_eq!(h_aud.range_prefix(), "range(audio)");
+        assert_eq!(h_aud.live_prefix(), "live(audio)");
+
+        // Simulate a byte-0 403 during expected startup ad holdback: must count ad_wait_polls without logged_retries.
+        let mut r = RangeReader::new(
+            "https://example.invalid/videoplayback".to_owned(),
+            Vec::new(),
+            1024,
+            0,
+            true,
+            0,
+        );
+        r.set_hooks(h_vid);
+        r.last_status = 403;
+        "http 403".clone_into(&mut r.error);
+        assert!(r.recover());
+        assert_eq!(r.ad_wait_polls, 1);
+        assert_eq!(r.logged_retries, 0);
     }
 }
 

@@ -289,6 +289,7 @@ impl Drop for ProfScope {
 #[derive(Default)]
 pub(crate) struct YtClientInner {
     pub capture_response: bool,
+    pub quiet: bool,
     pub last_response: String,
     pub refusal: Refusal,
     pub skipped_clients: Vec<String>,
@@ -351,6 +352,23 @@ impl YtClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.capture_response = v;
+    }
+
+    pub fn set_quiet(&self, v: bool) {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.quiet = v;
+    }
+
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.quiet
     }
 
     #[must_use]

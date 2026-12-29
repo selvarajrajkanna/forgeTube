@@ -34,8 +34,9 @@ namespace ForgeTube.Ui
         private string loadedThumbUrl;
         private string loadedChannelAvatarUrl;
 
-        private const int PreloadDwellMs = 3000;
+        private const int PreloadDwellMs = 1100;
         private const int MarqueeDwellMs = 450;
+        private const long PreloadNavWindowMs = 10000;
         private const long PreloadClientTtlMs = 45000;
         private const int MaxRecentPreloads = 8;
         private static Tizen.NUI.Timer preloadTimer;
@@ -139,7 +140,7 @@ namespace ForgeTube.Ui
                 return;
             }
             long nowMs = Environment.TickCount64;
-            if (lastNavAtMs <= 0 || nowMs - lastNavAtMs > 1500 || IsRecentlyPreloaded(card.Item.Id, nowMs))
+            if (lastNavAtMs <= 0 || nowMs - lastNavAtMs > PreloadNavWindowMs || IsRecentlyPreloaded(card.Item.Id, nowMs))
             {
                 CancelPendingPreload();
                 return;

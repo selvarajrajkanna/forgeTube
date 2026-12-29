@@ -503,10 +503,12 @@ void omega_yt_preload(const char* video_id) {
     bool ok = false;
     {
         omega::yt::Client client;
+        client.set_quiet(true);
         for (const auto& name : recent_refused_clients()) client.skip_client(name);
         omega::yt::VideoInfo info;
         std::string error;
         ok = client.player(vid, info, error) && !info.formats.empty();
+        if (ok) OMEGA_PROF_COUNT("play.preload_ok", 1);
         {
             std::lock_guard<std::mutex> lock(st.mutex);
             if (st.in_flight == vid) st.in_flight.clear();
@@ -633,6 +635,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
         }
         if (is_cancelled()) return return_cancelled();
         if (!recovered) {
+            OMEGA_PROF_COUNT("play.failed", 1);
             OLOG("youtube %s: %s", video_id ? video_id : "-", error.c_str());
             const omega::yt::Client::Refusal& r = client.refusal();
             set_play_error(refusal_kind(r.status), r.status, r.reason, error);
@@ -648,6 +651,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             omega::yt::rank_videos(info, std::min(max_height > 0 ? max_height : 1080, kPanelMaxHeight), prefs);
         std::vector<const omega::yt::Format*> audios = omega::yt::rank_audios(info, audio_track ? audio_track : "");
         if (videos.empty() || audios.empty()) {
+            OMEGA_PROF_COUNT("play.failed", 1);
             OLOG("youtube %s: no playable video (%s) / audio format", video_id, codecs ? codecs : "-");
             set_play_error("formats", "", "", videos.empty() ? "no video format for " + std::string(codecs ? codecs : "-")
                                                               : "no audio format");
@@ -765,6 +769,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             refused.push_back(video->video_codec());
         }
         if (!stream_refused) {
+            OMEGA_PROF_COUNT("play.failed", 1);
             set_play_error("player", "", "", last_start_error);
             return nullptr;
         }
@@ -802,6 +807,7 @@ omega_player* omega_player_create_youtube(void* window, int width, int height, c
             std::string detail = "Streams refused (403/410) for: " + refused_list;
             if (!error.empty()) detail += " | Fallback: " + error;
             // Shown like a bot check: same cause (flagged IP), same advice.
+            OMEGA_PROF_COUNT("play.failed", 1);
             set_play_error("login", "STREAM_REFUSED", "", detail);
             return nullptr;
         }

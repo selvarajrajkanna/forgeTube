@@ -17,10 +17,10 @@
 
 namespace omega::prof {
 
-// Compact lock-free profiler with 32 log2 microsecond histogram buckets per metric.
+// Compact lock-free profiler with 48 half-step (sub-octave) microsecond histogram buckets per metric.
 // Hot-path recording takes ~25 ns with zero heap allocations and zero mutexes.
 struct alignas(64) Slot {
-    static constexpr int kBuckets = 32;
+    static constexpr int kBuckets = 48;
 
     const char* name = nullptr;
     std::atomic<uint64_t> count{0};
@@ -31,20 +31,21 @@ struct alignas(64) Slot {
 
     static int bucket_for(uint64_t us) {
         if (us < 50) return 0;
-        uint64_t v = us / 50;
-        int b = 1;
-        while (v > 1 && b < kBuckets - 1) {
-            v >>= 1;
-            ++b;
-        }
-        return b;
+        const uint64_t u = us / 25;
+        int k = 0;
+        for (uint64_t tmp = u; tmp > 1; tmp >>= 1) ++k;
+        const int half = static_cast<int>((u >> (k - 1)) & 1ULL);
+        const int b = 2 * (k - 1) + 1 + half;
+        return b < kBuckets ? b : (kBuckets - 1);
     }
 
     static double bucket_mid_ms(int b) {
         if (b <= 0) return 0.025;
-        if (b >= kBuckets - 1) return (50.0 * static_cast<double>(1ULL << (kBuckets - 2))) / 1000.0;
-        double lo = 50.0 * static_cast<double>(1ULL << (b - 1));
-        return (lo * 1.5) / 1000.0;
+        if (b >= kBuckets - 1) return (25.0 * static_cast<double>(1ULL << (kBuckets / 2))) / 1000.0;
+        const int k = (b + 1) / 2;
+        const int half = (b - 1) & 1;
+        const double base_us = 25.0 * static_cast<double>(1ULL << k);
+        return (base_us * (half ? 1.75 : 1.25)) / 1000.0;
     }
 
     void record_us(uint64_t us) {

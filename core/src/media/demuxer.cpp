@@ -1,6 +1,7 @@
 #include "media/demuxer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 
 #include "omega_rust.h"
@@ -115,11 +116,6 @@ OmegaRustTrackInfo to_ffi_track(const TrackInfo& t) {
     return out;
 }
 
-size_t read_trampoline(void* ctx, uint8_t* dst, size_t n) {
-    auto* fn = static_cast<Demuxer::ReadFn*>(ctx);
-    return (fn && *fn) ? (*fn)(dst, n) : 0;
-}
-
 void track_sink(void* ctx, const OmegaRustTrackInfo* t) {
     if (ctx && t) *static_cast<TrackInfo*>(ctx) = from_ffi_track(*t);
 }
@@ -195,7 +191,7 @@ void sink_rollback(void* ctx) {
 class RustDemuxerWrapper final : public Demuxer {
 public:
     explicit RustDemuxerWrapper(ReadFn read) : read_(std::move(read)) {
-        raw_ = omega_rust_demuxer_open(&read_, &read_trampoline);
+        raw_ = omega_rust_demuxer_open(this, &RustDemuxerWrapper::read_trampoline);
         sync_track();
     }
 
@@ -203,7 +199,7 @@ public:
         track_ = track;
         OmegaRustTrackInfo ffi_track = to_ffi_track(track);
         OmegaRustSegment ffi_seg{segment.offset, segment.start_ms, segment.start_dts};
-        raw_ = omega_rust_demuxer_resume(&read_, &read_trampoline, &ffi_track, &ffi_seg);
+        raw_ = omega_rust_demuxer_resume(this, &RustDemuxerWrapper::read_trampoline, &ffi_track, &ffi_seg);
     }
 
     ~RustDemuxerWrapper() override {
@@ -212,6 +208,7 @@ public:
     }
 
     bool read_header() override {
+        io_wait_us_ = 0;
         bool ok = omega_rust_demuxer_read_header(raw_);
         sync_track();
         segments_.clear();
@@ -221,6 +218,7 @@ public:
     }
 
     bool read_fragment(std::deque<Sample>& out) override {
+        io_wait_us_ = 0;
         FragmentSinkCtx ctx{&out, out.size(), pool_.get(), &batch_cb_, Sample{}};
         OmegaRustSampleSink sink{&ctx, &sink_has_batch_cb, &sink_alloc_sample, &sink_commit_sample,
                                  &sink_set_duration, &sink_flush_batch, &sink_rollback};
@@ -229,11 +227,25 @@ public:
         return ok;
     }
 
+    int64_t last_io_wait_us() const override { return io_wait_us_; }
+
 private:
+    static size_t read_trampoline(void* ctx, uint8_t* dst, size_t n) {
+        auto* self = static_cast<RustDemuxerWrapper*>(ctx);
+        if (!self || !self->read_) return 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t got = self->read_(dst, n);
+        self->io_wait_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+        return got;
+    }
+
     void sync_track() { omega_rust_demuxer_track(raw_, &track_sink, &track_); }
     void sync_error() { omega_rust_demuxer_error(raw_, &str_sink, &error_); }
 
     ReadFn read_;
+    int64_t io_wait_us_ = 0;
     OmegaRustDemuxer* raw_ = nullptr;
 };
 

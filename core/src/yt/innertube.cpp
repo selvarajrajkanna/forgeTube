@@ -431,6 +431,8 @@ std::string Client::last_response() const {
 
 void Client::set_capture_response(bool v) { omega_rust_yt_client_set_capture(raw_, v); }
 
+void Client::set_quiet(bool v) { omega_rust_yt_client_set_quiet(raw_, v); }
+
 Client& shared_client() {
     static omega::NoDestroy<Client> client;
     return *client;

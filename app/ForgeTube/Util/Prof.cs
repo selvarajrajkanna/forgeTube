@@ -10,11 +10,11 @@ using Tizen.NUI;
 namespace ForgeTube.Util
 {
     // Silent, zero-log-pollution in-memory profiler for ForgeTube's managed UI, GC, VSync, and screen lifecycles.
-    // Collects lock-free/low-overhead 32-bucket log2 microsecond histograms and dumps one compact table into
+    // Collects lock-free/low-overhead 48-bucket half-step microsecond histograms and dumps one compact table into
     // BugReport.FullText() ("Attach the full log") without ever writing debug chatter into omega.log.
     public static class Prof
     {
-        private const int Buckets = 32;
+        private const int Buckets = 48;
         private const int MaxVsyncSamples = 200;
         private const int VsyncDurationMs = 1200;
         private const int VsyncTimeoutMs = 2000;
@@ -120,21 +120,22 @@ namespace ForgeTube.Util
         private static int BucketFor(long us)
         {
             if (us < 50) return 0;
-            long v = us / 50;
-            int b = 1;
-            while (v > 1 && b < Buckets - 1)
-            {
-                v >>= 1;
-                b++;
-            }
-            return b;
+            long u = us / 25;
+            int k = 0;
+            for (long tmp = u; tmp > 1; tmp >>= 1) k++;
+            int half = (int)((u >> (k - 1)) & 1L);
+            int b = 2 * (k - 1) + 1 + half;
+            return b < Buckets ? b : (Buckets - 1);
         }
 
         private static double BucketMidMs(int b)
         {
             if (b <= 0) return 0.025;
-            if (b >= Buckets - 1) return (50.0 * (1L << (Buckets - 2))) / 1000.0;
-            return (50.0 * (1L << (b - 1)) * 1.5) / 1000.0;
+            if (b >= Buckets - 1) return (25.0 * (1L << (Buckets / 2))) / 1000.0;
+            int k = (b + 1) / 2;
+            int half = (b - 1) & 1;
+            double baseUs = 25.0 * (1L << k);
+            return (baseUs * (half != 0 ? 1.75 : 1.25)) / 1000.0;
         }
 
         public static long Now() => Stopwatch.GetTimestamp();

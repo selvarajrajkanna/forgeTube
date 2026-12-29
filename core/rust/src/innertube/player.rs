@@ -705,8 +705,10 @@ fn parse_adaptive_formats(
     None
 }
 
-fn append_client_error(errors: &mut String, video_id: &str, cid: &str, err: &str) {
-    log_msg(&format!("yt: {video_id} via {cid}: {err}"));
+fn append_client_error(errors: &mut String, video_id: &str, cid: &str, err: &str, quiet: bool) {
+    if !quiet {
+        log_msg(&format!("yt: {video_id} via {cid}: {err}"));
+    }
     if !errors.is_empty() {
         errors.push_str("; ");
     }
@@ -775,6 +777,7 @@ impl YtClient {
             MAX_BODY_BYTES,
             cancel,
         );
+        let minted_at = Instant::now();
         if !res_ok(&res) {
             let err = if res.error.is_empty() {
                 format!("player: http {}", res.status)
@@ -851,6 +854,10 @@ impl YtClient {
             }
         }
         let empty_err = parse_adaptive_formats(&root, c, decipher_ops, &mut out);
+        if out.ad_wait_ms > 0 {
+            let parse_ms = i32::try_from(minted_at.elapsed().as_millis()).unwrap_or(0);
+            out.ad_wait_ms = (out.ad_wait_ms - parse_ms).max(250);
+        }
         Ok((out, empty_err))
     }
 
@@ -917,7 +924,9 @@ impl YtClient {
                         // auth=="never" clients were already skipped by googlevideo refusal TTL.
                         mark_unauth_bot_cooldown();
                     }
-                    log_msg(&format!("yt: {video_id} resolved as the signed-in account"));
+                    if !self.is_quiet() {
+                        log_msg(&format!("yt: {video_id} resolved as the signed-in account"));
+                    }
                     return Ok(info);
                 }
                 Ok((_, empty_err)) => {
@@ -953,6 +962,7 @@ impl YtClient {
             return Err(visitor_err);
         }
 
+        let quiet = self.is_quiet();
         let clients = remote_config::player_clients(!only_client.is_empty());
         let skipped = self.skipped_clients();
         let signed_in = auth::signed_in();
@@ -1005,7 +1015,7 @@ impl YtClient {
                     } else if saw_bot_login_on_unauth && info.used_auth {
                         mark_unauth_bot_cooldown();
                     }
-                    if i > 0 {
+                    if i > 0 && !quiet {
                         log_msg(&format!("yt: {video_id} resolved via {cid}"));
                     }
                     return Ok(info);
@@ -1018,7 +1028,7 @@ impl YtClient {
                     if refusal.status == "LOGIN_REQUIRED" || refusal.status.starts_with("AGE_") {
                         prior_auth_needed = true;
                     }
-                    append_client_error(&mut errors, video_id, cid, &err);
+                    append_client_error(&mut errors, video_id, cid, &err, quiet);
                 }
             }
         }
@@ -1061,6 +1071,7 @@ impl YtClient {
         cancel: Option<&CancelHandle>,
         errors: &mut String,
     ) -> Option<Result<VideoInfo, String>> {
+        let quiet = self.is_quiet();
         clear_unauth_bot_cooldown();
         for c in clients {
             if cancel.is_some_and(CancelHandle::is_aborted) {
@@ -1077,11 +1088,13 @@ impl YtClient {
                 Ok(mut info) => {
                     info.client.clone_from(&c.client_name);
                     cid.clone_into(&mut info.client_id);
-                    log_msg(&format!("yt: {video_id} resolved via {cid}"));
+                    if !quiet {
+                        log_msg(&format!("yt: {video_id} resolved via {cid}"));
+                    }
                     return Some(Ok(info));
                 }
                 Err(err) => {
-                    append_client_error(errors, video_id, cid, &err);
+                    append_client_error(errors, video_id, cid, &err, quiet);
                 }
             }
         }

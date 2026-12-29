@@ -2269,10 +2269,14 @@ namespace ForgeTube.Ui
                     lastSave = now;
                     LocalStore.SavePosition(item.Id, stats.PositionMs, stats.DurationMs, flush: false);
                 }
-                if (stats.State == 3 && !live && !Loop && InList && playlistRow?.FirstItem != null &&
-                    stats.DurationMs > 0 && stats.DurationMs - stats.PositionMs <= 1500)
+                if (stats.State == 3 && !live && !Loop &&
+                    stats.DurationMs > 0 && stats.DurationMs - stats.PositionMs <= 6000)
                 {
-                    PreloadNext(playlistRow.FirstItem);
+                    VideoItem upcoming = InList ? playlistRow?.FirstItem : (autoplay ? suggestions?.FirstItem : null);
+                    if (upcoming != null)
+                    {
+                        PreloadNext(upcoming);
+                    }
                 }
                 if ((now - lastBtCheck).TotalSeconds >= 10)
                 {
@@ -4272,6 +4276,7 @@ namespace ForgeTube.Ui
             upNextPlay.SetFocused(true);
             upNextAt = DateTime.Now.AddSeconds(UpNextSeconds);
             upNextCountdown.Text = T("Playing in {0} s", UpNextSeconds);
+            PreloadNext(next);
             HideChrome();
             panel?.Hide();
             upNext.Show();

@@ -124,6 +124,7 @@ typedef struct OmegaRustStreamHooks {
     int32_t refusal_budget_ms;
     int32_t startup_no_refresh_ms;
     int32_t startup_ad_wait_ms;
+    int32_t track_kind;
 } OmegaRustStreamHooks;
 
 // Process-wide initialization & utilities.
@@ -484,6 +485,7 @@ void omega_rust_yt_client_free(OmegaRustYtClient* client);
 void omega_rust_yt_client_skip(const OmegaRustYtClient* client, const char* name, size_t name_len);
 void omega_rust_yt_client_clear_skipped(const OmegaRustYtClient* client);
 void omega_rust_yt_client_set_capture(const OmegaRustYtClient* client, bool v);
+void omega_rust_yt_client_set_quiet(const OmegaRustYtClient* client, bool v);
 void omega_rust_yt_client_last_response(const OmegaRustYtClient* client, OmegaRustStrSinkFn sink, void* ctx);
 void omega_rust_yt_client_refusal(const OmegaRustYtClient* client, OmegaRustStrSinkFn status_sink,
                                   void* status_ctx, OmegaRustStrSinkFn reason_sink, void* reason_ctx);

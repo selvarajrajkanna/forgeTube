@@ -44,6 +44,7 @@ pub struct FfiStreamHooks {
     pub refusal_budget_ms: i32,
     pub startup_no_refresh_ms: i32,
     pub startup_ad_wait_ms: i32,
+    pub track_kind: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +152,7 @@ fn hooks_from_ffi(raw: &FfiStreamHooks) -> StreamHooks {
         refusal_budget_ms: raw.refusal_budget_ms,
         startup_no_refresh_ms: raw.startup_no_refresh_ms,
         startup_ad_wait_ms: raw.startup_ad_wait_ms,
+        track_kind: raw.track_kind,
     }
 }
 
