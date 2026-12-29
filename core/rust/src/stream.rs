@@ -757,10 +757,10 @@ impl RangeReader {
             }
         }
 
-        if !(refusal
-            && !got_new_url
-            && !switched_to_base
-            && self.conn.as_ref().is_some_and(MediaConn::is_h2))
+        if !refusal
+            || got_new_url
+            || switched_to_base
+            || !self.conn.as_ref().is_some_and(MediaConn::is_h2)
         {
             self.conn = None;
         }
