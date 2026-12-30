@@ -37,6 +37,7 @@ TrackInfo from_ffi_track(const OmegaRustTrackInfo& t) {
     out.codec = codec_from_i32(t.codec);
     out.track_number = t.track_number;
     out.timescale = t.timescale;
+    out.timecode_scale = t.timecode_scale;
     out.media_time = t.media_time;
     if (t.codec_data && t.codec_data_len > 0) {
         out.codec_data.assign(t.codec_data, t.codec_data + t.codec_data_len);
@@ -80,6 +81,7 @@ OmegaRustTrackInfo to_ffi_track(const TrackInfo& t) {
     out.codec = codec_to_i32(t.codec);
     out.track_number = t.track_number;
     out.timescale = t.timescale;
+    out.timecode_scale = t.timecode_scale;
     out.media_time = t.media_time;
     out.codec_data = t.codec_data.empty() ? nullptr : t.codec_data.data();
     out.codec_data_len = t.codec_data.size();

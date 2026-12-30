@@ -155,7 +155,9 @@ impl WebmReader {
 
     #[must_use]
     pub fn resume(src: BufferedSource, track: TrackInfo) -> Self {
-        let scale = if track.timescale > 0 {
+        let scale = if track.timecode_scale > 0 {
+            track.timecode_scale
+        } else if track.timescale > 0 {
             1_000_000_000u64 / u64::from(track.timescale)
         } else {
             1_000_000
@@ -295,6 +297,7 @@ impl WebmReader {
             "bad TimecodeScale".clone_into(&mut self.error);
             return false;
         }
+        self.track.timecode_scale = self.timecode_scale;
         #[allow(clippy::cast_possible_truncation)]
         {
             self.track.timescale = (1_000_000_000u64 / self.timecode_scale).max(1) as u32;
@@ -949,6 +952,55 @@ mod tests {
         assert!(!d.read_fragment(&mut sink));
         assert_eq!(d.error(), "laced blocks are not supported");
         assert_eq!(sink.samples.len(), 0);
+    }
+
+    #[test]
+    fn webm_resume_preserves_non_divisor_timecode_scale() {
+        let ebml = elem(ID_EBML, &[0x42, 0x86, 0x81, 0x01]);
+        // 333,333 ns per tick does not divide 1_000_000_000 evenly; 3000 ticks == 999.999 ms -> 999 ms.
+        // Round-tripping through integer `1e9 / timescale` would truncate 333,333 -> 333,222.
+        let scale_ns = 2_000_000_000u64; // 2 s per tick (> 1 s, where 1e9 / scale == 0 -> clamped to 1)
+        let info = elem(ID_INFO, &elem(ID_TIMECODE_SCALE, &scale_ns.to_be_bytes()));
+        let mut te = elem(ID_TRACK_NUMBER, &[1]);
+        te.extend_from_slice(&elem(ID_TRACK_TYPE, &[2]));
+        te.extend_from_slice(&elem(ID_CODEC_ID, b"A_OPUS"));
+        let tracks = elem(ID_TRACKS, &elem(ID_TRACK_ENTRY, &te));
+
+        let mut sb = vec![0x81, 0x00, 0x03, 0x80]; // track 1, rel +3 ticks (= +6000 ms)
+        sb.extend_from_slice(b"OPUS");
+        let mut cluster_p = elem(ID_TIMECODE, &5u16.to_be_bytes()); // 5 ticks (= 10_000 ms)
+        cluster_p.extend_from_slice(&elem(ID_SIMPLE_BLOCK, &sb));
+        let cluster = elem(ID_CLUSTER, &cluster_p);
+
+        let mut seg_body = info;
+        seg_body.extend_from_slice(&tracks);
+        let cluster_rel = seg_body.len();
+        seg_body.extend_from_slice(&cluster);
+
+        let mut file = ebml;
+        let seg_elem = elem(ID_SEGMENT, &seg_body);
+        let cluster_file_offset =
+            (file.len() + (seg_elem.len() - seg_body.len()) + cluster_rel) as u64;
+        file.extend_from_slice(&seg_elem);
+
+        let mut initial = RustDemuxer::open_sniffed(Box::new(SliceSource::new(file.clone())));
+        assert!(initial.read_header(), "err={}", initial.error());
+        let track = initial.track().clone();
+        assert_eq!(track.timecode_scale, scale_ns);
+
+        let seg = crate::media::Segment {
+            offset: cluster_file_offset,
+            start_ms: 10_000,
+            start_dts: 0,
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let cluster_slice = file[cluster_file_offset as usize..].to_vec();
+        let mut resumed =
+            RustDemuxer::resume(Box::new(SliceSource::new(cluster_slice)), track, seg);
+        let mut sink = VecSink::default();
+        assert!(resumed.read_fragment(&mut sink), "err={}", resumed.error());
+        assert_eq!(sink.samples.len(), 1);
+        assert_eq!(sink.samples[0].pts_ms, 16_000);
     }
 
     #[test]

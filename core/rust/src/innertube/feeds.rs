@@ -757,7 +757,7 @@ impl YtClient {
         cancel: Option<&CancelHandle>,
     ) -> Result<Option<Feed>, String> {
         let tv: Arc<FetchResponse> = if continuation.is_empty() {
-            let key = format!("tv:{video_id}:{access_token}");
+            let key = super::watch_next_tv_key(video_id, access_token);
             fetch_watch_next_cached(&key, cancel, || async {
                 post_as_account_async("next", &[("videoId", video_id)], access_token, None).await
             })

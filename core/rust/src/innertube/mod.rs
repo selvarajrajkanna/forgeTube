@@ -653,6 +653,14 @@ impl Drop for WatchNextInFlightGuard<'_> {
     }
 }
 
+pub(crate) fn watch_next_tv_key(video_id: &str, access_token: &str) -> String {
+    let digest = crate::tls::sha256(access_token.as_bytes());
+    let tag = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    format!("tv:{video_id}:{tag:016x}")
+}
+
 pub(crate) fn invalidate_watch_next_tv() {
     let mut entries = watch_next_cache()
         .mu
@@ -1496,6 +1504,17 @@ mod tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"retry-ok");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn watch_next_tv_key_hashes_bearer_token_and_preserves_tv_prefix() {
+        let raw_tok = "ya29.a0AfH6SM_super_secret_bearer_token";
+        let k1 = watch_next_tv_key("dQw4w9WgXcQ", raw_tok);
+        let k2 = watch_next_tv_key("dQw4w9WgXcQ", "ya29.other_account_token");
+        assert!(k1.starts_with("tv:dQw4w9WgXcQ:"));
+        assert!(!k1.contains(raw_tok));
+        assert!(!k1.contains("ya29"));
+        assert_ne!(k1, k2);
     }
 
     #[tokio::test]

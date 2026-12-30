@@ -235,9 +235,10 @@ void RangeReader::set_base_url(const std::string& base_url) {
 int64_t LiveReader::head_sequence(const std::string& url, const Headers& headers, std::string& error) {
     ensure_rust_net_init();
     auto packed = pack_headers(headers);
+    const OmegaRustCancel* cancel = CancelScope::current() ? CancelScope::current()->raw() : nullptr;
     char err_buf[256]{};
     int64_t seq = omega_rust_live_head_sequence(url.data(), url.size(), packed.empty() ? nullptr : packed.data(),
-                                                packed.size(), err_buf, sizeof(err_buf));
+                                                packed.size(), cancel, err_buf, sizeof(err_buf));
     if (seq < 0) error = err_buf;
     return seq;
 }

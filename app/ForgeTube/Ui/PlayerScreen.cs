@@ -297,7 +297,7 @@ namespace ForgeTube.Ui
         private View sbBox;
         private ImageView sbImage;
         private TextLabel sbTime;
-        private readonly RelativeVector4 sbCell = new RelativeVector4(0f, 0f, 1f, 1f);
+        private float sbCellW = 1f, sbCellH = 1f;
         private ImageView[] sbPrefetch;
         private readonly int[] sbPrefetchSheet = { -1, -1 };
         private StoryboardSpec storyboard;
@@ -935,17 +935,15 @@ namespace ForgeTube.Ui
                 sbLastRow = -1;
                 // Keep the sheet unscaled so PixelArea UV crops align pixel-for-pixel.
                 UiShaders.LoadSpriteSheet(sbImage, storyboard.SheetUrl(sheet), SbW * storyboard.Cols, SbH * sheetRows);
-                sbCell.Z = 1f / storyboard.Cols;
-                sbCell.W = 1f / sheetRows;
+                sbCellW = 1f / storyboard.Cols;
+                sbCellH = 1f / sheetRows;
                 PrefetchStoryboardSheets(sheet);
             }
             if (col != sbLastCol || row != sbLastRow)
             {
                 sbLastCol = col;
                 sbLastRow = row;
-                sbCell.X = (float)col / storyboard.Cols;
-                sbCell.Y = (float)row / sheetRows;
-                sbImage.PixelArea = sbCell;
+                sbImage.PixelArea = new RelativeVector4((float)col / storyboard.Cols, (float)row / sheetRows, sbCellW, sbCellH);
             }
             string timeText = Format(targetMs);
             if (sbLastTime != timeText)

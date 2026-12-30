@@ -29,6 +29,7 @@ pub struct FfiTrackInfo {
     pub codec: i32,
     pub track_number: u64,
     pub timescale: u32,
+    pub timecode_scale: u64,
     pub media_time: i64,
     pub codec_data: *const u8,
     pub codec_data_len: usize,
@@ -150,6 +151,7 @@ fn to_ffi_track(t: &TrackInfo) -> FfiTrackInfo {
         codec: t.codec as i32,
         track_number: t.track_number,
         timescale: t.timescale,
+        timecode_scale: t.timecode_scale,
         media_time: t.media_time,
         codec_data: if t.codec_data.is_empty() {
             core::ptr::null()
@@ -200,6 +202,7 @@ unsafe fn from_ffi_track(t: &FfiTrackInfo) -> TrackInfo {
         codec: Codec::from_i32(t.codec),
         track_number: t.track_number,
         timescale: t.timescale,
+        timecode_scale: t.timecode_scale,
         media_time: t.media_time,
         codec_data,
         width: t.width,

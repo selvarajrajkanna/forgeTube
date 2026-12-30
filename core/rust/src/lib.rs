@@ -692,13 +692,14 @@ pub unsafe extern "C" fn omega_rust_range_free(reader: *mut RangeReader) {
 // -----------------------------------------------------------------------------
 
 /// # Safety
-/// `url`, `headers`, and `err_buf` (if non-null) must be valid for their lengths.
+/// `url`, `headers`, `cancel` (if non-null), and `err_buf` (if non-null) must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn omega_rust_live_head_sequence(
     url: *const c_char,
     url_len: usize,
     headers: *const FfiHeader,
     header_count: usize,
+    cancel: *const CancelHandle,
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> i64 {
@@ -706,7 +707,13 @@ pub unsafe extern "C" fn omega_rust_live_head_sequence(
     let u = unsafe { str_from_raw(url, url_len) };
     // SAFETY: Guaranteed by caller contract.
     let hdrs = unsafe { headers_from_raw(headers, header_count) };
-    match LiveReader::head_sequence(&u, &hdrs) {
+    let cancel_ref = if cancel.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `cancel` is live for this call.
+        Some(unsafe { &*cancel })
+    };
+    match LiveReader::head_sequence(&u, &hdrs, cancel_ref) {
         Ok(seq) => seq,
         Err(e) => {
             if !err_buf.is_null() && err_cap > 0 {

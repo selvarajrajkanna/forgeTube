@@ -27,6 +27,7 @@ struct TrackInfo {
     Codec codec = Codec::Unknown;
     uint64_t track_number = 0;  // WebM: blocks of other tracks are ignored
     uint32_t timescale = 0;  // ticks per second (WebM: 1e9 / TimecodeScale)
+    uint64_t timecode_scale = 0;  // WebM: exact nanoseconds per tick (TimecodeScale)
     int64_t media_time = 0;  // edit list shift, in track timescale
     std::vector<uint8_t> codec_data;  // avcC / av1C / vpcC payload, AudioSpecificConfig, or WebM CodecPrivate
     uint32_t width = 0, height = 0;

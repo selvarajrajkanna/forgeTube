@@ -987,19 +987,26 @@ pub struct LiveReader {
 }
 
 impl LiveReader {
-    pub fn head_sequence(url: &str, headers: &[(String, String)]) -> Result<i64, String> {
+    pub fn head_sequence(
+        url: &str,
+        headers: &[(String, String)],
+        cancel: Option<&CancelHandle>,
+    ) -> Result<i64, String> {
         let mut cur_url = url.to_owned();
         let mut req_headers = headers.to_vec();
         req_headers.push(("Range".to_owned(), "bytes=0-0".to_owned()));
         let mut tmp_conn = None;
         for redirects in 0..=5 {
+            if cancel.is_some_and(CancelHandle::is_aborted) {
+                return Err("cancelled".to_owned());
+            }
             let parsed = ParsedUrl::parse(&cur_url)?;
             let resp = runtime().block_on(MediaConn::send_get(
                 &mut tmp_conn,
                 &parsed,
                 &req_headers,
                 true,
-                None,
+                cancel,
             ))?;
             let status = resp.status;
             if is_redirect(status) {
@@ -1919,6 +1926,39 @@ mod stream_retry_tests {
         assert!(r.recover());
         assert_eq!(r.ad_wait_polls, 1);
         assert_eq!(r.logged_retries, 0);
+    }
+
+    #[test]
+    fn live_head_sequence_aborts_promptly_on_cancel() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let srv = std::thread::spawn(move || {
+            if let Ok((_sock, _peer)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+
+        let cancel = CancelHandle::new();
+        let cancel_bg = cancel.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.abort();
+        });
+
+        let t0 = Instant::now();
+        let url = format!("http://{addr}/live");
+        let res = LiveReader::head_sequence(&url, &[], Some(&cancel));
+        killer.join().expect("killer");
+        srv.join().expect("srv");
+
+        assert!(res.is_err());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "head_sequence took {:?} despite cancellation",
+            t0.elapsed()
+        );
     }
 }
 

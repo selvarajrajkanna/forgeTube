@@ -302,6 +302,149 @@ fn post_form(
     Ok((res.status, res.body))
 }
 
+const fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_valid_oauth_client_id(id: &str) -> bool {
+    const SUFFIX: &str = ".apps.googleusercontent.com";
+    id.len() > SUFFIX.len()
+        && id.len() <= 256
+        && id.ends_with(SUFFIX)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_oauth_secret(secret: &str) -> bool {
+    (8..=256).contains(&secret.len())
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'\\'))
+}
+
+fn parse_js_string_prop(slice: &[u8]) -> Option<(&str, usize)> {
+    let mut i = 0;
+    if i < slice.len() && (slice[i] == b'"' || slice[i] == b'\'') {
+        i += 1;
+    }
+    while i < slice.len() && matches!(slice[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= slice.len() || slice[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < slice.len() && matches!(slice[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= slice.len() || (slice[i] != b'"' && slice[i] != b'\'') {
+        return None;
+    }
+    let quote = slice[i];
+    let val_start = i + 1;
+    let val_len = slice[val_start..].iter().position(|&b| b == quote)?;
+    let val = std::str::from_utf8(&slice[val_start..val_start + val_len]).ok()?;
+    Some((val, val_start + val_len + 1))
+}
+
+fn find_js_string_field<'a>(window: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    let mut pos = 0;
+    while pos + key.len() < window.len() {
+        let rel = window[pos..].windows(key.len()).position(|w| w == key)?;
+        let at = pos + rel;
+        let after = at + key.len();
+        pos = after;
+        if at > 0 && is_js_ident_byte(window[at - 1]) {
+            continue;
+        }
+        if let Some((val, _)) = parse_js_string_prop(&window[after..]) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_oauth_identity(bundle: &[u8]) -> Result<(String, String), String> {
+    const ID_KEY: &[u8] = b"clientId";
+    const SECRET_KEY: &[u8] = b"clientSecret";
+    let mut pos = 0;
+    while pos + ID_KEY.len() < bundle.len() {
+        let Some(rel) = bundle[pos..]
+            .windows(ID_KEY.len())
+            .position(|w| w == ID_KEY)
+        else {
+            break;
+        };
+        let at = pos + rel;
+        let after_key = at + ID_KEY.len();
+        pos = after_key;
+        if at > 0 && is_js_ident_byte(bundle[at - 1]) {
+            continue;
+        }
+        let Some((id, consumed)) = parse_js_string_prop(&bundle[after_key..]) else {
+            continue;
+        };
+        let id_end = after_key + consumed;
+        pos = id_end;
+        if !is_valid_oauth_client_id(id) {
+            continue;
+        }
+
+        // Bound search to the enclosing JS object literal so unrelated literals can never pair.
+        let back_limit = at.saturating_sub(384);
+        let mut obj_start = back_limit;
+        let mut back_depth = 0i32;
+        let mut idx = at;
+        while idx > back_limit {
+            idx -= 1;
+            match bundle[idx] {
+                b'}' => back_depth += 1,
+                b'{' => {
+                    if back_depth == 0 {
+                        obj_start = idx;
+                        break;
+                    }
+                    back_depth -= 1;
+                }
+                b';' if back_depth == 0 => {
+                    obj_start = idx + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let fwd_limit = (id_end + 512).min(bundle.len());
+        let mut obj_end = fwd_limit;
+        let mut fwd_depth = 0i32;
+        for (off, &b) in bundle[id_end..fwd_limit].iter().enumerate() {
+            match b {
+                b'{' => fwd_depth += 1,
+                b'}' => {
+                    if fwd_depth == 0 {
+                        obj_end = id_end + off + 1;
+                        break;
+                    }
+                    fwd_depth -= 1;
+                }
+                b';' if fwd_depth == 0 => {
+                    obj_end = id_end + off;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(secret) = find_js_string_field(&bundle[obj_start..obj_end], SECRET_KEY)
+            && is_valid_oauth_secret(secret)
+        {
+            return Ok((id.to_owned(), secret.to_owned()));
+        }
+    }
+    Err("valid OAuth clientId/clientSecret not found".to_owned())
+}
+
 fn scrape_identity() -> Result<(String, String), String> {
     let headers = [("User-Agent".to_owned(), tv_user_agent())];
     let page = fetch_blocking("GET", TV_PAGE, &headers, &[], 16 * 1024 * 1024, None);
@@ -338,28 +481,7 @@ fn scrape_identity() -> Result<(String, String), String> {
     if !bundle.error.is_empty() || !(200..300).contains(&bundle.status) {
         return Err(format!("base-js: http {}", bundle.status));
     }
-    let bstr = String::from_utf8_lossy(&bundle.body);
-    let marker = "clientId:\"";
-    let c = bstr
-        .find(marker)
-        .ok_or_else(|| "clientId not found".to_owned())?;
-    let id_start = c + marker.len();
-    let id_len = bstr[id_start..]
-        .find('"')
-        .filter(|&n| n > 0)
-        .ok_or_else(|| "client secret not found".to_owned())?;
-    let id_end = id_start + id_len;
-    let key_rel = bstr[id_end..]
-        .find(":\"")
-        .ok_or_else(|| "client secret not found".to_owned())?;
-    let secret_start = id_end + key_rel + 2;
-    let secret_len = bstr[secret_start..]
-        .find('"')
-        .filter(|&n| n > 0)
-        .ok_or_else(|| "client secret malformed".to_owned())?;
-    let id = bstr[id_start..id_end].to_owned();
-    let secret = bstr[secret_start..secret_start + secret_len].to_owned();
-    Ok((id, secret))
+    extract_oauth_identity(&bundle.body)
 }
 
 impl AuthInner {
@@ -458,6 +580,7 @@ pub fn init(store_path: &str) {
         g.access_expires_at = None;
         g.load_store();
     }
+    crate::innertube::invalidate_watch_next_tv();
 }
 
 fn ensure_identity(cancel: Option<&CancelHandle>) -> Option<(String, String)> {
@@ -516,8 +639,31 @@ pub fn begin(cancel: Option<&CancelHandle>) -> Result<DeviceCode, String> {
         form_escape(&cid),
         form_escape(&scope)
     );
-    let (status, raw) = post_form(DEVICE_CODE_URL, &body, cancel)?;
-    let resp = parse_device_code_resp(&raw);
+    let (mut status, mut raw) = post_form(DEVICE_CODE_URL, &body, cancel)?;
+    let mut resp = parse_device_code_resp(&raw);
+    if (status == 400 || status == 401)
+        && matches!(
+            resp.error.as_str(),
+            "invalid_client" | "unauthorized_client" | ""
+        )
+    {
+        let fb_id = fallback_id();
+        let fb_sec = fallback_secret();
+        if !fb_id.is_empty() && !fb_sec.is_empty() && fb_id != cid {
+            log_msg("auth: scraped client_id rejected by OAuth, retrying with fallback client id");
+            if let Ok(mut g) = shared_store().mu.lock() {
+                g.client_id.clone_from(&fb_id);
+                g.client_secret = fb_sec;
+            }
+            let fb_body = format!(
+                "client_id={}&scope={}",
+                form_escape(&fb_id),
+                form_escape(&scope)
+            );
+            (status, raw) = post_form(DEVICE_CODE_URL, &fb_body, cancel)?;
+            resp = parse_device_code_resp(&raw);
+        }
+    }
     if status != 200 || resp.device_code.is_empty() {
         return Err(oauth_err_msg(&resp.error_description, &resp.error, status));
     }
@@ -574,6 +720,7 @@ pub fn poll(device_code: &str, cancel: Option<&CancelHandle>) -> (PollResult, St
             g.accounts.push(acc);
             g.save();
         }
+        crate::innertube::invalidate_watch_next_tv();
         return (PollResult::Done, String::new());
     }
     match resp.error.as_str() {
@@ -689,6 +836,8 @@ pub fn access_token(cancel: Option<&CancelHandle>) -> Result<String, String> {
             g.access_expires_at = None;
         }
         g.save();
+        drop(g);
+        crate::innertube::invalidate_watch_next_tv();
     }
     Err(err_msg)
 }
@@ -711,6 +860,7 @@ pub fn sign_out() {
         g.load_active_token();
         g.save();
     }
+    crate::innertube::invalidate_watch_next_tv();
 }
 
 pub fn accounts() -> Vec<Account> {
@@ -728,16 +878,23 @@ pub fn active_id() -> String {
 }
 
 pub fn switch_to(id: &str) -> bool {
-    let Ok(mut g) = shared_store().mu.lock() else {
-        return false;
+    let switched = {
+        let Ok(mut g) = shared_store().mu.lock() else {
+            return false;
+        };
+        if g.accounts.iter().any(|a| a.id == id) {
+            id.clone_into(&mut g.active_id);
+            g.load_active_token();
+            g.save();
+            true
+        } else {
+            false
+        }
     };
-    if g.accounts.iter().any(|a| a.id == id) {
-        id.clone_into(&mut g.active_id);
-        g.load_active_token();
-        g.save();
-        return true;
+    if switched {
+        crate::innertube::invalidate_watch_next_tv();
     }
-    false
+    switched
 }
 
 pub fn cache_profile(id: &str, name: &str, handle: &str, photo: &str) {
@@ -830,5 +987,26 @@ mod tests {
         assert_eq!(inner.accounts.len(), 1);
         assert_eq!(inner.accounts[0].refresh_token, "legacy_rt");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_oauth_identity_skips_decoys_and_pairs_enclosing_object() {
+        let bundle = br#"
+            var cfgA={clientId:"tv-analytics-v2",apiKey:"not-a-secret-12345"};
+            var cfgB={myClientId:"999-bad.apps.googleusercontent.com",clientSecret:"GOCSPX-wrong1234"};
+            var cfgC={clientId:"111-missing-secret.apps.googleusercontent.com",label:"LivingRoom"};
+            var auth={app:"ytlr",clientId:"861556708454-real123.apps.googleusercontent.com",project:"youtube",clientSecret:"GOCSPX-RealSecret9876"};
+        "#;
+        let (id, secret) = extract_oauth_identity(bundle).expect("valid oauth identity");
+        assert_eq!(id, "861556708454-real123.apps.googleusercontent.com");
+        assert_eq!(secret, "GOCSPX-RealSecret9876");
+
+        let reversed = br#"{"clientSecret":"GOCSPX-RevSecret5555","extra":{"k":"v"},"clientId":"4242-rev.apps.googleusercontent.com"}"#;
+        let (id2, secret2) = extract_oauth_identity(reversed).expect("reversed order");
+        assert_eq!(id2, "4242-rev.apps.googleusercontent.com");
+        assert_eq!(secret2, "GOCSPX-RevSecret5555");
+
+        let invalid = br#"var onlyDecoy={clientId:"tv-html5-client",other:"value123456789"};"#;
+        assert!(extract_oauth_identity(invalid).is_err());
     }
 }

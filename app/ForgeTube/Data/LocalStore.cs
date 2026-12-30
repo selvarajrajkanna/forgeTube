@@ -19,6 +19,8 @@ namespace ForgeTube.Data
         private static Dictionary<string, object> positions;
         private static readonly object searchLock = new object();
         private static List<string> recentSearches;
+        private static bool searchDirty;
+        private static bool searchWriting;
         private static bool dirty;
         private static bool writing;
         private static long lastWriteTick;
@@ -69,12 +71,37 @@ namespace ForgeTube.Data
                             list.Add(s);
                         }
                     }
+                    bool needSearchSave = false;
                     lock (searchLock)
                     {
                         if (recentSearches == null)
                         {
                             recentSearches = list;
                         }
+                        else
+                        {
+                            foreach (string s in list)
+                            {
+                                if (!recentSearches.Exists(existing => string.Equals(existing, s, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    recentSearches.Add(s);
+                                }
+                            }
+                            if (recentSearches.Count > MaxRecentSearches)
+                            {
+                                recentSearches.RemoveRange(MaxRecentSearches, recentSearches.Count - MaxRecentSearches);
+                            }
+                            searchDirty = true;
+                            if (!searchWriting)
+                            {
+                                searchWriting = true;
+                                needSearchSave = true;
+                            }
+                        }
+                    }
+                    if (needSearchSave)
+                    {
+                        DrainSearchWrites();
                     }
                 }
             });
@@ -97,7 +124,7 @@ namespace ForgeTube.Data
             {
                 return;
             }
-            List<string> snapshot;
+            bool startWriter = false;
             lock (searchLock)
             {
                 recentSearches ??= new List<string>();
@@ -107,11 +134,16 @@ namespace ForgeTube.Data
                 {
                     recentSearches.RemoveRange(MaxRecentSearches, recentSearches.Count - MaxRecentSearches);
                 }
-                snapshot = new List<string>(recentSearches);
+                searchDirty = true;
+                if (!searchWriting && !string.IsNullOrEmpty(dir))
+                {
+                    searchWriting = true;
+                    startWriter = true;
+                }
             }
-            if (!string.IsNullOrEmpty(dir))
+            if (startWriter)
             {
-                Task.Run(() => WriteJson("searches.json", snapshot));
+                Task.Run(DrainSearchWrites);
             }
         }
 
@@ -217,7 +249,7 @@ namespace ForgeTube.Data
             }
         }
 
-        // Flushes any pending in-memory playback positions to flash (app pause / exit).
+        // Flushes any pending in-memory playback positions and searches to flash (app pause / exit).
         public static void Flush(bool sync = false)
         {
             bool startWriter = false;
@@ -229,18 +261,60 @@ namespace ForgeTube.Data
                     lastWriteTick = Environment.TickCount64;
                     startWriter = true;
                 }
+                else if (sync && writing)
+                {
+                    WaitBoundedLocked(posLock, () => writing, 2000);
+                }
             }
-            if (!startWriter)
+            if (startWriter)
             {
-                return;
+                if (sync)
+                {
+                    DrainWrites();
+                }
+                else
+                {
+                    Task.Run(DrainWrites);
+                }
             }
-            if (sync)
+
+            bool startSearchWriter = false;
+            lock (searchLock)
             {
-                DrainWrites();
+                if (searchDirty && !searchWriting && !string.IsNullOrEmpty(dir))
+                {
+                    searchWriting = true;
+                    startSearchWriter = true;
+                }
+                else if (sync && searchWriting)
+                {
+                    WaitBoundedLocked(searchLock, () => searchWriting, 2000);
+                }
             }
-            else
+            if (startSearchWriter)
             {
-                Task.Run(DrainWrites);
+                if (sync)
+                {
+                    DrainSearchWrites();
+                }
+                else
+                {
+                    Task.Run(DrainSearchWrites);
+                }
+            }
+        }
+
+        private static void WaitBoundedLocked(object syncObj, Func<bool> busy, int timeoutMs)
+        {
+            long deadline = Environment.TickCount64 + timeoutMs;
+            while (busy())
+            {
+                long rem = deadline - Environment.TickCount64;
+                if (rem <= 0)
+                {
+                    break;
+                }
+                System.Threading.Monitor.Wait(syncObj, (int)rem);
             }
         }
 
@@ -269,20 +343,69 @@ namespace ForgeTube.Data
 
         private static void DrainWrites()
         {
-            for (;;)
+            try
             {
-                Dictionary<string, object> snapshot;
+                for (;;)
+                {
+                    Dictionary<string, object> snapshot;
+                    lock (posLock)
+                    {
+                        if (!dirty)
+                        {
+                            writing = false;
+                            System.Threading.Monitor.PulseAll(posLock);
+                            return;
+                        }
+                        dirty = false;
+                        snapshot = new Dictionary<string, object>(positions);
+                    }
+                    WriteJson("positions.json", snapshot);
+                }
+            }
+            finally
+            {
                 lock (posLock)
                 {
-                    if (!dirty)
+                    if (writing)
                     {
                         writing = false;
-                        return;
+                        System.Threading.Monitor.PulseAll(posLock);
                     }
-                    dirty = false;
-                    snapshot = new Dictionary<string, object>(positions);
                 }
-                WriteJson("positions.json", snapshot);
+            }
+        }
+
+        private static void DrainSearchWrites()
+        {
+            try
+            {
+                for (;;)
+                {
+                    List<string> snapshot;
+                    lock (searchLock)
+                    {
+                        if (!searchDirty || string.IsNullOrEmpty(dir))
+                        {
+                            searchWriting = false;
+                            System.Threading.Monitor.PulseAll(searchLock);
+                            return;
+                        }
+                        searchDirty = false;
+                        snapshot = new List<string>(recentSearches);
+                    }
+                    WriteJson("searches.json", snapshot);
+                }
+            }
+            finally
+            {
+                lock (searchLock)
+                {
+                    if (searchWriting)
+                    {
+                        searchWriting = false;
+                        System.Threading.Monitor.PulseAll(searchLock);
+                    }
+                }
             }
         }
 

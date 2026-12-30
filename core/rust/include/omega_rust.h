@@ -179,6 +179,7 @@ void omega_rust_range_free(OmegaRustRangeReader* reader);
 // LiveReader (numbered segments over HTTP/3 + HTTP/2 + HTTP/1.1).
 int64_t omega_rust_live_head_sequence(const char* url, size_t url_len,
                                       const OmegaRustHeader* headers, size_t header_count,
+                                      const OmegaRustCancel* cancel,
                                       char* err_buf, size_t err_cap);
 OmegaRustLiveReader* omega_rust_live_new(const char* url, size_t url_len,
                                          const OmegaRustHeader* headers, size_t header_count,
@@ -600,6 +601,7 @@ typedef struct OmegaRustTrackInfo {
     int32_t codec;
     uint64_t track_number;
     uint32_t timescale;
+    uint64_t timecode_scale;
     int64_t media_time;
     const uint8_t* codec_data;
     size_t codec_data_len;

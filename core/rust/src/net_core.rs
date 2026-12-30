@@ -154,6 +154,7 @@ struct DnsEntry {
     key: String,
     addrs: Vec<SocketAddr>,
     ts: Instant,
+    refreshing: bool,
 }
 
 #[derive(Default)]
@@ -170,7 +171,11 @@ impl DnsCache {
             return Some((self.entries[idx].addrs.clone(), false));
         }
         if age < DNS_STALE_TTL {
-            return Some((self.entries[idx].addrs.clone(), true));
+            let should_refresh = !self.entries[idx].refreshing;
+            if should_refresh {
+                self.entries[idx].refreshing = true;
+            }
+            return Some((self.entries[idx].addrs.clone(), should_refresh));
         }
         self.entries.remove(idx);
         None
@@ -184,6 +189,7 @@ impl DnsCache {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
             entry.addrs = addrs;
             entry.ts = now;
+            entry.refreshing = false;
             return;
         }
         if self.entries.len() >= DNS_MAX_ENTRIES {
@@ -193,7 +199,23 @@ impl DnsCache {
             key,
             addrs,
             ts: now,
+            refreshing: false,
         });
+    }
+
+    fn clear_refreshing(&mut self, key: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.refreshing = false;
+        }
+    }
+
+    fn reorder(&mut self, key: &str, winner: SocketAddr) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key)
+            && let Some(pos) = entry.addrs.iter().position(|&a| a == winner)
+            && pos > 0
+        {
+            entry.addrs.swap(0, pos);
+        }
     }
 
     fn invalidate(&mut self, key: &str) {
@@ -231,22 +253,25 @@ async fn resolve_cached_flagged(
     }
     let key = format!("{host}:{port}");
     let hit = dns_cache().lock().ok().and_then(|mut c| c.lookup(&key));
-    if let Some((addrs, needs_refresh)) = hit {
+    if let Some((addrs, should_refresh)) = hit {
         prof_count(c"http.dns_hit", 1);
-        if needs_refresh {
-            static REFRESHING: AtomicBool = AtomicBool::new(false);
-            if !REFRESHING.swap(true, Ordering::AcqRel) {
-                let h = host.to_owned();
-                let k = key;
-                tokio::spawn(async move {
-                    if let Ok(fresh) = resolve_raw(&h, port).await
-                        && let Ok(mut c) = dns_cache().lock()
-                    {
-                        c.put(k, fresh);
+        if should_refresh {
+            let h = host.to_owned();
+            let k = key;
+            tokio::spawn(async move {
+                match resolve_raw(&h, port).await {
+                    Ok(fresh) => {
+                        if let Ok(mut c) = dns_cache().lock() {
+                            c.put(k, fresh);
+                        }
                     }
-                    REFRESHING.store(false, Ordering::Release);
-                });
-            }
+                    Err(_) => {
+                        if let Ok(mut c) = dns_cache().lock() {
+                            c.clear_refreshing(&k);
+                        }
+                    }
+                }
+            });
         }
         return Ok((addrs, true));
     }
@@ -340,15 +365,20 @@ pub fn invalidate_dns(host: &str, port: u16) {
     }
 }
 
-fn promote_addr(host: &str, port: u16, mut addrs: Vec<SocketAddr>, winner: SocketAddr) {
-    if let Some(pos) = addrs.iter().position(|&a| a == winner)
-        && pos > 0
-    {
-        addrs.swap(0, pos);
-    }
+fn promote_addr(host: &str, port: u16, addrs: Vec<SocketAddr>, winner: SocketAddr) {
     let key = format!("{host}:{port}");
     if let Ok(mut c) = dns_cache().lock() {
-        c.put(key, addrs);
+        if c.entries.iter().any(|e| e.key == key) {
+            c.reorder(&key, winner);
+        } else {
+            let mut promoted = addrs;
+            if let Some(pos) = promoted.iter().position(|&a| a == winner)
+                && pos > 0
+            {
+                promoted.swap(0, pos);
+            }
+            c.put(key, promoted);
+        }
     }
 }
 
@@ -1278,5 +1308,55 @@ mod tests {
         srv.join().expect("server thread");
 
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dns_cache_refreshes_independently_per_host_and_reorder_preserves_staleness() {
+        let mut cache = DnsCache::default();
+        let a1: SocketAddr = "127.0.0.1:443".parse().expect("a1");
+        let a2: SocketAddr = "127.0.0.2:443".parse().expect("a2");
+        let b1: SocketAddr = "127.0.0.3:443".parse().expect("b1");
+        let stale_ts = Instant::now()
+            .checked_sub(DNS_FRESH_TTL + Duration::from_secs(5))
+            .expect("stale_ts");
+
+        cache.entries.push(DnsEntry {
+            key: "host-a.example:443".to_owned(),
+            addrs: vec![a1, a2],
+            ts: stale_ts,
+            refreshing: false,
+        });
+        cache.entries.push(DnsEntry {
+            key: "host-b.example:443".to_owned(),
+            addrs: vec![b1],
+            ts: stale_ts,
+            refreshing: false,
+        });
+
+        // First stale hit on host A triggers refresh; duplicate hit on host A does not.
+        assert_eq!(
+            cache.lookup("host-a.example:443"),
+            Some((vec![a1, a2], true))
+        );
+        assert_eq!(
+            cache.lookup("host-a.example:443"),
+            Some((vec![a1, a2], false))
+        );
+        // Unrelated host B still triggers its own background refresh while host A is refreshing.
+        assert_eq!(cache.lookup("host-b.example:443"), Some((vec![b1], true)));
+
+        // Reordering addresses on stale host A preserves both its staleness and in-flight refresh flag.
+        cache.reorder("host-a.example:443", a2);
+        assert_eq!(
+            cache.lookup("host-a.example:443"),
+            Some((vec![a2, a1], false))
+        );
+
+        // Failed refresh clears `refreshing` so the next lookup retries.
+        cache.clear_refreshing("host-a.example:443");
+        assert_eq!(
+            cache.lookup("host-a.example:443"),
+            Some((vec![a2, a1], true))
+        );
     }
 }

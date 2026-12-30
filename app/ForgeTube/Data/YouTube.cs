@@ -166,18 +166,35 @@ namespace ForgeTube.Data
         public sealed class AsyncScope : IDisposable
         {
             private readonly CancellationTokenSource cts = new CancellationTokenSource();
+            private readonly CancellationToken token;
             private IntPtr nativeToken = NativeCore.CancelCreate();
             private int refs = 1;
+            private int cancelled;
             private int disposed;
 
-            public bool IsCancelled => cts.IsCancellationRequested;
-            public CancellationToken Token => cts.Token;
+            public AsyncScope()
+            {
+                token = cts.Token;
+            }
+
+            public bool IsCancelled => Volatile.Read(ref cancelled) != 0;
+            public CancellationToken Token => token;
 
             public void Cancel()
             {
+                Volatile.Write(ref cancelled, 1);
                 try { cts.Cancel(); } catch { }
-                IntPtr tok = Volatile.Read(ref nativeToken);
-                if (tok != IntPtr.Zero) NativeCore.CancelTrigger(tok);
+                if (TryAcquire(out IntPtr tok))
+                {
+                    try
+                    {
+                        NativeCore.CancelTrigger(tok);
+                    }
+                    finally
+                    {
+                        Release();
+                    }
+                }
             }
 
             private bool TryAcquire(out IntPtr tok)
@@ -193,7 +210,12 @@ namespace ForgeTube.Data
                     if (Interlocked.CompareExchange(ref refs, cur + 1, cur) == cur)
                     {
                         tok = Volatile.Read(ref nativeToken);
-                        return tok != IntPtr.Zero;
+                        if (tok != IntPtr.Zero)
+                        {
+                            return true;
+                        }
+                        Release();
+                        return false;
                     }
                 }
             }
@@ -204,12 +226,19 @@ namespace ForgeTube.Data
                 {
                     IntPtr tok = Interlocked.Exchange(ref nativeToken, IntPtr.Zero);
                     if (tok != IntPtr.Zero) NativeCore.CancelDestroy(tok);
+                    try { cts.Dispose(); } catch { }
                 }
             }
 
             public T Run<T>(Func<T> fn, T onCancelled = default)
             {
-                if (IsCancelled || !TryAcquire(out IntPtr tok)) return onCancelled;
+                if (IsCancelled) return onCancelled;
+                if (!TryAcquire(out IntPtr tok))
+                {
+                    if (IsCancelled || Volatile.Read(ref disposed) != 0) return onCancelled;
+                    T fallbackRes = fn();
+                    return IsCancelled ? onCancelled : fallbackRes;
+                }
                 NativeCore.CancelEnter(tok);
                 try
                 {

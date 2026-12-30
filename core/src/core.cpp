@@ -867,23 +867,26 @@ thread_local std::vector<std::unique_ptr<omega::net::CancelScope>> g_cancel_scop
 }
 
 void* omega_cancel_create(void) {
-    return new (std::nothrow) std::shared_ptr<omega::net::CancelToken>(std::make_shared<omega::net::CancelToken>());
+    return new (std::nothrow) omega::net::CancelToken();
 }
 
 void omega_cancel_trigger(void* token) {
     if (!token) return;
-    auto* sp = static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
-    if (*sp) (*sp)->abort();
+    static_cast<omega::net::CancelToken*>(token)->abort();
 }
 
 void omega_cancel_destroy(void* token) {
-    delete static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
+    delete static_cast<omega::net::CancelToken*>(token);
 }
 
 void omega_cancel_enter(void* token) {
-    if (!token) return;
-    auto* sp = static_cast<std::shared_ptr<omega::net::CancelToken>*>(token);
-    if (*sp) g_cancel_scopes.push_back(std::make_unique<omega::net::CancelScope>(sp->get()));
+    if (token) {
+        g_cancel_scopes.push_back(
+            std::make_unique<omega::net::CancelScope>(static_cast<omega::net::CancelToken*>(token)));
+    } else {
+        // Keep enter/leave 1:1 balanced without masking an active outer CancelScope on this thread.
+        g_cancel_scopes.emplace_back(nullptr);
+    }
 }
 
 void omega_cancel_leave(void) {

@@ -853,7 +853,7 @@ impl YtClient {
                     // Fetch live signed-in account state (ignoring older completed cache entries),
                     // while coalescing with any concurrent TV /next (e.g. related_tv) and publishing
                     // the fresh response to WatchNextCache so related_tv reuses it without a duplicate POST.
-                    let tv_key = format!("tv:{video_id}:{access_token}");
+                    let tv_key = super::watch_next_tv_key(video_id, access_token);
                     let tv_fields = [("videoId", video_id)];
                     let tv_fut = fetch_watch_next_fresh_async(&tv_key, cancel, || async {
                         post_as_account_async("next", &tv_fields, access_token, None).await

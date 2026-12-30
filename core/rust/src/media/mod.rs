@@ -67,6 +67,7 @@ pub struct TrackInfo {
     pub codec: Codec,
     pub track_number: u64,
     pub timescale: u32,
+    pub timecode_scale: u64,
     pub media_time: i64,
     pub codec_data: Vec<u8>,
     pub width: u32,
