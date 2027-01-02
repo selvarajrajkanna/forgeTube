@@ -189,6 +189,11 @@ OMEGA_API int omega_thumb_fetch(const char* url, char* buf, int buf_size);
 // Fire-and-forget background prefetch over the shared HTTP/2 pool.
 OMEGA_API void omega_thumb_prefetch(const char* url);
 
+// ---- Direct Wayland subsurface HUD (Stats for Nerds) ----
+OMEGA_API void omega_hud_update(void* ecore_window, const char* text, float opacity);
+OMEGA_API void omega_hud_hide(void);
+OMEGA_API void omega_hud_destroy(void);
+
 #ifdef __cplusplus
 }
 #endif

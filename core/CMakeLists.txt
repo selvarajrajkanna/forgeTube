@@ -102,6 +102,7 @@ add_library(omegacore SHARED
     src/audio/dsp.cpp
     src/player/esplayer_api.cpp
     src/player/player.cpp
+    src/ui/wl_hud.cpp
 )
 target_include_directories(omegacore PUBLIC include PRIVATE src ${OMEGA_DEPS})
 target_compile_options(omegacore PRIVATE -Wall -Wextra -O3 $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-fno-exceptions> $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>)

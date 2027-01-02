@@ -93,7 +93,8 @@ namespace ForgeTube
 
         private static delegate* unmanaged[Cdecl]<IntPtr> _playerLastError, _configRefresh, _authStatus, _authBegin, _authAccount, _authAccounts, _profDump;
         private static delegate* unmanaged[Cdecl]<int> _reportAvailable, _btAudioDelayMs;
-        private static delegate* unmanaged[Cdecl]<void> _authSignOut, _ytPrewarmDecipher, _ytPrewarmVisitor, _cancelLeave;
+        private static delegate* unmanaged[Cdecl]<void> _authSignOut, _ytPrewarmDecipher, _ytPrewarmVisitor, _cancelLeave, _hudHide, _hudDestroy;
+        private static delegate* unmanaged[Cdecl]<IntPtr, byte*, float, void> _hudUpdate;
         private static delegate* unmanaged[Cdecl]<IntPtr> _cancelCreate;
         private static delegate* unmanaged[Cdecl]<IntPtr, void> _cancelTrigger, _cancelDestroy, _cancelEnter;
         private static delegate* unmanaged[Cdecl]<byte*, int, int, int> _logTail;
@@ -179,6 +180,9 @@ namespace ForgeTube
             _thumbInit = (delegate* unmanaged[Cdecl]<byte*, void>)TryExport("omega_thumb_init");
             _thumbFetch = (delegate* unmanaged[Cdecl]<byte*, byte*, int, int>)TryExport("omega_thumb_fetch");
             _thumbPrefetch = (delegate* unmanaged[Cdecl]<byte*, void>)TryExport("omega_thumb_prefetch");
+            _hudUpdate = (delegate* unmanaged[Cdecl]<IntPtr, byte*, float, void>)TryExport("omega_hud_update");
+            _hudHide = (delegate* unmanaged[Cdecl]<void>)TryExport("omega_hud_hide");
+            _hudDestroy = (delegate* unmanaged[Cdecl]<void>)TryExport("omega_hud_destroy");
         }
 
         // --- Zero-alloc stack-first UTF-8 marshaling helpers -------------------------------------------------
@@ -477,6 +481,24 @@ namespace ForgeTube
                 if (ru != null) ArrayPool<byte>.Shared.Return(ru);
             }
         }
+
+        public static void HudUpdate(IntPtr ecoreWindow, string text, float opacity)
+        {
+            if (_hudUpdate == null || ecoreWindow == IntPtr.Zero) return;
+            Span<byte> st = stackalloc byte[512];
+            byte[] rt = EncodeUtf8(text, st, out Span<byte> wt);
+            try
+            {
+                fixed (byte* pt = wt) { _hudUpdate(ecoreWindow, pt, opacity); }
+            }
+            finally
+            {
+                if (rt != null) ArrayPool<byte>.Shared.Return(rt);
+            }
+        }
+
+        public static void HudHide() { if (_hudHide != null) _hudHide(); }
+        public static void HudDestroy() { if (_hudDestroy != null) _hudDestroy(); }
 
         public static void Free(IntPtr p) => _free(p);
 

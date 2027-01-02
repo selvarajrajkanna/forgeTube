@@ -24,6 +24,7 @@
 #include "net/http.h"
 #include "omega_rust.h"
 #include "player/player.h"
+#include "ui/wl_hud.h"
 #include "util/log.h"
 #include "util/no_destroy.h"
 #include "util/prof.h"
@@ -1443,3 +1444,11 @@ void omega_thumb_prefetch(const char* url) {
     if (!url || !*url) return;
     omega_rust_thumb_prefetch(url, std::strlen(url));
 }
+
+void omega_hud_update(void* ecore_window, const char* text, float opacity) {
+    omega::ui::hud_update(ecore_window, text, opacity);
+}
+
+void omega_hud_hide(void) { omega::ui::hud_hide(); }
+
+void omega_hud_destroy(void) { omega::ui::hud_destroy(); }

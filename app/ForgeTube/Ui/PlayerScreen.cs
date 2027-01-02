@@ -249,7 +249,10 @@ namespace ForgeTube.Ui
         private TextLabel titleLabel, metaLabel, timeLabel, durationLabel, clockLabel;
         private bool chromeBuilt;
         private Func<bool> chromePump;
-        private TextLabel statsLabel, toast, tooltip;
+        // Legacy NUI Stats for Nerds label (replaced by direct C++ Wayland subsurface HUD):
+        // private TextLabel statsLabel;
+        private bool statsVisible;
+        private TextLabel toast, tooltip;
         private string lastTooltipText, lastTimeText, lastDurationText;
         private float lastTooltipTargetX = float.NaN;
         private float lastCaptionY = float.NaN;
@@ -551,8 +554,10 @@ namespace ForgeTube.Ui
 
             if (app.Config.Player.ShowStats)
             {
-                EnsureStatsLabel();
-                statsLabel.Show();
+                statsVisible = true;
+                // Legacy NUI Stats for Nerds:
+                // EnsureStatsLabel();
+                // statsLabel.Show();
             }
         }
 
@@ -655,6 +660,7 @@ namespace ForgeTube.Ui
             captionLayer.Add(captionLabel);
         }
 
+        /* Legacy NUI Stats for Nerds (replaced by direct C++ Wayland subsurface HUD):
         private void EnsureStatsLabel()
         {
             if (statsLabel != null)
@@ -674,6 +680,7 @@ namespace ForgeTube.Ui
             statsLabel.Hide();
             Root.Add(statsLabel);
         }
+        */
 
         private void EnsureToast()
         {
@@ -1433,9 +1440,15 @@ namespace ForgeTube.Ui
             {
                 panel.Opacity = hdr ? 0.82f : 1.0f;
             }
+            /* Legacy NUI Stats for Nerds:
             if (statsLabel != null)
             {
                 statsLabel.Opacity = hdr ? 0.75f : 1.0f;
+            }
+            */
+            if (statsVisible)
+            {
+                lastStatsUiAt = default;
             }
             if (toast != null)
             {
@@ -1885,7 +1898,8 @@ namespace ForgeTube.Ui
                 return;
             }
             bool busy = chrome.Visibility ||
-                        (statsLabel != null && statsLabel.Visibility) ||
+                        // Legacy NUI Stats for Nerds kept NUI ticking at 250 ms; Wayland subsurface runs independently.
+                        // (statsLabel != null && statsLabel.Visibility) ||
                         (toast != null && toast.Visibility) ||
                         actionHudShown ||
                         focus == Focus.UpNext ||
@@ -2037,6 +2051,7 @@ namespace ForgeTube.Ui
             System.Threading.Interlocked.Increment(ref startGen);
             CancelScope();
             NativeCore.PlayerCancelPending();
+            NativeCore.HudHide();
             commentsPanel?.Close();
             if (tick != null)
             {
@@ -2325,7 +2340,12 @@ namespace ForgeTube.Ui
             {
                 UpdateChrome(now);
             }
-            if (statsLabel != null && statsLabel.Visibility && hasPlayer &&
+            if (statsVisible && (focus == Focus.Panel || focus == Focus.Comments))
+            {
+                NativeCore.HudHide();
+                lastStatsUiAt = default;
+            }
+            else if (statsVisible && hasPlayer &&
                 (lastStatsUiAt == default || (now - lastStatsUiAt).TotalMilliseconds >= 1000))
             {
                 lastStatsUiAt = now;
@@ -2349,14 +2369,17 @@ namespace ForgeTube.Ui
                 string catchupTag = (stats.DroppedVideoCatchup > 0 || stats.DroppedAudioCatchup > 0)
                     ? $" (cu v{stats.DroppedVideoCatchup}/a{stats.DroppedAudioCatchup})"
                     : "";
-                statsLabel.Text =
-                    "  " + (info.Current != null ? QualityLabel(info.Current) : $"{maxHeight}p") + vRate +
+                string statsText =
+                    (info.Current != null ? QualityLabel(info.Current) : $"{maxHeight}p") + vRate +
                     (info.AudioCodec.Length > 0 ? $" | {AudioCodecLabel(info.AudioCodec)}{aRate}{aDsp}" : "") +
                     (sessionSpeed != 1.0 ? $" · {sessionSpeed:0.##}x" : "") +
                     (info.AudioTrack.Length > 0 ? $" | {info.AudioTrack}" : "") + delayTag + "\n" +
-                    $"  {PipelineTag(info)} | v{BugReport.AppVersion} | {runtimeStatsTag}" + (tlsTag.Length > 0 ? $" | {tlsTag}" : "") + "\n" +
-                    $"  buf v{stats.VideoQueuedMs / 1000.0:F1}s a{stats.AudioQueuedMs / 1000.0:F1}s | drop {stats.DroppedFrames}{catchupTag} | stalls {stats.Stalls} | err {stats.Errors}" +
-                    (sysLine.Length > 0 ? "\n" + sysLine : "");
+                    $"{PipelineTag(info)} | v{BugReport.AppVersion} | {runtimeStatsTag}" + (tlsTag.Length > 0 ? $" | {tlsTag}" : "") + "\n" +
+                    $"buf v{stats.VideoQueuedMs / 1000.0:F1}s a{stats.AudioQueuedMs / 1000.0:F1}s | drop {stats.DroppedFrames}{catchupTag} | stalls {stats.Stalls} | err {stats.Errors}" +
+                    (sysLine.Length > 0 ? "\n" + sysLine.TrimStart() : "");
+                // Legacy NUI Stats for Nerds:
+                // statsLabel.Text = "  " + statsText.Replace("\n", "\n  ");
+                NativeCore.HudUpdate(App.EcoreWindow, statsText, hdrUiMode ? 0.75f : 1.0f);
             }
             if (toast != null && toast.Visibility && now > toastUntil)
             {
@@ -3507,7 +3530,9 @@ namespace ForgeTube.Ui
                 bool on = b.Action == Action.Captions ? captions != null
                         : b.Action == Action.Autoplay ? autoplay
                         : b.Action == Action.Loop ? Loop
-                        : b.Action == Action.Stats && statsLabel != null && statsLabel.Visibility;
+                        : b.Action == Action.Stats && statsVisible;
+                        // Legacy NUI Stats for Nerds:
+                        // : b.Action == Action.Stats && statsLabel != null && statsLabel.Visibility;
                 Widgets.SetVisible(b.Indicator, on && b.Available);
             }
             if (autoplayKnob != null)
@@ -4004,15 +4029,18 @@ namespace ForgeTube.Ui
                     UpdateIndicators();
                     break;
                 case Action.Stats:
-                    EnsureStatsLabel();
-                    bool showStats = !statsLabel.Visibility;
-                    Widgets.SetVisible(statsLabel, showStats);
-                    if (!showStats)
+                    statsVisible = !statsVisible;
+                    if (!statsVisible)
                     {
                         runtimeStatsTag = null;
                         tlsStatsTag = null;
-                        statsLabel.Text = "";
+                        NativeCore.HudHide();
                     }
+                    // Legacy NUI Stats for Nerds:
+                    // EnsureStatsLabel();
+                    // bool showStats = !statsLabel.Visibility;
+                    // Widgets.SetVisible(statsLabel, showStats);
+                    // if (!showStats) { statsLabel.Text = ""; }
                     lastStatsUiAt = default;
                     UpdateIndicators();
                     break;
