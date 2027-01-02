@@ -100,26 +100,33 @@ namespace ForgeTube
                         }
                         if (prefetchedFeed != null)
                         {
-                            void PrefetchList(System.Collections.Generic.List<VideoItem> list, int cap)
+                            _ = prefetchedFeed.ContinueWith(t =>
                             {
-                                if (list == null) return;
-                                int n = Math.Min(list.Count, cap);
-                                for (int i = 0; i < n; i++)
+                                FeedPage page = t.Result;
+                                if (page == null) return;
+                                static void PrefetchList(List<VideoItem> list, int cap)
                                 {
-                                    VideoItem vi = list[i];
-                                    if (!string.IsNullOrEmpty(vi.Thumbnail)) NativeCore.ThumbPrefetch(vi.Thumbnail);
-                                    if (!string.IsNullOrEmpty(vi.ChannelAvatar)) NativeCore.ThumbPrefetch(vi.ChannelAvatar);
+                                    if (list == null) return;
+                                    int n = Math.Min(list.Count, cap);
+                                    for (int i = 0; i < n; i++)
+                                    {
+                                        VideoItem vi = list[i];
+                                        if (!string.IsNullOrEmpty(vi.Thumbnail)) NativeCore.ThumbPrefetch(vi.Thumbnail);
+                                        if (!string.IsNullOrEmpty(vi.ChannelAvatar)) NativeCore.ThumbPrefetch(vi.ChannelAvatar);
+                                    }
                                 }
-                            }
-                            PrefetchList(prefetchedFeed.Items, 8);
-                            if (prefetchedFeed.Shelves != null)
-                            {
-                                int sCount = Math.Min(prefetchedFeed.Shelves.Count, 2);
-                                for (int s = 0; s < sCount; s++)
+                                PrefetchList(page.Items, 8);
+                                if (page.Shelves != null)
                                 {
-                                    PrefetchList(prefetchedFeed.Shelves[s].Items, 5);
+                                    int sCount = Math.Min(page.Shelves.Count, 2);
+                                    for (int s = 0; s < sCount; s++)
+                                    {
+                                        PrefetchList(page.Shelves[s].Items, 5);
+                                    }
                                 }
-                            }
+                            }, System.Threading.CancellationToken.None,
+                               System.Threading.Tasks.TaskContinuationOptions.OnlyOnRanToCompletion,
+                               System.Threading.Tasks.TaskScheduler.Default);
                         }
                     });
                 }
