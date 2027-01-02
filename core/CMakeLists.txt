@@ -8,7 +8,7 @@ set(OMEGA_DEPS ${CMAKE_CURRENT_SOURCE_DIR}/../build/deps CACHE PATH "third-party
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # QuickJS-ng (static, PIC): runs the yt-dlp EJS solver on YouTube's player JS (fallback client).
-set(OMEGA_QUICKJS ${OMEGA_DEPS}/quickjs-0.18.0)
+set(OMEGA_QUICKJS ${OMEGA_DEPS}/quickjs-0.19.0)
 add_library(omega_quickjs STATIC ${OMEGA_QUICKJS}/dtoa.c ${OMEGA_QUICKJS}/libregexp.c ${OMEGA_QUICKJS}/libunicode.c
             ${OMEGA_QUICKJS}/quickjs.c)
 set_target_properties(omega_quickjs PROPERTIES C_STANDARD 11 C_VISIBILITY_PRESET hidden)

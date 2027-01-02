@@ -1228,7 +1228,7 @@ void omega_init(const char* data_dir) {
                 std::string name(ent->d_name);
                 const bool keep_player_bc =
                     name.rfind("player-", 0) == 0 &&
-                    (ends_with(name, "-qjs0180-ejs090.bc") || ends_with(name, "-qjs0180-ejs090.sts"));
+                    (ends_with(name, "-qjs0190-ejs090.bc") || ends_with(name, "-qjs0190-ejs090.sts"));
                 bool is_cache = (name == "remote-config.json" || name == "remote-config.json.tmp" ||
                                  (name.rfind("player-", 0) == 0 && !keep_player_bc) ||
                                  (name.rfind("feed", 0) == 0 && ends_with(name, ".json")) || ends_with(name, ".tmp"));

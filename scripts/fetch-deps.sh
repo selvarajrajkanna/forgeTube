@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-QUICKJS_VERSION=0.18.0
+QUICKJS_VERSION=0.19.0
 EJS_VERSION=0.9.0
 YYJSON_VERSION=0.13.0
 OPUS_VERSION=1.6.1
