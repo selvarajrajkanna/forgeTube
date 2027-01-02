@@ -1549,9 +1549,6 @@ void Player::control_loop() {
             if (rate_rc != 0) OLOG("esp initial set_playback_rate(%.2f) -> %d", init_rate, rate_rc);
         }
     }
-    if (rc == 0) esp::set_display_wake_lock(true);
-    const auto started_at = Clock::now();
-    started_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(started_at.time_since_epoch()).count();
     if (rc != 0) {
         OLOG("esp start -> %d", rc);
         error_ = "esp start failed: " + std::to_string(rc);
@@ -1559,6 +1556,10 @@ void Player::control_loop() {
         running_ = false;
         return;
     }
+    esp::set_display_wake_lock(true);
+    const auto started_at = Clock::now();
+    started_at_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(started_at.time_since_epoch()).count(),
+                         std::memory_order_release);
 
     // Stall & clock-jump detector: the playback clock must advance smoothly with wall time while PLAYING.
     uint64_t last_pos = 0;
@@ -1760,6 +1761,35 @@ bool Player::set_rate(double rate) {
     int rc = api_->set_playback_rate(handle_, rate, false);
     if (rc != 0) OLOG("esp set_playback_rate(%.2f) -> %d", rate, rc);
     return rc == 0;
+}
+
+void Player::set_audio_delay_ms(int64_t ms) {
+    const int64_t prev = audio_delay_ms_.exchange(ms, std::memory_order_acq_rel);
+    if (ms == prev) return;
+    OLOG("audio delay: %lld -> %lld ms", static_cast<long long>(prev), static_cast<long long>(ms));
+    // Minor AVDTP DelayReport jitter (< 25 ms) applies smoothly to upcoming packets without interrupting decode.
+    // Larger route switches (e.g. Bluetooth +180 ms <-> TV speaker 0 ms) flush ESPlayer's 6 s pre-submitted
+    // packet queue via an in-place seek so A/V sync realigns at once and video PTS never steps backwards.
+    if (std::abs(ms - prev) < 25) return;
+    if (cfg_.live || !running_.load(std::memory_order_relaxed) || stopped_.load(std::memory_order_relaxed) ||
+        start_failed_.load(std::memory_order_relaxed) || runtime_failed_.load(std::memory_order_acquire) ||
+        !prepared_.load(std::memory_order_acquire) || started_at_ms_.load(std::memory_order_acquire) <= 0 ||
+        eos_.load(std::memory_order_relaxed) || seek_pending_.load(std::memory_order_relaxed) ||
+        video_.segments.empty()) {
+        return;
+    }
+    int64_t pos = position_ms_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(ctrl_mutex_);
+        if (!handle_ || !running_.load(std::memory_order_relaxed) || stopped_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        uint64_t esp_pos = 0;
+        if (api_->get_playing_time && api_->get_playing_time(handle_, &esp_pos) == 0) {
+            pos = static_cast<int64_t>(esp_pos);
+        }
+    }
+    seek(pos);
 }
 
 PlayerStats Player::stats() {

@@ -88,7 +88,7 @@ public:
     // Jumps to the keyframe segment at or before `ms`. Returns false if not seekable (yet).
     bool seek(int64_t ms);
     bool set_rate(double rate);
-    void set_audio_delay_ms(int64_t ms) { audio_delay_ms_ = ms; }
+    void set_audio_delay_ms(int64_t ms);
     PlayerStats stats();
     const media::TrackInfo& video_info() const { return video_.info; }
     const std::string& error() const { return error_; }

@@ -471,6 +471,8 @@ namespace ForgeTube.Ui
         private View autoplayKnob;
         private DateTime lastSave;
         private DateTime lastBtCheck;
+        private DateTime audioRouteFollowUpAt;
+        private int seenAudioRouteSeq;
         private int btCheckInFlight;
         private int appliedAudioDelayMs = -1;
         private string activeAudioRoute = "";
@@ -1275,7 +1277,7 @@ namespace ForgeTube.Ui
                 {
                     return ("", 0, IntPtr.Zero);
                 }
-                var target = ComputeAudioSyncTarget(hdmiDelay);
+                var target = ComputeAudioSyncTarget(hdmiDelay, streamPlaying: false);
                 NativeCore.SetDefaultAudioDelay(target.delayMs);
                 NativeCore.SetDefaultPlaybackRate(initRate);
                 IntPtr p = NativeCore.PlayerCreateYouTube(window, w, h, item.Id, height, codecs, start, audio);
@@ -1303,6 +1305,8 @@ namespace ForgeTube.Ui
             EnsureChrome();
             activeAudioRoute = initRoute;
             appliedAudioDelayMs = initDelay;
+            seenAudioRouteSeq = System.Threading.Volatile.Read(ref audioRouteEventSeq);
+            audioRouteFollowUpAt = DateTime.Now.AddMilliseconds(600);
             lastBtCheck = DateTime.Now;
             info = playerHandle.TryUse(p => YouTube.Playback(p)) ?? new PlaybackInfo();
             storyboard = StoryboardSpec.Parse(info.StoryboardSpec);
@@ -2261,6 +2265,7 @@ namespace ForgeTube.Ui
                     playbackStarted = true;
                     Util.Prof.RecordTicks("ui.Player.ClickToPlay", createdTicks);
                     chromeUntil = now.AddSeconds(App.Config.Player.OsdTimeoutSeconds);
+                    audioRouteFollowUpAt = now.AddMilliseconds(500);
                 }
                 if (stats.State == 3 && (now - lastSave).TotalSeconds > 10)
                 {
@@ -2276,7 +2281,19 @@ namespace ForgeTube.Ui
                         PreloadNext(upcoming);
                     }
                 }
-                if ((now - lastBtCheck).TotalSeconds >= 10)
+                int curRouteSeq = System.Threading.Volatile.Read(ref audioRouteEventSeq);
+                if (curRouteSeq != seenAudioRouteSeq)
+                {
+                    seenAudioRouteSeq = curRouteSeq;
+                    lastBtCheck = default;
+                    audioRouteFollowUpAt = now.AddMilliseconds(650);
+                }
+                if (audioRouteFollowUpAt != default && now >= audioRouteFollowUpAt)
+                {
+                    audioRouteFollowUpAt = default;
+                    lastBtCheck = default;
+                }
+                if ((now - lastBtCheck).TotalSeconds >= 4)
                 {
                     SyncBluetoothAudioDelay(now);
                 }
@@ -4810,42 +4827,242 @@ namespace ForgeTube.Ui
         private static string SignedSeconds(long ms) => (ms >= 0 ? "+" : "−") + Format(Math.Abs(ms));
 
         // Automatic audio route detection + lip-sync compensation:
-        //  - Active Bluetooth A2DP ('active'/'pending' MediaTransport1 in BlueZ): uses live DelayReport or 180 ms.
-        //  - Idle BT pairings are ignored so HDMI / TV audio never receives a false +180 ms shift.
-        //  - When not actively streaming over BT, applies saved HdmiAudioDelayMs (Tizen hides HDMI ARC behind TV output).
-        private static (string route, int delayMs) ComputeAudioSyncTarget(int hdmiDelayMs)
+        //  - Checks Tizen AudioDevice.IsRunning on output endpoints so paired/connected Bluetooth headphones that are
+        //    not the active TV sound output never lock playback onto +180 ms when switched to TV speaker / HDMI.
+        //  - Active Bluetooth A2DP: uses live BlueZ MediaTransport1.Delay ('active' state) or 180 ms fallback.
+        //  - When routed to TV speaker / HDMI / optical, applies saved HdmiAudioDelayMs.
+        private static readonly Func<Tizen.Multimedia.AudioDevice, bool> AudioDeviceIsRunningGetter = BindAudioDeviceIsRunning();
+        private static readonly System.Reflection.PropertyInfo AudioDeviceDirectionProp =
+            typeof(Tizen.Multimedia.AudioDevice).GetProperty("IoDirection") ??
+            typeof(Tizen.Multimedia.AudioDevice).GetProperty("Direction");
+        private static string lastConfirmedAudioRoute;
+        private static int lastProbedBtDelayMs;
+        private static int audioRouteEventSeq;
+        private static int audioEventsHooked;
+
+        private static Func<Tizen.Multimedia.AudioDevice, bool> BindAudioDeviceIsRunning()
         {
+            try
+            {
+                var prop = typeof(Tizen.Multimedia.AudioDevice).GetProperty("IsRunning");
+                if (prop?.GetMethod != null && prop.PropertyType == typeof(bool))
+                {
+                    return (Func<Tizen.Multimedia.AudioDevice, bool>)Delegate.CreateDelegate(
+                        typeof(Func<Tizen.Multimedia.AudioDevice, bool>), prop.GetMethod);
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        private static void OnAudioManagerRouteEvent<TSender, TArgs>(TSender sender, TArgs e)
+        {
+            System.Threading.Interlocked.Increment(ref audioRouteEventSeq);
+        }
+
+        private static void EnsureAudioRouteEventsHooked()
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref audioEventsHooked, 1, 0) != 0)
+            {
+                return;
+            }
+            try
+            {
+                var openMethod = typeof(PlayerScreen).GetMethod(
+                    nameof(OnAudioManagerRouteEvent),
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                if (openMethod == null)
+                {
+                    return;
+                }
+                foreach (var evt in typeof(Tizen.Multimedia.AudioManager).GetEvents(
+                             System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+                {
+                    string n = evt.Name;
+                    if (n.IndexOf("Running", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        n.IndexOf("Connection", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        n.IndexOf("Device", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var handlerType = evt.EventHandlerType;
+                        var invoke = handlerType?.GetMethod("Invoke");
+                        var parms = invoke?.GetParameters();
+                        if (parms == null || parms.Length != 2 || invoke.ReturnType != typeof(void) ||
+                            parms[0].ParameterType.IsByRef || parms[1].ParameterType.IsByRef)
+                        {
+                            continue;
+                        }
+                        var closed = openMethod.MakeGenericMethod(parms[0].ParameterType, parms[1].ParameterType);
+                        var handler = Delegate.CreateDelegate(handlerType, closed, throwOnBindFailure: false);
+                        if (handler != null)
+                        {
+                            evt.AddEventHandler(null, handler);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private static bool IsOutputAudioDevice(Tizen.Multimedia.AudioDevice dev, string kind)
+        {
+            if (kind.IndexOf("Mic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (kind.IndexOf("Voice", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                 kind.IndexOf("Media", StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                return false;
+            }
+            if (AudioDeviceDirectionProp != null)
+            {
+                try
+                {
+                    string dir = AudioDeviceDirectionProp.GetValue(dev)?.ToString();
+                    if (string.Equals(dir, "In", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(dir, "Input", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+            return true;
+        }
+
+        private static (string route, int delayMs) ComputeAudioSyncTarget(int hdmiDelayMs, bool streamPlaying)
+        {
+            EnsureAudioRouteEventsHooked();
             bool hasBt = false;
             bool hasExt = false;
+            bool btRunning = false;
+            bool extRunning = false;
+            bool tvRunning = false;
+            bool canCheckRunning = AudioDeviceIsRunningGetter != null;
             try
             {
                 foreach (var dev in Tizen.Multimedia.AudioManager.GetConnectedDevices())
                 {
                     string kind = dev.Type.ToString();
-                    if (kind.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0) hasBt = true;
+                    if (!IsOutputAudioDevice(dev, kind))
+                    {
+                        continue;
+                    }
+                    bool running = false;
+                    if (canCheckRunning)
+                    {
+                        try
+                        {
+                            running = AudioDeviceIsRunningGetter(dev);
+                        }
+                        catch (Exception)
+                        {
+                            canCheckRunning = false;
+                        }
+                    }
+                    if (kind.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        hasBt = true;
+                        if (running) btRunning = true;
+                    }
                     else if (kind.IndexOf("Hdmi", StringComparison.OrdinalIgnoreCase) >= 0 ||
                              kind.IndexOf("Spdif", StringComparison.OrdinalIgnoreCase) >= 0 ||
                              kind.IndexOf("Optical", StringComparison.OrdinalIgnoreCase) >= 0 ||
                              kind.IndexOf("External", StringComparison.OrdinalIgnoreCase) >= 0 ||
                              kind.IndexOf("Usb", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
                         hasExt = true;
+                        if (running) extRunning = true;
+                    }
+                    else if (running)
+                    {
+                        tvRunning = true;
+                    }
                 }
             }
             catch (Exception)
             {
             }
 
-            if (hasBt)
+            if (!hasBt)
             {
-                int probed = NativeCore.BtAudioDelayMs();
-                if (probed > 0) return ("bt", probed);
-                if (probed < 0 && !hasExt) return ("bt", 180);
+                System.Threading.Volatile.Write(ref lastConfirmedAudioRoute, null);
+                System.Threading.Volatile.Write(ref lastProbedBtDelayMs, 0);
+                return (hasExt ? "ext" : "tv", hdmiDelayMs);
             }
+
+            if (canCheckRunning)
+            {
+                if (btRunning)
+                {
+                    System.Threading.Volatile.Write(ref lastConfirmedAudioRoute, "bt");
+                    int probed = NativeCore.BtAudioDelayMs();
+                    if (probed > 0)
+                    {
+                        System.Threading.Volatile.Write(ref lastProbedBtDelayMs, probed);
+                        return ("bt", probed);
+                    }
+                    int cachedBt = System.Threading.Volatile.Read(ref lastProbedBtDelayMs);
+                    return ("bt", cachedBt > 0 ? cachedBt : 180);
+                }
+
+                if (tvRunning || extRunning || streamPlaying)
+                {
+                    string nonBtRoute = (extRunning || (!tvRunning && hasExt)) ? "ext" : "tv";
+                    System.Threading.Volatile.Write(ref lastConfirmedAudioRoute, nonBtRoute);
+                    return (nonBtRoute, hdmiDelayMs);
+                }
+
+                string prevRoute = System.Threading.Volatile.Read(ref lastConfirmedAudioRoute);
+                if (prevRoute == "tv" || prevRoute == "ext")
+                {
+                    return (hasExt ? "ext" : "tv", hdmiDelayMs);
+                }
+                if (prevRoute == "bt")
+                {
+                    int probed = NativeCore.BtAudioDelayMs();
+                    if (probed > 0)
+                    {
+                        System.Threading.Volatile.Write(ref lastProbedBtDelayMs, probed);
+                        return ("bt", probed);
+                    }
+                    int cachedBt = System.Threading.Volatile.Read(ref lastProbedBtDelayMs);
+                    return ("bt", cachedBt > 0 ? cachedBt : 180);
+                }
+
+                int coldProbe = NativeCore.BtAudioDelayMs();
+                if (coldProbe > 0)
+                {
+                    System.Threading.Volatile.Write(ref lastConfirmedAudioRoute, "bt");
+                    System.Threading.Volatile.Write(ref lastProbedBtDelayMs, coldProbe);
+                    return ("bt", coldProbe);
+                }
+                return (hasExt ? "ext" : "tv", hdmiDelayMs);
+            }
+
+            int fallbackProbed = NativeCore.BtAudioDelayMs();
+            if (fallbackProbed > 0) return ("bt", fallbackProbed);
+            if (fallbackProbed < 0 && !hasExt) return ("bt", 180);
             return (hasExt ? "ext" : "tv", hdmiDelayMs);
         }
 
         private void SyncBluetoothAudioDelay(DateTime now)
         {
+            if (pendingSeekMs >= 0 || seekingTargetMs >= 0 || stats.Seeking != 0 ||
+                System.Threading.Volatile.Read(ref seekingInFlight) > 0)
+            {
+                return;
+            }
             lastBtCheck = now;
             PlayerHandle h = playerHandle;
             if (h == null || !h.IsAlive)
@@ -4854,6 +5071,7 @@ namespace ForgeTube.Ui
             }
             int gen = startGen;
             int hdmiDelay = App.Config.Player.HdmiAudioDelayMs;
+            bool streamPlaying = playbackStarted && stats.State == 3 && stats.PositionMs >= 400 && stats.Reconnecting == 0;
             if (System.Threading.Interlocked.CompareExchange(ref btCheckInFlight, 1, 0) != 0)
             {
                 return;
@@ -4862,15 +5080,22 @@ namespace ForgeTube.Ui
             {
                 try
                 {
-                    var (route, delayMs) = await Task.Run(() => ComputeAudioSyncTarget(hdmiDelay));
+                    var (route, delayMs) = await Task.Run(() => ComputeAudioSyncTarget(hdmiDelay, streamPlaying));
                     if (closing || gen != startGen || h != playerHandle || !h.IsAlive)
                     {
                         return;
                     }
+                    bool routeChanged = !string.Equals(route, activeAudioRoute, StringComparison.Ordinal);
                     activeAudioRoute = route;
-                    if (delayMs != appliedAudioDelayMs)
+                    NativeCore.SetDefaultAudioDelay(delayMs);
+                    if (delayMs != appliedAudioDelayMs && (routeChanged || Math.Abs(delayMs - appliedAudioDelayMs) >= 15))
                     {
-                        if (h.TryUse(p => NativeCore.PlayerSetAudioDelay(p, delayMs)))
+                        noSkipUntil = DateTime.Now.AddSeconds(1.5);
+                        bool ok = await Task.Run(() =>
+                            System.Threading.Volatile.Read(ref closingFlag) == 0 &&
+                            System.Threading.Volatile.Read(ref startGen) == gen &&
+                            h.TryUse(p => NativeCore.PlayerSetAudioDelay(p, delayMs)));
+                        if (ok && !closing && gen == startGen && h == playerHandle)
                         {
                             appliedAudioDelayMs = delayMs;
                         }

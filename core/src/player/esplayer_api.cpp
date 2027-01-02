@@ -171,7 +171,7 @@ int query_bt_audio_delay_ms() {
     std::lock_guard<std::mutex> lock(g_bt_mutex);
     auto now = std::chrono::steady_clock::now();
     if (g_last_bt_query != std::chrono::steady_clock::time_point{} &&
-        now - g_last_bt_query < std::chrono::seconds(2)) {
+        now - g_last_bt_query < std::chrono::milliseconds(500)) {
         return g_last_bt_delay;
     }
     g_last_bt_query = now;
@@ -185,9 +185,10 @@ int query_bt_audio_delay_ms() {
 
     // Read (a{oa{sa{sv}}}) directly via GVariant without g_variant_print formatting/string scanning,
     // aligning with Tizen 10's kdbus GVariantVector fast path.
+    // Only count transports in State == "active" (acquired by the local audio server); "pending" or "idle"
+    // transports are connected/configured A2DP endpoints that are not actively receiving routed TV audio.
     unsigned long best_raw = 0;
     bool found_active = false;
-    bool picked_active = false;
     if (g_gio.variant_n_children(res) >= 1) {
         void* objects = g_gio.variant_get_child_value(res, 0);
         if (objects) {
@@ -201,7 +202,6 @@ int query_bt_audio_delay_ms() {
                         void* props = g_gio.variant_lookup_value(ifaces, "org.bluez.MediaTransport1", nullptr);
                         if (props) {
                             bool is_active = false;
-                            bool is_pending = false;
                             void* state_v = g_gio.variant_lookup_value(props, "State", nullptr);
                             if (state_v) {
                                 const char* ts = g_gio.variant_get_type_string(state_v);
@@ -209,21 +209,19 @@ int query_bt_audio_delay_ms() {
                                     const char* st = g_gio.variant_get_string(state_v, nullptr);
                                     if (st) {
                                         is_active = (std::strcmp(st, "active") == 0);
-                                        is_pending = (std::strcmp(st, "pending") == 0);
                                     }
                                 }
                                 g_gio.variant_unref(state_v);
                             }
-                            if (is_active || is_pending) {
+                            if (is_active) {
                                 found_active = true;
                                 void* delay_v = g_gio.variant_lookup_value(props, "Delay", nullptr);
                                 if (delay_v) {
                                     const char* ts = g_gio.variant_get_type_string(delay_v);
                                     if (ts && std::strcmp(ts, "q") == 0) {
                                         const uint16_t raw = g_gio.variant_get_uint16(delay_v);
-                                        if (raw > 0 && (is_active || !picked_active)) {
+                                        if (raw > best_raw) {
                                             best_raw = raw;
-                                            if (is_active) picked_active = true;
                                         }
                                     }
                                     g_gio.variant_unref(delay_v);
