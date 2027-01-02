@@ -179,6 +179,16 @@ OMEGA_API char* omega_auth_accounts(void);
 // Makes the account with this id active: {"ok":true} or {"error"}.
 OMEGA_API char* omega_auth_switch(const char* id);
 
+// ---- Thumbnail HTTP/2 fetcher + LRU disk cache ----
+// Initializes the bounded LRU thumbnail cache under `<cache_dir>/thumbs`.
+OMEGA_API void omega_thumb_init(const char* cache_dir);
+// Fast O(1) in-memory lookup: writes NUL-terminated local path into `buf` and returns byte length, or 0 on miss.
+OMEGA_API int omega_thumb_try_cached(const char* url, char* buf, int buf_size);
+// Fetches `url` over the shared HTTP/2 pool (coalescing concurrent calls), caches it, and writes local path into `buf`.
+OMEGA_API int omega_thumb_fetch(const char* url, char* buf, int buf_size);
+// Fire-and-forget background prefetch over the shared HTTP/2 pool.
+OMEGA_API void omega_thumb_prefetch(const char* url);
+
 #ifdef __cplusplus
 }
 #endif

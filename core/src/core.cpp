@@ -1421,3 +1421,25 @@ char* omega_yt_suggest(const char* query) {
 }
 
 void omega_free(void* p) { free(p); }
+
+void omega_thumb_init(const char* cache_dir) {
+    if (!cache_dir || !*cache_dir) return;
+    omega_rust_thumb_init(cache_dir, std::strlen(cache_dir));
+}
+
+int omega_thumb_try_cached(const char* url, char* buf, int buf_size) {
+    if (!url || !*url || !buf || buf_size <= 1) return 0;
+    return omega_rust_thumb_try_cached(url, std::strlen(url), buf, buf_size);
+}
+
+int omega_thumb_fetch(const char* url, char* buf, int buf_size) {
+    if (!url || !*url || !buf || buf_size <= 1) return 0;
+    const auto* cancel = omega::net::CancelScope::current();
+    const OmegaRustCancel* rust_cancel = cancel ? cancel->raw() : nullptr;
+    return omega_rust_thumb_fetch(url, std::strlen(url), rust_cancel, buf, buf_size);
+}
+
+void omega_thumb_prefetch(const char* url) {
+    if (!url || !*url) return;
+    omega_rust_thumb_prefetch(url, std::strlen(url));
+}

@@ -89,6 +89,7 @@ namespace ForgeTube
         private static delegate* unmanaged[Cdecl, SuppressGCTransition]<int, void> _setDefaultAudioDelay;
         private static delegate* unmanaged[Cdecl, SuppressGCTransition]<double, void> _setDefaultPlaybackRate;
         private static delegate* unmanaged[Cdecl, SuppressGCTransition]<void> _playerCancelPending;
+        private static delegate* unmanaged[Cdecl, SuppressGCTransition]<byte*, byte*, int, int> _thumbTryCached;
 
         private static delegate* unmanaged[Cdecl]<IntPtr> _playerLastError, _configRefresh, _authStatus, _authBegin, _authAccount, _authAccounts, _profDump;
         private static delegate* unmanaged[Cdecl]<int> _reportAvailable, _btAudioDelayMs;
@@ -97,8 +98,9 @@ namespace ForgeTube
         private static delegate* unmanaged[Cdecl]<IntPtr, void> _cancelTrigger, _cancelDestroy, _cancelEnter;
         private static delegate* unmanaged[Cdecl]<byte*, int, int, int> _logTail;
         private static delegate* unmanaged[Cdecl]<byte*, int, int> _tlsInfo;
+        private static delegate* unmanaged[Cdecl]<byte*, byte*, int, int> _thumbFetch;
         private static delegate* unmanaged[Cdecl]<byte*, int, void> _logInitUdp;
-        private static delegate* unmanaged[Cdecl]<byte*, void> _logLine, _init, _ytPreload;
+        private static delegate* unmanaged[Cdecl]<byte*, void> _logLine, _init, _ytPreload, _thumbInit, _thumbPrefetch;
         private static delegate* unmanaged[Cdecl]<byte*, byte*, void> _setLocale;
         private static delegate* unmanaged[Cdecl]<IntPtr, int, int, byte*, int, byte*, long, byte*, IntPtr> _playerCreateYouTube;
         private static delegate* unmanaged[Cdecl]<IntPtr, void> _playerTogglePause, _playerStop, _playerDestroy;
@@ -120,6 +122,7 @@ namespace ForgeTube
             _setDefaultAudioDelay = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, void>)Export("omega_set_default_audio_delay");
             _setDefaultPlaybackRate = (delegate* unmanaged[Cdecl, SuppressGCTransition]<double, void>)Export("omega_set_default_playback_rate");
             _playerCancelPending = (delegate* unmanaged[Cdecl, SuppressGCTransition]<void>)Export("omega_player_cancel_pending");
+            _thumbTryCached = (delegate* unmanaged[Cdecl, SuppressGCTransition]<byte*, byte*, int, int>)TryExport("omega_thumb_try_cached");
 
             _logInitUdp = (delegate* unmanaged[Cdecl]<byte*, int, void>)Export("omega_log_init_udp");
             _logLine = (delegate* unmanaged[Cdecl]<byte*, void>)Export("omega_log_line");
@@ -173,6 +176,9 @@ namespace ForgeTube
             _authAccounts = (delegate* unmanaged[Cdecl]<IntPtr>)Export("omega_auth_accounts");
             _authSwitch = (delegate* unmanaged[Cdecl]<byte*, IntPtr>)Export("omega_auth_switch");
             _sbSegments = (delegate* unmanaged[Cdecl]<byte*, IntPtr>)Export("omega_sb_segments");
+            _thumbInit = (delegate* unmanaged[Cdecl]<byte*, void>)TryExport("omega_thumb_init");
+            _thumbFetch = (delegate* unmanaged[Cdecl]<byte*, byte*, int, int>)TryExport("omega_thumb_fetch");
+            _thumbPrefetch = (delegate* unmanaged[Cdecl]<byte*, void>)TryExport("omega_thumb_prefetch");
         }
 
         // --- Zero-alloc stack-first UTF-8 marshaling helpers -------------------------------------------------
@@ -427,6 +433,51 @@ namespace ForgeTube
         public static IntPtr AuthAccounts() => _authAccounts();
         public static IntPtr AuthSwitch(string id) => CallPtrS(_authSwitch, id);
         public static IntPtr SbSegments(string videoId) => CallPtrS(_sbSegments, videoId);
+        public static void ThumbInit(string cacheDir) { if (_thumbInit != null) CallVoidS(_thumbInit, cacheDir); }
+        public static void ThumbPrefetch(string url) { if (_thumbPrefetch != null && !string.IsNullOrEmpty(url)) CallVoidS(_thumbPrefetch, url); }
+
+        public static string ThumbTryCached(string url)
+        {
+            if (_thumbTryCached == null || string.IsNullOrEmpty(url)) return null;
+            Span<byte> su = stackalloc byte[StackUtf8Limit];
+            Span<byte> outBuf = stackalloc byte[512];
+            byte[] ru = EncodeUtf8(url, su, out Span<byte> wu);
+            try
+            {
+                fixed (byte* pu = wu)
+                fixed (byte* po = outBuf)
+                {
+                    int n = _thumbTryCached(pu, po, outBuf.Length);
+                    return n > 0 ? Encoding.UTF8.GetString(outBuf.Slice(0, n)) : null;
+                }
+            }
+            finally
+            {
+                if (ru != null) ArrayPool<byte>.Shared.Return(ru);
+            }
+        }
+
+        public static string ThumbFetch(string url)
+        {
+            if (_thumbFetch == null || string.IsNullOrEmpty(url)) return null;
+            Span<byte> su = stackalloc byte[StackUtf8Limit];
+            Span<byte> outBuf = stackalloc byte[512];
+            byte[] ru = EncodeUtf8(url, su, out Span<byte> wu);
+            try
+            {
+                fixed (byte* pu = wu)
+                fixed (byte* po = outBuf)
+                {
+                    int n = _thumbFetch(pu, po, outBuf.Length);
+                    return n > 0 ? Encoding.UTF8.GetString(outBuf.Slice(0, n)) : null;
+                }
+            }
+            finally
+            {
+                if (ru != null) ArrayPool<byte>.Shared.Return(ru);
+            }
+        }
+
         public static void Free(IntPtr p) => _free(p);
 
         public static string Version => Marshal.PtrToStringUTF8((IntPtr)_version()) ?? "";

@@ -33,6 +33,9 @@ namespace ForgeTube.Ui
         private bool thumbLoaded;
         private string loadedThumbUrl;
         private string loadedChannelAvatarUrl;
+        private int thumbGen;
+        private int avatarGen;
+        private bool cardDisposed;
 
         private const int PreloadDwellMs = 1100;
         private const int MarqueeDwellMs = 450;
@@ -347,8 +350,23 @@ namespace ForgeTube.Ui
         {
             thumbLoaded = true;
             loadedThumbUrl = url;
+            int g = ++thumbGen;
             (int dw, int dh) = ThumbDecodeSize(url, width, (int)thumb.SizeHeight);
-            Widgets.RoundedImage(thumb, url, focused ? Theme.CardRadiusFocused : Theme.CardRadius, dw, dh);
+            string cached = NativeCore.ThumbTryCached(url);
+            if (cached != null)
+            {
+                Widgets.RoundedImage(thumb, cached, focused ? Theme.CardRadiusFocused : Theme.CardRadius, dw, dh);
+                return;
+            }
+            UiGuard.Fire("Card.Thumb", async () =>
+            {
+                string local = await System.Threading.Tasks.Task.Run(() => NativeCore.ThumbFetch(url));
+                if (cardDisposed || g != thumbGen || !Filled || loadedThumbUrl != url)
+                {
+                    return;
+                }
+                Widgets.RoundedImage(thumb, local ?? url, focused ? Theme.CardRadiusFocused : Theme.CardRadius, dw, dh);
+            });
         }
 
         private void SyncChannelIcon(string url)
@@ -367,7 +385,24 @@ namespace ForgeTube.Ui
                 if (loadedChannelAvatarUrl != url)
                 {
                     loadedChannelAvatarUrl = url;
-                    Widgets.RoundedImage(channelIcon, url, 10, 24, 24);
+                    int g = ++avatarGen;
+                    string cached = NativeCore.ThumbTryCached(url);
+                    if (cached != null)
+                    {
+                        Widgets.RoundedImage(channelIcon, cached, 10, 24, 24);
+                    }
+                    else
+                    {
+                        UiGuard.Fire("Card.Avatar", async () =>
+                        {
+                            string local = await System.Threading.Tasks.Task.Run(() => NativeCore.ThumbFetch(url));
+                            if (cardDisposed || g != avatarGen || !Filled || channelIcon == null || loadedChannelAvatarUrl != url)
+                            {
+                                return;
+                            }
+                            Widgets.RoundedImage(channelIcon, local ?? url, 10, 24, 24);
+                        });
+                    }
                 }
                 channel.PositionX = 38;
                 channel.SizeWidth = width - 50;
@@ -376,6 +411,7 @@ namespace ForgeTube.Ui
             {
                 if (channelIcon != null)
                 {
+                    avatarGen++;
                     channelIcon.ResourceUrl = "";
                     channelIcon.Hide();
                 }
@@ -393,6 +429,8 @@ namespace ForgeTube.Ui
                 return;
             }
             Filled = false;
+            thumbGen++;
+            avatarGen++;
             if (thumbLoaded)
             {
                 thumbLoaded = false;
@@ -492,6 +530,7 @@ namespace ForgeTube.Ui
                 {
                     if (string.IsNullOrEmpty(item.Thumbnail))
                     {
+                        thumbGen++;
                         thumbLoaded = false;
                         loadedThumbUrl = null;
                         thumb.ResourceUrl = "";
@@ -590,6 +629,9 @@ namespace ForgeTube.Ui
 
         protected override void Dispose(DisposeTypes type)
         {
+            cardDisposed = true;
+            thumbGen++;
+            avatarGen++;
             if (pendingPreloadCard == this)
             {
                 CancelPendingPreload();

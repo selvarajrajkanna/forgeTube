@@ -666,6 +666,12 @@ void omega_rust_demuxer_segments(const OmegaRustDemuxer* demuxer,
 void omega_rust_demuxer_error(const OmegaRustDemuxer* demuxer, OmegaRustStrSinkFn sink, void* ctx);
 void omega_rust_demuxer_free(OmegaRustDemuxer* demuxer);
 
+void omega_rust_thumb_init(const char* cache_dir, size_t cache_dir_len);
+int32_t omega_rust_thumb_try_cached(const char* url, size_t url_len, char* out_buf, int32_t out_cap);
+int32_t omega_rust_thumb_fetch(const char* url, size_t url_len, const OmegaRustCancel* cancel,
+                               char* out_buf, int32_t out_cap);
+void omega_rust_thumb_prefetch(const char* url, size_t url_len);
+
 #ifdef __cplusplus
 }
 #endif

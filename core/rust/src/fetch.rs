@@ -364,6 +364,7 @@ pub fn warmup() {
         for host in [
             "www.youtube.com",
             "i.ytimg.com",
+            "yt3.ggpht.com",
             "sponsor.ajay.app",
             "oauth2.googleapis.com",
         ] {

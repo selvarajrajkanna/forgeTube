@@ -9,6 +9,7 @@ pub mod net_core;
 pub mod remote_config;
 pub mod sponsorblock;
 pub mod stream;
+pub mod thumbs;
 pub mod tls;
 pub mod watch;
 
@@ -1433,5 +1434,97 @@ pub unsafe extern "C" fn omega_rust_watch_free(reporter: *mut WatchReporter) {
     if !reporter.is_null() {
         // SAFETY: Caller transfers ownership back to Rust; Drop stops and joins the worker thread.
         drop(unsafe { Box::from_raw(reporter) });
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Thumbnail HTTP/2 fetcher + LRU cache
+// -----------------------------------------------------------------------------
+
+unsafe fn copy_str_to_out(s: &str, out_buf: *mut c_char, out_cap: i32) -> i32 {
+    if out_buf.is_null() || out_cap <= 1 {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    let max_len = usize::try_from(out_cap - 1).unwrap_or(0);
+    if bytes.len() > max_len {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `out_buf` is writable for `out_cap` bytes; `bytes.len() < out_cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    i32::try_from(bytes.len()).unwrap_or(0)
+}
+
+/// # Safety
+/// `cache_dir` must be valid for `cache_dir_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_thumb_init(cache_dir: *const c_char, cache_dir_len: usize) {
+    // SAFETY: Caller guarantees `cache_dir` is valid for `cache_dir_len` bytes.
+    let dir = unsafe { str_from_raw(cache_dir, cache_dir_len) };
+    thumbs::init(&dir);
+}
+
+/// # Safety
+/// `url` must be valid for `url_len` bytes; `out_buf` must be writable for `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_thumb_try_cached(
+    url: *const c_char,
+    url_len: usize,
+    out_buf: *mut c_char,
+    out_cap: i32,
+) -> i32 {
+    // SAFETY: Caller guarantees `url` is valid for `url_len` bytes.
+    let Some(raw) = (unsafe { bytes_from_raw(url, url_len) }) else {
+        return 0;
+    };
+    let Ok(url_str) = core::str::from_utf8(raw) else {
+        return 0;
+    };
+    match thumbs::try_cached(url_str) {
+        // SAFETY: Caller guarantees `out_buf` is writable for `out_cap` bytes.
+        Some(path) => unsafe { copy_str_to_out(&path, out_buf, out_cap) },
+        None => 0,
+    }
+}
+
+/// # Safety
+/// `url` must be valid for `url_len` bytes; `cancel` may be null; `out_buf` writable for `out_cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_thumb_fetch(
+    url: *const c_char,
+    url_len: usize,
+    cancel: *const CancelHandle,
+    out_buf: *mut c_char,
+    out_cap: i32,
+) -> i32 {
+    // SAFETY: Caller guarantees `url` is valid for `url_len` bytes.
+    let Some(raw) = (unsafe { bytes_from_raw(url, url_len) }) else {
+        return 0;
+    };
+    let Ok(url_str) = core::str::from_utf8(raw) else {
+        return 0;
+    };
+    // SAFETY: `cancel` is null or a valid `CancelHandle` for the duration of the call.
+    let cancel_ref = unsafe { cancel.as_ref() };
+    match thumbs::fetch_blocking(url_str, cancel_ref) {
+        // SAFETY: Caller guarantees `out_buf` is writable for `out_cap` bytes.
+        Some(path) => unsafe { copy_str_to_out(&path, out_buf, out_cap) },
+        None => 0,
+    }
+}
+
+/// # Safety
+/// `url` must be valid for `url_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn omega_rust_thumb_prefetch(url: *const c_char, url_len: usize) {
+    // SAFETY: Caller guarantees `url` is valid for `url_len` bytes.
+    let Some(raw) = (unsafe { bytes_from_raw(url, url_len) }) else {
+        return;
+    };
+    if let Ok(url_str) = core::str::from_utf8(raw) {
+        thumbs::prefetch(url_str);
     }
 }

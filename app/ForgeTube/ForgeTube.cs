@@ -51,11 +51,12 @@ namespace ForgeTube
 
             string resDir = DirectoryInfo.Resource;
             string dataDir = DirectoryInfo.Data;
+            string cacheDir = DirectoryInfo.Cache;
             Util.Prof.RecordTicks("app.OnCreate", onCreateT0);
-            UiGuard.Fire("startup", () => StartAppAsync(window, resDir, dataDir));
+            UiGuard.Fire("startup", () => StartAppAsync(window, resDir, dataDir, cacheDir));
         }
 
-        private async System.Threading.Tasks.Task StartAppAsync(Window window, string resDir, string dataDir)
+        private async System.Threading.Tasks.Task StartAppAsync(Window window, string resDir, string dataDir, string cacheDir)
         {
             YouTube.AsyncScope prefetchedScope = null;
             try
@@ -72,6 +73,7 @@ namespace ForgeTube
                         NativeCore.EnsureLoaded();
                         EnableDevLog(resDir);
                         NativeCore.Init(dataDir);
+                        NativeCore.ThumbInit(cacheDir);
                         BugReport.CoreLoaded = true;
                         LocalStore.Init(dataDir);
                         NativeCore.SetLocale(Config.Language, Config.Region);
@@ -93,6 +95,29 @@ namespace ForgeTube
                                     prefetchedKey = "search:" + row.Query;
                                     prefetchedFeed = YouTube.Search(row.Query, "", prefetchedScope);
                                     break;
+                                }
+                            }
+                        }
+                        if (prefetchedFeed != null)
+                        {
+                            void PrefetchList(System.Collections.Generic.List<VideoItem> list, int cap)
+                            {
+                                if (list == null) return;
+                                int n = Math.Min(list.Count, cap);
+                                for (int i = 0; i < n; i++)
+                                {
+                                    VideoItem vi = list[i];
+                                    if (!string.IsNullOrEmpty(vi.Thumbnail)) NativeCore.ThumbPrefetch(vi.Thumbnail);
+                                    if (!string.IsNullOrEmpty(vi.ChannelAvatar)) NativeCore.ThumbPrefetch(vi.ChannelAvatar);
+                                }
+                            }
+                            PrefetchList(prefetchedFeed.Items, 8);
+                            if (prefetchedFeed.Shelves != null)
+                            {
+                                int sCount = Math.Min(prefetchedFeed.Shelves.Count, 2);
+                                for (int s = 0; s < sCount; s++)
+                                {
+                                    PrefetchList(prefetchedFeed.Shelves[s].Items, 5);
                                 }
                             }
                         }
